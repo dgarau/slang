@@ -158,6 +158,11 @@ public:
         /// instances, which are only checked once substituted, based on how
         /// the formal argument is used [16.8].
         None,
+
+        /// The sequence of a `cover sequence` statement (§16.14.3). It is not used as a
+        /// property, so §16.12.22's restrictions do not apply to it and it may admit an
+        /// empty match; it must still admit some match.
+        CoverSequence,
     };
 
     /// A result structure for checking nondegeneracy.
@@ -211,8 +216,9 @@ public:
         bool allowDisable = false,
         NondegeneracyRequirement nondegRequirement = NondegeneracyRequirement::Default);
 
-    static const AssertionExpr& bind(const syntax::PropertySpecSyntax& syntax,
-                                     const ASTContext& context);
+    static const AssertionExpr& bind(
+        const syntax::PropertySpecSyntax& syntax, const ASTContext& context,
+        NondegeneracyRequirement nondegRequirement = NondegeneracyRequirement::Default);
 
     static bool checkAssertionCall(const CallExpression& call, const ASTContext& context,
                                    DiagCode outArgCode, DiagCode refArgCode, DiagCode nonVoidCode,
