@@ -4034,3 +4034,29 @@ endclass
     REQUIRE(diags.size() == 1);
     CHECK(diags[0].code == diag::NotAType);
 }
+
+TEST_CASE("Package export outside of a package names a package that must exist") {
+    // [26.6]: a package export is of the form package_name::name, and the package has to exist.
+    auto tree = SyntaxTree::fromText(R"(
+package p;
+    int x;
+endpackage
+
+export p::x;
+export p::*;
+export *::*;
+export nopkg::something;
+export nopkg2::*;
+
+module m;
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    auto& diags = compilation.getAllDiagnostics();
+    REQUIRE(diags.size() == 2);
+    CHECK(diags[0].code == diag::UnknownPackage);
+    CHECK(diags[1].code == diag::UnknownPackage);
+}
