@@ -545,8 +545,9 @@ void SourceLoader::addFilesInternal(std::string_view pattern, const fs::path& ba
         // which no clause makes an error. A wildcard that matches nothing is already silent;
         // a literal file name is warned about, since it is most likely a typo.
         if (unmatchedIsWarning && ec == std::errc::no_such_file_or_directory) {
-            warnings.emplace_back(fmt::format("library '{}': '{}': {}; the specification maps no file",
-                                              library ? library->name : ""s, pattern, ec.message()));
+            warnings.emplace_back(fmt::format("library map '{}': library '{}': '{}': {}; the specification maps no file",
+                                              getU8Str(currentLibraryMap), library ? library->name : ""s,
+                                              pattern, ec.message()));
             return;
         }
         addError(pattern, ec);
@@ -597,6 +598,8 @@ void SourceLoader::createLibrary(const LibraryDeclarationSyntax& syntax, const f
         return;
 
     auto basePath = mapPath.parent_path();
+
+    currentLibraryMap = mapPath;
 
     auto library = getOrAddLibrary(libName);
     for (auto filePath : syntax.filePaths) {

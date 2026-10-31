@@ -279,6 +279,7 @@ private:
     flat_hash_map<BufferID, std::vector<std::string>> bufferWarningOptions;
     std::vector<std::string> errors;
     std::vector<std::string> warnings;
+    std::filesystem::path currentLibraryMap; // the map whose library is being created, for its warnings
     SyntaxTreeList libraryMapTrees;
 
     static constexpr int MinFilesForThreading = 4;
