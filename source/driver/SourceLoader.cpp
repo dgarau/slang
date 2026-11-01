@@ -602,6 +602,7 @@ void SourceLoader::createLibrary(const LibraryDeclarationSyntax& syntax, const f
     currentLibraryMap = mapPath;
 
     auto library = getOrAddLibrary(libName);
+    library->fromLibraryMap = true;
     for (auto filePath : syntax.filePaths) {
         auto spec = getPathFromSpec(*filePath, mapPath, errors);
         if (!spec.empty()) {
