@@ -504,10 +504,11 @@ public:
         std::string_view name, const Scope& scope, SourceRange sourceRange, DiagCode code,
         std::span<syntax::AttributeInstanceSyntax* const> attributes = {}) const;
 
-    /// Gets the definition with the given name as if no configuration applied to the scope,
+    /// Gets the definition with the given name as if no configuration rule applied to the scope,
     /// or nullptr if there is no such definition. This is for references to definitions
     /// that aren't instantiations, such as the interface named by a virtual interface type,
-    /// since config rules only choose definitions for instances.
+    /// since config rules only choose definitions for instances. The library list of the
+    /// scope's configuration still orders the libraries that are searched.
     /// If no definition is found an appropriate diagnostic will be issued.
     DefinitionLookupResult getDefinitionIgnoringConfig(std::string_view name, const Scope& scope,
                                                        SourceRange sourceRange,
@@ -777,9 +778,18 @@ public:
 
     /// Notes that an interface instance within a configuration is being assigned to a
     /// virtual interface. Once the hierarchy beneath the instance has been elaborated
-    /// this gets checked for config rules that changed something inside it.
-    void noteConfiguredVirtualIfaceAssignment(const InstanceBodySymbol& iface, const Scope& scope,
-                                              SourceRange range);
+    /// this gets checked for config rules that changed something inside it and, when
+    /// @a target (the body of the virtual interface type assigned to) is known, for nested
+    /// instances bound otherwise than in that body.
+    void noteConfiguredVirtualIfaceAssignment(const InstanceBodySymbol& iface,
+                                              const InstanceBodySymbol* target,
+                                              const Scope& scope, SourceRange range);
+
+    /// Creates the configuration a virtual interface type's body is bound under
+    /// (SVMake FIELD-d2): the design's configuration when every top instance is bound
+    /// under the same config block with the same library list, otherwise nullptr.
+    /// The result's root instance is @a virtualInstance itself.
+    const ResolvedConfig* createVirtualIfaceConfig(const InstanceSymbol& virtualInstance);
 
     /// Adds a set of diagnostics to the compilation's list of semantic diagnostics.
     void addDiagnostics(const Diagnostics& diagnostics);
@@ -1190,6 +1200,7 @@ private:
     // along with the scope and source range of each assignment.
     struct ConfiguredVirtualIfaceAssignment {
         not_null<const InstanceBodySymbol*> iface;
+        const InstanceBodySymbol* target;
         not_null<const Scope*> scope;
         SourceRange range;
     };
@@ -1198,6 +1209,11 @@ private:
     // A map from instance bodies to a config rule that chose the definition or
     // parameters of some instance beneath them. Only bodies with such a rule are present.
     flat_hash_map<const InstanceBodySymbol*, const ConfigRule*> nestedConfigRules;
+
+    // The design's configuration for virtual interface bodies (SVMake FIELD-d2),
+    // set from the top definitions before any top instance is created.
+    const ConfigBlockSymbol* virtualIfaceConfigBlock = nullptr;
+    std::span<const SourceLibrary* const> virtualIfaceLiblist;
 
     // A list of assignments via hierarchical reference.
     std::vector<const HierarchicalReference*> hierarchicalAssignments;

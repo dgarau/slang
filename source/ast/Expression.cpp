@@ -344,7 +344,7 @@ const Expression& Expression::bindRValue(const Type& lhs, const ExpressionSyntax
 
     ASTContext ctx = context.resetFlags(extraFlags);
     if (lhs.isVirtualInterfaceOrArray()) {
-        if (auto ref = tryBindInterfaceRef(ctx, rhs, /* isInterfacePort */ false)) {
+        if (auto ref = tryBindInterfaceRef(ctx, rhs, /* isInterfacePort */ false, &lhs)) {
             if (!assignmentRange.start())
                 assignmentRange = ref->sourceRange;
             return convertAssignment(ctx, lhs, *ref, assignmentRange);
@@ -1593,6 +1593,18 @@ Expression& Expression::bindSelector(Compilation& compilation, Expression& value
     }
 }
 
+// Gets every interface instance of a (possibly nested) instance array (SVMake FIELD-d2).
+static void collectInterfaceLeaves(const Symbol& symbol,
+                                   SmallVectorBase<const InstanceSymbol*>& leaves) {
+    if (symbol.kind == SymbolKind::InstanceArray) {
+        for (auto elem : symbol.as<InstanceArraySymbol>().elements)
+            collectInterfaceLeaves(*elem, leaves);
+    }
+    else if (symbol.kind == SymbolKind::Instance) {
+        leaves.push_back(&symbol.as<InstanceSymbol>());
+    }
+}
+
 static const SyntaxNode* findOverrideNodeSource(const HierarchyOverrideNode& node) {
     // Try to find some concrete syntax node (defparam or bind directive) that
     // caused us to have this override node.
@@ -1617,7 +1629,8 @@ static const SyntaxNode* findOverrideNodeSource(const HierarchyOverrideNode& nod
 }
 
 Expression* Expression::tryBindInterfaceRef(const ASTContext& context,
-                                            const ExpressionSyntax& syntax, bool isInterfacePort) {
+                                            const ExpressionSyntax& syntax, bool isInterfacePort,
+                                            const Type* targetType) {
     // Names in class randomize constraints are looked up in the class first, and
     // neither instances nor virtual interfaces are valid in a constraint anyway.
     if (!isInterfacePort && context.randomizeDetails && context.randomizeDetails->classType)
@@ -1764,10 +1777,30 @@ Expression* Expression::tryBindInterfaceRef(const ASTContext& context,
                 diag.addNote(diag::NoteDeclarationHere, source->sourceRange());
         }
 
+        const InstanceBodySymbol* targetBody = nullptr;
+        if (targetType) {
+            auto t = &targetType->getCanonicalType();
+            while (t->isUnpackedArray())
+                t = &t->getArrayElementType()->getCanonicalType();
+            if (t->isVirtualInterface() && !t->as<VirtualInterfaceType>().isRealIface)
+                targetBody = &t->as<VirtualInterfaceType>().iface.body;
+        }
+
+        SmallVector<const InstanceSymbol*, 4> leaves;
+        if (origSymbol->kind == SymbolKind::InstanceArray)
+            collectInterfaceLeaves(*origSymbol, leaves);
+        else if (iface->parentInstance)
+            leaves.push_back(iface->parentInstance);
+
         // Config rules can change instances inside the interface, but those
-        // instances might not have been created yet, so check this later.
-        if (iface->parentInstance && iface->parentInstance->resolvedConfig)
-            comp.noteConfiguredVirtualIfaceAssignment(*iface, *context.scope, sourceRange);
+        // instances might not have been created yet, so check this later. Every
+        // element of an instance array is noted: each can be bound on its own.
+        for (auto inst : leaves) {
+            if (inst->resolvedConfig) {
+                comp.noteConfiguredVirtualIfaceAssignment(inst->body, targetBody, *context.scope,
+                                                          sourceRange);
+            }
+        }
     }
 
     if (!arrayModportName.empty()) {

@@ -678,6 +678,33 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
         }
     }
 
+    // SVMake FIELD-d2: a virtual interface type's body is bound under the design's
+    // configuration, so its nested instances bind as the configuration binds them by
+    // default. Taken from the top definitions BEFORE any top is created: creating a top
+    // can resolve a config type override that names a virtual interface type.
+    if (!topDefs.empty()) {
+        auto liblistOf = [](const DefinitionLookupResult& r) {
+            if (r.configRule && r.configRule->liblist)
+                return *r.configRule->liblist;
+            return r.configRoot->getDefaultLiblist();
+        };
+
+        bool same = true;
+        auto& first = topDefs[0].first;
+        for (auto& [result, _] : topDefs) {
+            if (!result.configRoot || result.configRoot != first.configRoot ||
+                !std::ranges::equal(liblistOf(result), liblistOf(first))) {
+                same = false;
+                break;
+            }
+        }
+
+        if (same) {
+            virtualIfaceConfigBlock = first.configRoot;
+            virtualIfaceLiblist = liblistOf(first);
+        }
+    }
+
     SmallVector<const InstanceSymbol*> topList;
     for (auto [result, _] : topDefs) {
         auto& def = result.definition->as<DefinitionSymbol>();
@@ -761,8 +788,17 @@ Compilation::DefinitionLookupResult Compilation::lookupDefinition(
     }
 
     auto& defList = it->second.first;
-    if (resolvedConfig)
-        return resolveConfigRules(lookupName, scope, resolvedConfig, nullptr, defList).first;
+    if (resolvedConfig) {
+        auto result = resolveConfigRules(lookupName, scope, resolvedConfig, nullptr, defList).first;
+
+        // SVMake FIELD-d2: in a virtual interface body, a cell the design's configuration
+        // cannot resolve is looked up as without a configuration rather than raising an error
+        // the design itself does not have (the instance it stands for may be bound through a
+        // rule's own liblist); an assignment whose instance binds it otherwise is refused by
+        // VirtualIfaceConfigNested.
+        if (result.definition || !resolvedConfig->isVirtualIface)
+            return result;
+    }
 
     // If there is a global priority list try to use that.
     for (auto lib : defaultLiblist) {
@@ -799,8 +835,41 @@ Compilation::DefinitionLookupResult Compilation::getDefinition(
     return {};
 }
 
+template<typename TDefList>
+auto findDefByLib(TDefList& defList, const SourceLibrary& target)
+    -> std::remove_reference_t<decltype(defList[0])> {
+    for (auto def : defList) {
+        if (def->getSourceLibrary() == &target)
+            return def;
+    }
+    return nullptr;
+}
+
 Compilation::DefinitionLookupResult Compilation::getDefinitionIgnoringConfig(
     std::string_view name, const Scope& scope, SourceRange sourceRange, DiagCode code) const {
+    // Which library a name comes from is still decided by the configuration: its library list,
+    // or the library of the parent when it has none (33.4.1.5). Without that, an interface
+    // declared in two libraries could give a type that no instance beside it has
+    // (SVMake FIELD-d2).
+    if (auto inst = scope.getContainingInstance();
+        inst && inst->parentInstance && inst->parentInstance->resolvedConfig) {
+        auto it = definitionMap.find({name, root.get()});
+        if (it != definitionMap.end() && !it->second.second) {
+            auto& defList = it->second.first;
+            auto liblist = inst->parentInstance->resolvedConfig->liblist;
+            for (auto lib : liblist) {
+                if (auto def = findDefByLib(defList, *lib))
+                    return def;
+            }
+
+            if (auto parentDef = scope.asSymbol().getDeclaringDefinition();
+                parentDef && liblist.empty()) {
+                if (auto def = findDefByLib(defList, parentDef->sourceLibrary))
+                    return def;
+            }
+        }
+    }
+
     if (auto result = lookupDefinition(name, scope, nullptr); result.definition)
         return result;
 
@@ -1723,9 +1792,20 @@ void Compilation::noteNestedConfigRule(const Scope& scope, const ConfigRule& rul
 }
 
 void Compilation::noteConfiguredVirtualIfaceAssignment(const InstanceBodySymbol& iface,
+                                                       const InstanceBodySymbol* target,
                                                        const Scope& scope, SourceRange range) {
     SLANG_ASSERT(!isFrozen());
-    configuredVirtualIfaceAssignments.push_back({&iface, &scope, range});
+    configuredVirtualIfaceAssignments.push_back({&iface, target, &scope, range});
+}
+
+const ResolvedConfig* Compilation::createVirtualIfaceConfig(const InstanceSymbol& virtualInstance) {
+    if (!virtualIfaceConfigBlock)
+        return nullptr;
+
+    auto rc = emplace<ResolvedConfig>(*virtualIfaceConfigBlock, virtualInstance);
+    rc->liblist = virtualIfaceLiblist;
+    rc->isVirtualIface = true;
+    return rc;
 }
 
 const Expression* Compilation::getDefaultDisable(const Scope& scope) const {
@@ -2922,15 +3002,109 @@ void Compilation::checkVirtualIfaceInstance(const InstanceSymbol& instance) {
     }
 }
 
+static bool isHierarchyMember(const Symbol& member) {
+    switch (member.kind) {
+        case SymbolKind::Instance:
+        case SymbolKind::InstanceArray:
+        case SymbolKind::GenerateBlock:
+        case SymbolKind::GenerateBlockArray:
+        case SymbolKind::UninstantiatedDef:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Walks a real interface body and a virtual interface body of the same definition and
+// parameters in lockstep, through every pair that agrees, and returns the first real member
+// where they stop agreeing: a nested instance bound to another definition or other
+// parameters, a cell one side could not bind, or a hierarchy of another shape.
+static const Symbol* findBindingMismatch(const Scope& real, const Scope& virt) {
+    auto rr = real.members() | std::views::filter(isHierarchyMember);
+    auto vr = virt.members() | std::views::filter(isHierarchyMember);
+    auto r = rr.begin();
+    auto v = vr.begin();
+    for (; r != rr.end() && v != vr.end(); ++r, ++v) {
+        if (r->kind != v->kind || r->name != v->name)
+            return &*r;
+
+        const Symbol* result = nullptr;
+        switch (r->kind) {
+            case SymbolKind::Instance: {
+                auto& ri = r->as<InstanceSymbol>();
+                auto& vi = v->as<InstanceSymbol>();
+                if (!ri.body.hasSameType(vi.body))
+                    return &ri;
+                result = findBindingMismatch(ri.body, vi.body);
+                break;
+            }
+            case SymbolKind::InstanceArray:
+                result = findBindingMismatch(r->as<InstanceArraySymbol>(),
+                                             v->as<InstanceArraySymbol>());
+                break;
+            case SymbolKind::GenerateBlock: {
+                auto& rb = r->as<GenerateBlockSymbol>();
+                auto& vb = v->as<GenerateBlockSymbol>();
+                if (rb.isUninstantiated != vb.isUninstantiated)
+                    return &rb;
+                if (!rb.isUninstantiated)
+                    result = findBindingMismatch(rb, vb);
+                break;
+            }
+            case SymbolKind::GenerateBlockArray:
+                result = findBindingMismatch(r->as<GenerateBlockArraySymbol>(),
+                                             v->as<GenerateBlockArraySymbol>());
+                break;
+            default:
+                // An UninstantiatedDef: a cell one side could not bind.
+                return &*r;
+        }
+        if (result)
+            return result;
+    }
+
+    if (r != rr.end())
+        return &*r;
+    if (v != vr.end())
+        return &real.asSymbol();
+    return nullptr;
+}
+
 void Compilation::checkConfiguredVirtualIfaceAssignments() {
-    // A virtual interface type elaborates its interface from source, without
-    // any config rules, so an interface instance can't be assigned to one if
-    // a config rule changed an instance somewhere inside it.
-    for (auto& assignment : configuredVirtualIfaceAssignments) {
-        if (auto it = nestedConfigRules.find(assignment.iface); it != nestedConfigRules.end()) {
-            auto& diag = assignment.scope->addDiag(diag::VirtualIfaceConfigRule, assignment.range);
+    // An interface instance can't be assigned to a virtual interface if a config rule changed
+    // the cell or the parameters of an instance somewhere inside it. The body of a virtual
+    // interface type is otherwise bound under the design's configuration (SVMake FIELD-d2, see
+    // createVirtualIfaceConfig); a liblist rule on an ancestor or a nested use of another
+    // library's cell can change that, and is refused when the bindings really differ. One
+    // diagnostic per site, for the first array element that needs one. The walk creates
+    // members, so entries can be added while it runs.
+    const Scope* lastScope = nullptr;
+    SourceRange lastRange;
+    for (size_t i = 0; i < configuredVirtualIfaceAssignments.size(); i++) {
+        auto assignment = configuredVirtualIfaceAssignments[i];
+        const Scope* scope = assignment.scope;
+        if (lastScope == scope && lastRange == assignment.range)
+            continue;
+
+        const InstanceBodySymbol& iface = *assignment.iface;
+        if (auto it = nestedConfigRules.find(&iface); it != nestedConfigRules.end()) {
+            auto& diag = scope->addDiag(diag::VirtualIfaceConfigRule, assignment.range);
             diag.addNote(diag::NoteConfigRule, it->second->syntax->sourceRange());
         }
+        else {
+            const Symbol* nested = nullptr;
+            if (assignment.target && iface.hasSameType(*assignment.target))
+                nested = findBindingMismatch(iface, *assignment.target);
+            if (!nested)
+                continue;
+
+            auto& diag = scope->addDiag(diag::VirtualIfaceConfigNested, assignment.range);
+            diag.addNote(diag::NoteDeclarationHere, nested->location);
+            diag.addNote(diag::NoteVirtualIfaceConfigNested, nested->location);
+        }
+
+        lastScope = scope;
+        lastRange = assignment.range;
     }
     configuredVirtualIfaceAssignments.clear();
 }
@@ -2956,16 +3130,6 @@ void Compilation::noteCannotCache(const Scope& scope) {
 
         currScope = symbol.getHierarchicalParent();
     } while (currScope);
-}
-
-template<typename TDefList>
-auto findDefByLib(TDefList& defList, const SourceLibrary& target)
-    -> std::remove_reference_t<decltype(defList[0])> {
-    for (auto def : defList) {
-        if (def->getSourceLibrary() == &target)
-            return def;
-    }
-    return nullptr;
 }
 
 std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigRule(

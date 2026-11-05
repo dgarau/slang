@@ -228,6 +228,11 @@ template<typename TSyntax>
 void resolveInstanceOverrides(const ResolvedConfig& resolvedConfig, const ASTContext& context,
                               const TSyntax& syntax, std::string_view defName, DiagCode missingCode,
                               ResolvedInstanceRules& results) {
+    // A virtual interface body has no place in the design hierarchy, so no instance
+    // path rule can select anything in it (SVMake FIELD-d2).
+    if (resolvedConfig.isVirtualIface)
+        return;
+
     auto& instOverrides = resolvedConfig.useConfig.getInstanceOverrides();
     if (instOverrides.empty())
         return;
@@ -437,6 +442,11 @@ const InstanceSymbol* InstanceSymbol::createVirtual(
     // the instantiation scope. This "virtual" instance never actually gets
     // added to the scope the proper way as a member.
     result.setParent(*context.scope);
+
+    // Bind the body's nested instances under the design's configuration, if there is one,
+    // as the configuration binds them by default (SVMake FIELD-d2): its liblist, its cell
+    // rules and the parent-library fallback apply; instance path rules do not.
+    result.resolvedConfig = comp.createVirtualIfaceConfig(result);
 
     // Allow the compilation to cache this virtual interface instance.
     return &comp.getOrAddVirtualIface(result);
@@ -687,7 +697,15 @@ void InstanceSymbol::fromSyntax(Compilation& comp, const HierarchyInstantiationS
 
             // Let the instances above know that a config rule changed something inside
             // them, which matters if one of them gets assigned to a virtual interface.
-            comp.noteNestedConfigRule(*context.scope, *confRule);
+            // A rule that names the same cell or only a liblist changes nothing by itself;
+            // bindings that differ because of it are found when the assignment is checked
+            // (SVMake FIELD-d2, probe round 18).
+            auto& useCell = confRule->useCell;
+            if (!rc->isVirtualIface && !context.scope->isUninstantiated() &&
+                (confRule->paramOverrides ||
+                 (!useCell.name.empty() && !useCell.targetConfig && useCell.name != defName))) {
+                comp.noteNestedConfigRule(*context.scope, *confRule);
+            }
 
             if (confRule->paramOverrides) {
                 paramBuilder.setConfigScope(rc->useConfig);
