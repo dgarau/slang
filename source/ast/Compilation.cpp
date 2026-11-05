@@ -3056,7 +3056,11 @@ static const Symbol* findBindingMismatch(const Scope& real, const Scope& virt) {
                                              v->as<GenerateBlockArraySymbol>());
                 break;
             default:
-                // An UninstantiatedDef: a cell one side could not bind.
+                // An UninstantiatedDef: a cell one side could not bind. It counts as a mismatch
+                // even when the other side is an UninstantiatedDef too (the same unknown cell on
+                // both sides). That only arises when an unknown cell is not an error, under
+                // IgnoreUnknownModules or (* maybe_unknown *), which svmake never sets: there the
+                // refusal is conservative, never a missed difference (FIELD-d2 closing review C3).
                 return &*r;
         }
         if (result)
