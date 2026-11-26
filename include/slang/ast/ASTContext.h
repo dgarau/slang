@@ -233,6 +233,16 @@ enum class SLANG_EXPORT ASTFlags : uint64_t {
 
     /// AST binding is for the condition of an immediate or deferred assertion.
     ImmediateAssertionCond = 1ull << 51,
+
+    /// SVMake VAMS P0.1: binding inside a Verilog-AMS analog block (or analog initial).
+    AnalogBlock = 1ull << 52,
+
+    /// SVMake VAMS P0.1: binding inside an analog initial block.
+    AnalogInitial = 1ull << 53,
+
+    /// SVMake VAMS P0.1: binding the statement of an analog event control (contributions
+    /// are not allowed there, VAMS-2023 5.10).
+    AnalogEvent = 1ull << 54,
 };
 SLANG_BITMASK(ASTFlags, WaitCondition)
 
