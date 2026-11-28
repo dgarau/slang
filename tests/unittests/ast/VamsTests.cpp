@@ -10,6 +10,7 @@
 #include "slang/ast/ASTSerializer.h"
 #include "slang/ast/ASTVisitor.h"
 #include "slang/ast/Compilation.h"
+#include "slang/ast/SystemSubroutine.h"
 #include "slang/ast/symbols/AnalogSymbols.h"
 #include "slang/diagnostics/VamsDiags.h"
 #include "slang/parsing/Preprocessor.h"
@@ -1539,4 +1540,84 @@ endmodule
         REQUIRE(evs.size() == 1);
         CHECK(evs[0]->getVamsA2DVariable() == vars[0]);
     }
+}
+
+TEST_CASE("VAMS $bound_step (9.17.2, Table 9-14; SVMake VAMS N-BS)") {
+    auto tree = vamsTree(R"(
+`include "disciplines.vams"
+module m;
+    electrical a;
+    real f;
+    analog initial $bound_step(1e-6);
+    analog begin
+        $bound_step(0.05 / 1e6);
+        if (V(a) > 0.5) $bound_step(1n);
+        @(cross(V(a) - 0.5)) $bound_step(2);
+        V(a) <+ sin(2.0 * 3.14159 * 1e6 * $abstime);
+    end
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    int calls = 0;
+    compilation.getRoot().visit(makeVisitor([&](auto& v, const CallExpression& call) {
+        if (call.isSystemCall() && call.getSubroutineName() == "$bound_step") {
+            auto& sub = *std::get<1>(call.subroutine).subroutine;
+            CHECK(sub.kind == SubroutineKind::Task);
+            CHECK(sub.analogKind == AnalogBuiltinKind::BoundStep);
+            CHECK(call.type->isVoid());
+            calls++;
+        }
+        v.visitDefault(call);
+    }));
+    CHECK(calls == 4);
+
+    // An analog user-defined function (4.7) is not parsed by the fork yet (P1), so a $bound_step inside one is
+    // unreachable: the declaration is a parse error before the call is bound.
+    auto fn = vamsTree(R"(
+`include "disciplines.vams"
+module f;
+    analog function real g;
+        input x;
+        real x;
+        begin
+            $bound_step(x);
+            g = x;
+        end
+    endfunction
+endmodule
+)");
+    CHECK(!fn->diagnostics().empty());
+    CHECK(fn->diagnostics()[0].code == diag::ExpectedStatement);
+
+    auto bad = vamsTree(R"(
+`include "disciplines.vams"
+module b;
+    electrical a;
+    real x;
+    always @(x) $bound_step(1);
+    analog begin
+        $bound_step();
+        $bound_step(1, 2);
+        x = $bound_step(1);
+        V(a) <+ 0;
+    end
+endmodule
+)");
+    Compilation c2;
+    c2.addSyntaxTree(bad);
+    auto got = codes(c2);
+    auto count = [&](DiagCode code) { return std::ranges::count(got, code); };
+    CHECK(count(diag::AnalogTaskInDigital) == 1);
+    CHECK(count(diag::TooFewArguments) == 1);
+    CHECK(count(diag::TooManyArguments) == 1);
+    CHECK(count(diag::BadAssignment) == 1);   // x = $bound_step(1): a task has no value
+    CHECK(got.size() == 4);
+
+    auto sv = SyntaxTree::fromText("module s; initial $bound_step(1); endmodule\n");
+    Compilation c3;
+    c3.addSyntaxTree(sv);
+    CHECK(codes(c3) == std::vector<DiagCode>{diag::UnknownSystemName});
 }
