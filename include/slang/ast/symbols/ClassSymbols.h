@@ -235,7 +235,11 @@ public:
         bool isDefault;
     };
 
+    /// @a paramTypes holds the type of each value parameter. Its isDefault flag is true unless
+    /// the type was inferred from a value given in the specialization: a declared type depends
+    /// only on earlier parameters, which are compared too.
     ClassSpecializationKey(std::span<const ConstantValue* const> paramValues,
+                           std::span<const TypeParam> paramTypes,
                            std::span<const TypeParam> typeParams);
 
     size_t hash() const { return savedHash; }
@@ -244,6 +248,7 @@ public:
 
 private:
     std::span<const ConstantValue* const> paramValues;
+    std::span<const TypeParam> paramTypes;
     std::span<const TypeParam> typeParams;
     size_t savedHash;
 };

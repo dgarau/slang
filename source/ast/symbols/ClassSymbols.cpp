@@ -1210,6 +1210,7 @@ const Type* GenericClassDefSymbol::getSpecializationImpl(
 
     SmallVector<const Symbol*> paramSymbols;
     SmallVector<const ConstantValue*> paramValues;
+    SmallVector<detail::ClassSpecializationKey::TypeParam> paramTypes;
     SmallVector<detail::ClassSpecializationKey::TypeParam> typeParams;
     for (auto& decl : paramDecls) {
         auto& param = paramBuilder.createParam(decl, *classType, instanceLoc);
@@ -1228,6 +1229,16 @@ const Type* GenericClassDefSymbol::getSpecializationImpl(
             if (sym.kind == SymbolKind::Parameter) {
                 auto& ps = sym.as<ParameterSymbol>();
                 paramValues.push_back(&ps.getValue(instRange));
+
+                // The type is inferred from the value if the declaration doesn't give one.
+                auto typeSyntax = ps.getDeclaredType()->getTypeSyntax();
+                bool inferred = !typeSyntax;
+                if (typeSyntax && typeSyntax->kind == SyntaxKind::ImplicitType) {
+                    auto& implicit = typeSyntax->as<ImplicitTypeSyntax>();
+                    inferred = !implicit.signing && implicit.dimensions.empty();
+                }
+                paramTypes.push_back(
+                    {&ps.getType().getCanonicalType(), !ps.isOverridden() || !inferred});
             }
             else {
                 auto& tps = sym.as<TypeParameterSymbol>();
@@ -1238,7 +1249,8 @@ const Type* GenericClassDefSymbol::getSpecializationImpl(
     }
 
     classType->genericParameters = paramSymbols.copy(comp);
-    detail::ClassSpecializationKey key(paramValues.copy(comp), typeParams.copy(comp));
+    detail::ClassSpecializationKey key(paramValues.copy(comp), paramTypes.copy(comp),
+                                       typeParams.copy(comp));
     if (classType->isUninstantiated) {
         // If we're in an uninstantiated scope we save this specialization
         // in a separate map so that we don't try to elaborate it further
@@ -1308,8 +1320,9 @@ void GenericClassDefSymbol::serializeTo(ASTSerializer& serializer) const {
 namespace detail {
 
 ClassSpecializationKey::ClassSpecializationKey(std::span<const ConstantValue* const> paramValues,
+                                               std::span<const TypeParam> paramTypes,
                                                std::span<const TypeParam> typeParams) :
-    paramValues(paramValues), typeParams(typeParams) {
+    paramValues(paramValues), paramTypes(paramTypes), typeParams(typeParams) {
 
     // Precompute the hash.
     size_t h = 0;
@@ -1320,13 +1333,26 @@ ClassSpecializationKey::ClassSpecializationKey(std::span<const ConstantValue* co
     // a default hash the same since Type::hash is structural for those types.
     for (auto& param : typeParams)
         hash_combine(h, param.type ? param.type->hash() : 0);
+    // The value parameters' types are left out of the hash; operator== compares them.
     savedHash = h;
 }
 
 bool ClassSpecializationKey::operator==(const ClassSpecializationKey& other) const {
     if (savedHash != other.savedHash || paramValues.size() != other.paramValues.size() ||
+        paramTypes.size() != other.paramTypes.size() ||
         typeParams.size() != other.typeParams.size()) {
         return false;
+    }
+
+    // A value parameter's type takes part too (8.25 b: "their value types are matching
+    // types"), as in the instance cache key (SVMake K-2470).
+    for (auto lit = paramTypes.begin(), rit = other.paramTypes.begin(); lit != paramTypes.end();
+         lit++, rit++) {
+        if (lit->isDefault && rit->isDefault)
+            continue;
+
+        if (!lit->type->isMatching(*rit->type))
+            return false;
     }
 
     for (auto lit = paramValues.begin(), rit = other.paramValues.begin(); lit != paramValues.end();
