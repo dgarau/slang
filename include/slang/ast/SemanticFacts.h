@@ -233,6 +233,7 @@ enum class SLANG_EXPORT AnalogBuiltinKind : uint8_t {
     Above,
     Timer,
     AbsDelta,
+    BoundStep,
     Unsupported
 };
 
