@@ -44,8 +44,9 @@ static bool requireAnalogBlock(const ASTContext& context, std::string_view name,
 
 class AnalogBuiltin : public SystemSubroutine {
 protected:
-    AnalogBuiltin(std::string_view name, AnalogBuiltinKind kind) :
-        SystemSubroutine(std::string(name), SubroutineKind::Function) {
+    AnalogBuiltin(std::string_view name, AnalogBuiltinKind kind,
+                  SubroutineKind subKind = SubroutineKind::Function) :
+        SystemSubroutine(std::string(name), subKind) {
         analogKind = kind;
     }
 
@@ -259,6 +260,32 @@ public:
     }
 };
 
+// $bound_step (VAMS-2023 9.17.2, Table 9-14): an analog kernel control task. It bounds the
+// next time step by its argument; it returns no value and is legal only in analog context.
+class BoundStepTask : public AnalogBuiltin {
+public:
+    BoundStepTask() :
+        AnalogBuiltin("$bound_step", AnalogBuiltinKind::BoundStep, SubroutineKind::Task) {}
+
+    const Type& checkArguments(const ASTContext& context, const Args& args, SourceRange range,
+                               const Expression*) const final {
+        auto& comp = context.getCompilation();
+        if (!context.flags.has(ASTFlags::AnalogBlock)) {
+            context.addDiag(diag::AnalogTaskInDigital, range) << name;
+            return comp.getErrorType();
+        }
+        if (!checkArgCount(context, false, args, range, 1, 1) || !checkNumericArgs(context, args))
+            return comp.getErrorType();
+        return comp.getVoidType();
+    }
+
+    ConstantValue eval(EvalContext& context, const Args&, SourceRange range,
+                       const CallExpression::SystemCallInfo&) const final {
+        notConst(context, range);
+        return nullptr;
+    }
+};
+
 // initial_step, final_step, cross (VAMS-2023 5.10): legal only as an event control, where
 // SignalEventControl turns the call into an AnalogEventControl.
 class AnalogEventFunction : public AnalogBuiltin {
@@ -400,6 +427,7 @@ void Builtins::registerAnalogFuncs() {
     }
 
     vamsSystemFunctions.emplace("$abstime", std::make_shared<AbstimeFunction>());
+    vamsSystemFunctions.emplace("$bound_step", std::make_shared<BoundStepTask>());
 }
 
 } // namespace slang::ast::builtins
