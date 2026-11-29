@@ -34,10 +34,11 @@ namespace slang::analysis {
 /// 9.2.2.2 / 6.5 are syntactic, so a write at such a point is still a driver; the cause says
 /// whether the write can run at all. CaseCoverage4 is the only one that can: a four-state
 /// selector whose items cover every two-state value still takes the default on x or z (12.5).
-/// LoopDependent writes are dead only for some iterations of an unrolled loop and are not drivers.
+/// LoopDependent writes are dead only for some iterations of an unrolled loop and are not drivers;
+/// AfterLoopExit marks the iterations after an earlier one left the loop.
 #define UNREACHABLE_CAUSE(x) \
     x(None) x(CaseCoverage4) x(CaseCoverage) x(CaseKnown) x(Constant) x(Jump) x(ZeroTrip) \
-        x(AfterForever) x(LoopDependent)
+        x(AfterForever) x(LoopDependent) x(AfterLoopExit)
 SLANG_ENUM_SIZED(UnreachableCause, uint8_t, UNREACHABLE_CAUSE)
 #undef UNREACHABLE_CAUSE
 
