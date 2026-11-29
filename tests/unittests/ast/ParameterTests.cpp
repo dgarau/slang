@@ -2840,3 +2840,40 @@ endmodule
     compilation.addSyntaxTree(tree);
     NO_COMPILATION_ERRORS;
 }
+
+TEST_CASE("SVMake K-2476: specialization paths name instance-scoped arguments apart") {
+    auto tree = SyntaxTree::fromText(R"(
+package pc; class C #(type T = int); static int n; endclass endpackage
+class K #(int N = 0); typedef struct { int x = N; } s_t; endclass
+module w;
+  typedef struct { int x; } s_t;
+  typedef pc::C#(s_t) c_t;
+endmodule
+module t;
+  w w1(); w w2();
+  for (genvar g = 0; g < 2; g++) begin : gb
+    typedef struct { int x; } s_t;
+    typedef pc::C#(s_t) c_t;
+  end
+  typedef pc::C#(K#(0)::s_t) k0_t;
+  typedef pc::C#(K#(1)::s_t) k1_t;
+  typedef pc::C#(int) i_t;
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& root = compilation.getRoot();
+    auto path = [&](const Type* spec) {
+        return spec->as<ClassType>().find("n")->getHierarchicalPath();
+    };
+    auto w1 = path(specOf(root, "t.w1")), w2 = path(specOf(root, "t.w2"));
+    auto g0 = path(specOf(root, "t.gb[0]")), g1 = path(specOf(root, "t.gb[1]"));
+    auto k0 = path(specOf(root, "t", "k0_t")), k1 = path(specOf(root, "t", "k1_t"));
+    INFO(w1 << " / " << w2 << " / " << g0 << " / " << g1 << " / " << k0 << " / " << k1);
+    CHECK(w1 != w2);
+    CHECK(g0 != g1);
+    CHECK(k0 != k1);
+    CHECK(path(specOf(root, "t", "i_t")) == "pc::C#(int)::n");
+}

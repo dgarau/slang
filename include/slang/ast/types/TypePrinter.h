@@ -27,6 +27,12 @@ struct SLANG_EXPORT TypePrintingOptions {
     /// Elide the names of scopes containing the types.
     bool elideScopeNames = false;
 
+    /// Name a scope inside an instance body or a class specialization by its own hierarchical
+    /// path (instance paths, generate-block indices, specialization parameters) instead of its
+    /// lexical one, so copies of one declaration made by different elaborations print apart
+    /// (SVMake K-2476).
+    bool instanceScopePaths = false;
+
     /// Print an 'aka' note when unwrapping typedefs.
     bool printAKA = false;
 

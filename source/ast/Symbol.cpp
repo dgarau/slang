@@ -190,6 +190,7 @@ static void getHierarchicalPathImpl(const Symbol& symbol, FormatBuffer& buffer,
         auto& classType = current->as<ClassType>();
         if (classType.genericClass) {
             TypePrinter printer;
+            printer.options.instanceScopePaths = true; // SVMake K-2476
             printer.appendParameters(classType.genericParameters, false);
             buffer.append(printer.toString());
         }

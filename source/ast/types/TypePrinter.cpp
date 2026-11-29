@@ -31,6 +31,41 @@ static std::string getLexicalPath(const Scope* scope) {
     return str;
 }
 
+// SVMake K-2476: a scope inside an instance body or a class specialization, named by its own
+// hierarchical path. The depth guard ends a path that would print itself.
+static thread_local int scopePathDepth = 0;
+
+static std::string getScopePath(const Scope* scope, const TypePrintingOptions& options) {
+    if (!options.instanceScopePaths || !scope || scopePathDepth > 2)
+        return getLexicalPath(scope);
+
+    bool elaborated = false;
+    for (auto s = scope; s; s = s->asSymbol().getParentScope()) {
+        auto& sym = s->asSymbol();
+        if (sym.kind == SymbolKind::InstanceBody ||
+            (sym.kind == SymbolKind::ClassType && sym.as<ClassType>().genericClass)) {
+            elaborated = true;
+            break;
+        }
+    }
+    if (!elaborated)
+        return getLexicalPath(scope);
+
+    auto& sym = scope->asSymbol();
+    scopePathDepth++;
+    std::string str = sym.getHierarchicalPath();
+    scopePathDepth--;
+
+    if (sym.kind == SymbolKind::Package || sym.kind == SymbolKind::ClassType ||
+        sym.kind == SymbolKind::CovergroupType) {
+        str.append("::");
+    }
+    else {
+        str.push_back('.');
+    }
+    return str;
+}
+
 TypePrinter::TypePrinter() : buffer(std::make_unique<FormatBuffer>()) {
 }
 
@@ -46,7 +81,7 @@ void TypePrinter::append(const Type& type) {
 
     if (options.printAKA && type.kind == SymbolKind::TypeAlias) {
         if (!options.elideScopeNames)
-            buffer->append(getLexicalPath(type.getParentScope()));
+            buffer->append(getScopePath(type.getParentScope(), options));
         buffer->append(type.name);
     }
     else {
@@ -425,7 +460,7 @@ void TypePrinter::visit(const TypeAliasType& type, std::string_view overrideName
         downstreamOverrideName = type.name;
     }
     else {
-        std::string path = getLexicalPath(type.getParentScope());
+        std::string path = getScopePath(type.getParentScope(), options);
         path.append(type.name);
         downstreamOverrideName = path;
     }
@@ -564,7 +599,7 @@ void TypePrinter::printScope(const Scope* scope) {
     if (options.elideScopeNames)
         return;
 
-    buffer->append(getLexicalPath(scope));
+    buffer->append(getScopePath(scope, options));
 }
 
 void TypePrinter::printAKA(const Type& type) {
