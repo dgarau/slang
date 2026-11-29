@@ -3136,6 +3136,28 @@ void Compilation::noteCannotCache(const Scope& scope) {
     } while (currScope);
 }
 
+void Compilation::noteCannotCacheForClassKey(const Scope& scope) {
+    bool first = true;
+    auto currScope = &scope;
+    do {
+        auto& symbol = currScope->asSymbol();
+        if (symbol.kind == SymbolKind::InstanceBody) {
+            auto& entry = getOrAddSideEffects(symbol);
+            if (entry.cannotCache)
+                break;
+
+            entry.cannotCache = true;
+            if (first)
+                classKeyUncacheableBodies++;
+            else
+                classKeyUncacheableAncestors++;
+            first = false;
+        }
+
+        currScope = symbol.getHierarchicalParent();
+    } while (currScope);
+}
+
 std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigRule(
     const Scope& scope, const ConfigRule& rule) const {
 

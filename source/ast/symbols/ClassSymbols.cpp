@@ -1249,6 +1249,20 @@ const Type* GenericClassDefSymbol::getSpecializationImpl(
     }
 
     classType->genericParameters = paramSymbols.copy(comp);
+
+    // SVMake K-2473 (B1b): a specialization over a type declared inside an instance is that
+    // instance's own (8.25 a, 6.22), so the body using it -- and every body above it -- must be
+    // elaborated for each instance, not shared through the instance cache.
+    if (!forceInvalidParams && !classType->isUninstantiated && !comp.isFrozen()) {
+        bool instanceScoped = false;
+        for (auto& param : paramTypes)
+            instanceScoped |= param.type->hasInstanceScopedPart();
+        for (auto& param : typeParams)
+            instanceScoped |= param.type->hasInstanceScopedPart();
+        if (instanceScoped)
+            comp.noteCannotCacheForClassKey(*context.scope);
+    }
+
     detail::ClassSpecializationKey key(paramValues.copy(comp), paramTypes.copy(comp),
                                        typeParams.copy(comp));
     if (classType->isUninstantiated) {
