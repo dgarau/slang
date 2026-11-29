@@ -102,6 +102,20 @@ protected:
     /// Returns true if the expression refers to an active unrolled loop's iteration variable.
     bool refersToLoopVars(const Expression& expr) const;
 
+    /// Returns true if a casez item is a constant whose every bit is z (?): it matches any selector.
+    bool hasAllWildcardItem(const CaseStatement& stmt) const {
+        for (auto& item : stmt.items) {
+            for (auto expr : item.expressions) {
+                auto cv = expr->eval(evalContext);
+                if (cv.isInteger() && cv.integer().getBitWidth() > 0 &&
+                    cv.integer().countZs() == cv.integer().getBitWidth()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /// Set to true while the main flow pass is visiting the body of a for/foreach
     /// loop. Prevents nested loops encountered during that traversal from
     /// re-triggering checkLoopVars; checkLoopVars already handles nested loops
@@ -485,9 +499,13 @@ protected:
                 // SVMake K-3000: coverage counts two-state values unless FullCaseFourState, so a
                 // four-state selector still takes the default on x or z (12.5); its writes run.
                 setState((DERIVED).copyState(initialState));
-                // casex treats x and z as don't-care (12.5.1), so its default never runs.
+                // casex treats x and z as don't-care (12.5.1), so its default never runs; nor
+                // does casez's when an item is z/? in every bit, which every selector matches
+                // (delta review D-MEDIUM-1).
                 setUnreachable(stmt.expr.type->isFourState() &&
                                        stmt.condition != CaseStatementCondition::WildcardXOrZ &&
+                                       !(stmt.condition == CaseStatementCondition::WildcardJustZ &&
+                                         hasAllWildcardItem(stmt)) &&
                                        !options.flags.has(AnalysisFlags::FullCaseFourState)
                                    ? UnreachableCause::CaseCoverage4
                                    : UnreachableCause::CaseCoverage);
@@ -637,8 +655,12 @@ protected:
                 // was already dead for a reason of its own in a live iteration is a driver there
                 // (closing review MEDIUM-6; DataFlowAnalysis::noteUnreachableLValue).
                 if (i > 0 && startedReachable && !isReachable(state)) {
-                    if constexpr (requires { state.deadCause; })
-                        state.deadCause = UnreachableCause::AfterLoopExit;
+                    // An exit skipped on x/z (a covered case whose items break) leaves the
+                    // iteration running on x/z: that cause stands (delta review D-HIGH-1).
+                    if constexpr (requires { state.deadCause; }) {
+                        if (state.deadCause != UnreachableCause::CaseCoverage4)
+                            state.deadCause = UnreachableCause::AfterLoopExit;
+                    }
                 }
                 iterationStartedReachable = isReachable(state);
                 for (auto& [local, _] : iterVars)

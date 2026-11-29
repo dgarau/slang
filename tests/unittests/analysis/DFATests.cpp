@@ -2517,3 +2517,38 @@ endmodule
         latchD |= d.code == diag::InferredLatch && d.location.offset() > std::string_view(a3l2).find("default");
     CHECK(latchD);
 }
+
+TEST_CASE("SVMake K-3000: delta review C1 and C2") {
+    // C1 (cc4x2): the items break, but on x the default falls through, so later iterations run on
+    // x/z: x[3] = a is a driver beside the other block's x[3].
+    auto cc4x2 = deadRun(R"(
+module t; logic [1:0] s; logic a, b; logic [3:0] x;
+  always_comb for (int i = 0; i < 4; i++) begin x[i] = a; case (s) 2'd0, 2'd1, 2'd2, 2'd3: break; default: ; endcase end
+  always_comb x[3] = b;
+endmodule
+)",
+                         "t.x");
+    CHECK(hasCode(cc4x2, "MultipleAlwaysAssigns"));
+    CHECK(std::ranges::count_if(cc4x2.drivers, [](auto& d) {
+              return d.unreachable && d.cause == UnreachableCause::CaseCoverage4;
+          }) == 3);
+
+    // C2: a casez item that is ? in every bit matches any selector, so the default never runs;
+    // without one (cz1) an all-x selector still takes the default.
+    auto cz2 = deadRun(R"(
+module t; logic [1:0] s; int i;
+  always_comb begin casez (s) 2'b??: ; default: i = 1; endcase end
+endmodule
+)",
+                       "t.i");
+    REQUIRE(cz2.drivers.size() == 1);
+    CHECK(cz2.drivers[0].cause == UnreachableCause::CaseCoverage);
+    auto cz1 = deadRun(R"(
+module t; logic [1:0] s; int i;
+  always_comb begin casez (s) 2'b?0, 2'b?1: ; default: i = 1; endcase end
+endmodule
+)",
+                       "t.i");
+    REQUIRE(cz1.drivers.size() == 1);
+    CHECK(cz1.drivers[0].cause == UnreachableCause::CaseCoverage4);
+}
