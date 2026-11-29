@@ -2793,10 +2793,11 @@ void Compilation::noteCannotCacheForClassKey(const Scope& scope) {
         auto& symbol = currScope->asSymbol();
         if (symbol.kind == SymbolKind::InstanceBody) {
             auto& entry = getOrAddSideEffects(symbol);
-            if (entry.cannotCache)
+            if (entry.classKeyUncacheable)
                 break;
 
             entry.cannotCache = true;
+            entry.classKeyUncacheable = true;
             if (first)
                 classKeyUncacheableBodies++;
             else

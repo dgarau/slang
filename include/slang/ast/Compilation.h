@@ -983,6 +983,12 @@ private:
         // due to something like declaring bind directives
         // or extern interface methods.
         bool cannotCache = false;
+
+        // Set when a class specialization over a type declared inside this instance (or an
+        // instance below it) is bound in it (SVMake K-2473): checked on every cache hit and
+        // after finalize()'s late specializations, unlike cannotCache, whose late marks keep
+        // upstream's behaviour.
+        bool classKeyUncacheable = false;
     };
 
     bool doTypoCorrection() const { return typoCorrections < options.typoCorrectionLimit; }

@@ -2829,6 +2829,35 @@ endmodule
     CHECK(canonical("t.x2.u") == nullptr);
     CHECK(canonical("t.p2") != nullptr);
     CHECK(canonical("t.l2") == nullptr); // late mark
+
+    // Control: a late mark of another kind (an import method met while visiting a virtual
+    // interface example declared in the body) keeps upstream's behaviour: still shared.
+    auto tree2 = SyntaxTree::fromText(R"(
+interface bus_if; logic [7:0] r;
+  modport provider (output r, export function logic [7:0] peek ());
+  modport consumer (input r, import function logic [7:0] peek ()); endinterface
+module drv (bus_if.provider port); logic [7:0] acc = 0; function logic [7:0] port.peek (); return acc; endfunction endmodule
+module cons (bus_if.consumer p, bus_if.consumer g, output logic [7:0] pk, output logic [7:0] vk);
+  virtual bus_if.consumer vc = g;
+  always_comb begin pk = p.peek(); vk = vc.peek(); end
+endmodule
+module top2;
+  bus_if b1 (), b2 ();
+  drv d1 (.port(b1.provider));
+  drv d2 (.port(b2.provider));
+  logic [7:0] k1, v1, k2, v2;
+  cons c1 (.p(b1.consumer), .g(b2.consumer), .pk(k1), .vk(v1));
+  cons c2 (.p(b2.consumer), .g(b1.consumer), .pk(k2), .vk(v2));
+endmodule
+)");
+    Compilation compilation2;
+    compilation2.addSyntaxTree(tree2);
+    {
+        auto diags2 = compilation2.getAllDiagnostics().filter(DefaultIgnoreWarnings);
+        if (!diags2.empty())
+            FAIL_CHECK(report(diags2));
+    }
+    CHECK(compilation2.getRoot().lookupName<InstanceSymbol>("top2.c2").getCanonicalBody() != nullptr);
     auto [bodies, ancestors] = compilation.getClassKeyUncacheableCounts();
     CHECK(bodies >= 3);
     (void)ancestors;

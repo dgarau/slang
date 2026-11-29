@@ -577,10 +577,8 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
 
         // If we haven't resolved the side effects entry yet do that now.
         // We do this opportunistically here because we know we have a cache hit.
-        // A missing entry is looked up again on every hit: a body can be marked after the
-        // first hit (SVMake K-2473: a class specialization bound later in the visit).
         auto& entry = it->second;
-        if (!entry.sideEffects || !*entry.sideEffects) {
+        if (!entry.sideEffects) {
             if (auto sideEffectIt = compilation.instanceSideEffectMap.find(entry.canonicalBody);
                 sideEffectIt != compilation.instanceSideEffectMap.end()) {
                 entry.sideEffects = sideEffectIt->second.get();
@@ -595,6 +593,13 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
         // This could be optimized in the future by having another layer of caching based
         // on what the name resolves to for each instance.
         auto sideEffects = entry.sideEffects.value();
+
+        // SVMake K-2473: a class-key mark can land after the first hit (the entry above is
+        // resolved once), so it is looked up on every hit.
+        if (auto ckIt = compilation.instanceSideEffectMap.find(entry.canonicalBody);
+            ckIt != compilation.instanceSideEffectMap.end() && ckIt->second->classKeyUncacheable) {
+            return false;
+        }
         // SVMake FRONT-298: the same for an absolute name that passes through an instance of
         // this body's definition (or an ancestor's): its legality can differ per instance.
         if (sideEffects && (sideEffects->cannotCache || !sideEffects->upwardNames.empty() ||
@@ -625,8 +630,10 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
         return true;
     }
 
-    // Visits on their own the instances given a canonical body that has since been marked
-    // uncacheable (SVMake K-2473). Returns true if it visited any.
+    // Visits on their own the instances given a canonical body that a class specialization
+    // bound since has marked uncacheable (SVMake K-2473). Other late marks (an extern interface
+    // method met while visiting a virtual interface example, say) keep upstream's behaviour.
+    // Returns true if it visited any.
     bool revisitUncacheable() {
         bool any = false;
         for (size_t i = 0; i < reusingInstances.size(); i++) {
@@ -636,7 +643,7 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
                 continue;
 
             auto it = compilation.instanceSideEffectMap.find(canonical);
-            if (it == compilation.instanceSideEffectMap.end() || !it->second->cannotCache)
+            if (it == compilation.instanceSideEffectMap.end() || !it->second->classKeyUncacheable)
                 continue;
 
             inst->setCanonicalBody(nullptr);
