@@ -2814,3 +2814,29 @@ endmodule
     CHECK(bodies >= 3);
     (void)ancestors;
 }
+
+TEST_CASE("SVMake K-2475: the virtual interface cache keeps copies from other elaborations apart") {
+    auto tree = SyntaxTree::fromText(R"(
+package pa; typedef struct { int x; } s_t; endpackage
+package pb; typedef struct { int x; } s_t; endpackage
+interface bus #(type T = int); T v; endinterface
+interface own #(int N = 1, type T = struct { logic [N-1:0] x; }); T v; endinterface
+module wrap #(int TAG = 0);
+  typedef struct { int x; } s_t;
+  bus #(.T(s_t)) b();
+  virtual bus #(.T(s_t)) vb;
+  virtual own vo;
+  initial vb = b;
+endmodule
+module t;
+  wrap #(1) w0(); wrap #(2) w1();
+  bus #(.T(pa::s_t)) ba(); bus #(.T(pb::s_t)) bb();
+  virtual bus #(.T(pa::s_t)) va; virtual bus #(.T(pb::s_t)) vb;
+  initial begin va = ba; vb = bb; end
+  initial w0.vo = w1.vo;  // two `virtual own` of an own-default interface are one type
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+}

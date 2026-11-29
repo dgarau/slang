@@ -1687,7 +1687,7 @@ void Compilation::noteHierarchicalAssignment(const HierarchicalReference& ref) {
 const InstanceSymbol& Compilation::getOrAddVirtualIface(const InstanceSymbol& symbol) {
     bool valid = true;
     SmallSet<const InstanceSymbol*, 2> visited;
-    InstanceCacheKey key(symbol, valid, visited);
+    InstanceCacheKey key(symbol, valid, visited, /* strict */ true);
 
     auto [it, inserted] = virtualIfaceCache.try_emplace(std::move(key), &symbol);
     if (inserted)
