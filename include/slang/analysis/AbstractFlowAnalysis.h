@@ -8,6 +8,7 @@
 #pragma once
 
 #include "slang/analysis/AnalysisOptions.h"
+#include "slang/analysis/DFAResults.h"
 #include "slang/ast/ASTVisitor.h"
 #include "slang/ast/EvalContext.h"
 #include "slang/ast/SystemSubroutine.h"
@@ -67,6 +68,36 @@ protected:
 
     /// Set to true if we're currently walking through an unrolled for loop.
     bool inUnrolledForLoop = false;
+
+    /// The iteration variables of every unrolled for loop being walked, outermost first
+    /// (SVMake K-3000: deadness inside an unrolled loop is judged with these unknown).
+    SmallVector<ForLoopVars*> activeIterVars;
+
+    /// Returns true if `known` (a predicate that evaluates something with evalContext) still
+    /// holds with every active unrolled loop's iteration variables unknown: the answer does not
+    /// depend on which iteration is being walked. Outside unrolled loops the caller's answer
+    /// already stands, so this returns true without evaluating.
+    template<typename F>
+    bool knownWithoutLoopVars(F&& known) const {
+        if (activeIterVars.empty())
+            return true;
+
+        SmallVector<ConstantValue> saved;
+        for (auto vars : activeIterVars) {
+            for (auto& [local, _] : *vars)
+                saved.emplace_back(std::exchange(*local, ConstantValue()));
+        }
+        bool result = known();
+        size_t i = 0;
+        for (auto vars : activeIterVars) {
+            for (auto& [local, _] : *vars)
+                *local = std::move(saved[i++]);
+        }
+        return result;
+    }
+
+    /// Returns true if the expression refers to an active unrolled loop's iteration variable.
+    bool refersToLoopVars(const Expression& expr) const;
 
     /// Set to true while the main flow pass is visiting the body of a for/foreach
     /// loop. Prevents nested loops encountered during that traversal from
@@ -164,10 +195,35 @@ protected:
         }
     }
 
-    /// Sets the current state as unreachable.
-    void setUnreachable() {
+    /// Sets the current state as unreachable, for the given reason (SVMake K-3000). A state that
+    /// is already unreachable keeps the reason it had.
+    void setUnreachable(UnreachableCause cause = UnreachableCause::Jump) {
         SLANG_ASSERT(!isStateSplit);
-        state = (DERIVED).unreachableState();
+        if (!isReachable(state))
+            cause = causeOf(state);
+        state = unreachableBecause(cause);
+    }
+
+    /// An unreachable state carrying the given reason, where the state type records one.
+    TState unreachableBecause(UnreachableCause cause) {
+        auto result = (DERIVED).unreachableState();
+        if constexpr (requires { result.deadCause; })
+            result.deadCause = cause;
+        return result;
+    }
+
+    static bool isReachable(const TState& s) {
+        if constexpr (requires { s.reachable; })
+            return s.reachable;
+        else
+            return true;
+    }
+
+    static UnreachableCause causeOf(const TState& s) {
+        if constexpr (requires { s.deadCause; })
+            return s.deadCause;
+        else
+            return UnreachableCause::None;
     }
 
     /// Gets the set of states at various return points in a subroutine.
@@ -361,12 +417,23 @@ protected:
         // otherwise we need to merge states for all case items.
         auto [knownBranch, isKnown] = stmt.getKnownBranch(evalContext);
 
+        // SVMake K-3000: inside an unrolled loop, a branch known only through the iteration
+        // variables is dead for some iterations only (LoopDependent: no driver).
+        const auto knownCause = !isKnown ? UnreachableCause::None
+                                : knownWithoutLoopVars([&] {
+                                      return stmt.getKnownBranch(evalContext).second;
+                                  })
+                                    ? UnreachableCause::CaseKnown
+                                    : UnreachableCause::LoopDependent;
+
         auto initialState = std::move(state);
         auto finalState = (DERIVED).unreachableState();
 
         for (auto& item : stmt.items) {
-            if (isKnown && knownBranch != item.stmt)
-                setUnreachable();
+            if (isKnown && knownBranch != item.stmt) {
+                setState((DERIVED).copyState(initialState));
+                setUnreachable(knownCause);
+            }
             else
                 setState((DERIVED).copyState(initialState));
 
@@ -389,18 +456,31 @@ protected:
             // If the case input is fully covered by item expressions,
             // or if we have a statically known branch that is not the
             // default, then we know the default case is never hit.
-            if (covered || (isKnown && knownBranch != stmt.defaultCase))
-                setUnreachable();
+            if (isKnown && knownBranch != stmt.defaultCase) {
+                setState((DERIVED).copyState(initialState));
+                setUnreachable(knownCause);
+            }
+            else if (covered) {
+                // SVMake K-3000: coverage counts two-state values unless FullCaseFourState, so a
+                // four-state selector still takes the default on x or z (12.5); its writes run.
+                setState((DERIVED).copyState(initialState));
+                setUnreachable(stmt.expr.type->isFourState() &&
+                                       !options.flags.has(AnalysisFlags::FullCaseFourState)
+                                   ? UnreachableCause::CaseCoverage4
+                                   : UnreachableCause::CaseCoverage);
+            }
             else
                 setState((DERIVED).copyState(initialState));
 
             visit(*stmt.defaultCase);
             (DERIVED).joinState(finalState, state);
         }
-        else if (!isKnown && !covered) {
+        else if (!covered && (!isKnown || !knownBranch)) {
             // Branch is not statically known and the case input is
             // not fully covered, so we have to assume that no item
             // may be selected and that the initial state is relevant.
+            // A known selector that matches no item selects none (12.5), so the
+            // code after the case runs (SVMake K-3002).
             (DERIVED).joinState(finalState, initialState);
         }
 
@@ -493,7 +573,7 @@ protected:
             // body always executes at least once.
             bodyWillExecute = WillExecute::Yes;
             bodyState = std::move(state);
-            exitState = (DERIVED).unreachableState();
+            exitState = unreachableBecause(UnreachableCause::AfterForever);
         }
 
         auto oldBreakStates = std::move(breakStates);
@@ -505,8 +585,15 @@ protected:
             checkLoopVars(stmt);
 
         if (iterValues.empty()) {
-            if (bodyWillExecute == WillExecute::No)
-                setUnreachable();
+            if (bodyWillExecute == WillExecute::No) {
+                // SVMake K-3000: a bound that depends on an enclosing unrolled loop's
+                // iteration variable is zero-trip for some iterations only.
+                bool loopDependent = stmt.stopExpr && refersToLoopVars(*stmt.stopExpr);
+                for (auto init : stmt.initializers)
+                    loopDependent |= refersToLoopVars(*init);
+                setUnreachable(loopDependent ? UnreachableCause::LoopDependent
+                                             : UnreachableCause::ZeroTrip);
+            }
 
             visit(stmt.body);
             for (auto step : stmt.steps)
@@ -515,7 +602,15 @@ protected:
         else {
             // We have a set of iteration values that we can use to unroll the loop.
             auto savedUnrollFlag = std::exchange(inUnrolledForLoop, true);
+            activeIterVars.push_back(&iterVars);
+            const bool startedReachable = isReachable(state);
             for (size_t i = 0; i < iterValues.size();) {
+                // SVMake K-3000: an iteration that starts unreachable because an earlier one
+                // left the loop is dead only by the iteration count: not a reason for a driver.
+                if (i > 0 && startedReachable && !isReachable(state)) {
+                    if constexpr (requires { state.deadCause; })
+                        state.deadCause = UnreachableCause::LoopDependent;
+                }
                 for (auto& [local, _] : iterVars)
                     *local = std::move(iterValues[i++]);
 
@@ -523,6 +618,7 @@ protected:
                 for (auto step : stmt.steps)
                     visit(*step);
             }
+            activeIterVars.pop_back();
             inUnrolledForLoop = savedUnrollFlag;
         }
 
@@ -616,7 +712,7 @@ protected:
 
         // The exit state is by default unreachable but
         // if there are break statements that could change.
-        loopTail((DERIVED).unreachableState(), std::move(oldBreakStates));
+        loopTail(unreachableBecause(UnreachableCause::AfterForever), std::move(oldBreakStates));
     }
 
     void visitStmt(const WaitStatement& stmt) {
@@ -1137,10 +1233,17 @@ private:
         auto cv = tryEvalBool(expr);
         if (cv) {
             unsplit();
+            // SVMake K-3000: the side this constant rules out is dead for the constant's
+            // reason, or (inside an unrolled loop) for some iterations only when the value
+            // depends on an iteration variable. A side already unreachable keeps its reason.
+            auto cause = !isReachable(state) ? causeOf(state)
+                         : knownWithoutLoopVars([&] { return bool(tryEvalBool(expr)); })
+                             ? UnreachableCause::Constant
+                             : UnreachableCause::LoopDependent;
             if (cv.isTrue())
-                setConditionalState(std::move(state), (DERIVED).unreachableState());
+                setConditionalState(std::move(state), unreachableBecause(cause));
             else
-                setConditionalState((DERIVED).unreachableState(), std::move(state));
+                setConditionalState(unreachableBecause(cause), std::move(state));
         }
         else {
             split();

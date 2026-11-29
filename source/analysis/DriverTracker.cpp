@@ -246,6 +246,36 @@ static bool alreadyReported(ReportedOverlaps& reported, DiagCode code, SourceLoc
     return false;
 }
 
+// SVMake K-3000 (plan review L6): a conflict at a write in code that never runs says so, and why.
+static std::string_view unreachableReason(UnreachableCause cause) {
+    switch (cause) {
+        case UnreachableCause::CaseCoverage4:
+            return "its case items cover every two-state value; it runs only on x or z";
+        case UnreachableCause::CaseCoverage:
+            return "its case items cover every value";
+        case UnreachableCause::CaseKnown:
+            return "its case selector is constant";
+        case UnreachableCause::Constant:
+            return "a constant condition";
+        case UnreachableCause::Jump:
+            return "it follows a return, break, continue, disable or a call that never returns";
+        case UnreachableCause::ZeroTrip:
+            return "its loop never iterates";
+        case UnreachableCause::AfterForever:
+            return "it follows a loop that never exits";
+        default:
+            return "unreachable";
+    }
+}
+
+static void noteUnreachable(Diagnostic& diag, const ValueDriver* first, const ValueDriver* second) {
+    for (auto d : {second, first}) {
+        if (d->flags.has(DriverFlags::Unreachable))
+            diag.addNote(diag::NoteUnreachableDriver, d->getSourceRange())
+                << unreachableReason(d->unreachableCause);
+    }
+}
+
 static void handleOverlap(AnalysisContext& context, const ValueSymbol& symbol,
                           const ValueDriver* first, const ValueDriver* second, bool isNet,
                           bool isUWire, bool isSingleDriverUDNT, const NetType* netType,
@@ -283,6 +313,7 @@ static void handleOverlap(AnalysisContext& context, const ValueSymbol& symbol,
         auto note = code == diag::OutputPortCoercion ? diag::NoteDrivenHere
                                                      : diag::NoteDeclarationHere;
         diag.addNote(note, first->getSourceRange());
+        noteUnreachable(diag, first, second);
         return;
     }
 
@@ -305,6 +336,7 @@ static void handleOverlap(AnalysisContext& context, const ValueSymbol& symbol,
         auto& diag = context.addDiag(symbol, diag::ClockVarTargetAssign, second->getSourceRange());
         diag << symbol.name;
         diag.addNote(diag::NoteReferencedHere, first->getSourceRange());
+        noteUnreachable(diag, first, second);
         return;
     }
 
@@ -372,6 +404,7 @@ static void handleOverlap(AnalysisContext& context, const ValueSymbol& symbol,
     }
 
     addOriginalNote(*first);
+    noteUnreachable(diag, first, second);
 }
 
 void DriverTracker::addDriver(AnalysisContext& context, DriverAlloc& driverAlloc,

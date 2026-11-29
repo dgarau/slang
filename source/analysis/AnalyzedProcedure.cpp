@@ -206,6 +206,36 @@ AnalyzedProcedure::AnalyzedProcedure(AnalysisContext& context, const Symbol& ana
         }
     }
 
+    // SVMake K-3000/K-3001/K-3002: a write in code the flow treats as unreachable is still a
+    // driver (9.2.2.2, 9.2.2.3, 9.2.2.4 and 6.5 are syntactic), flagged with why. One that a
+    // reachable write of the same bits in this procedure already covers adds nothing.
+    for (auto& entry : dfa.getUnreachableLValues()) {
+        auto& symbol = *entry.symbol;
+        if (VariableSymbol::isKind(symbol.kind) &&
+            symbol.as<VariableSymbol>().lifetime == VariableLifetime::Automatic) {
+            continue;
+        }
+
+        ValuePath path(*entry.expr, evalContext);
+        if (!path.lsp || path.rootSymbol() != &symbol)
+            continue;
+
+        auto bounds = path.lspBounds;
+        auto covers = [&](const ValueDriver* d) {
+            return &d->getSymbol() == &symbol && d->getBounds().first <= bounds.first &&
+                   d->getBounds().second >= bounds.second &&
+                   (!d->flags.has(DriverFlags::Unreachable) ||
+                    d->unreachableCause == entry.cause);
+        };
+        if (std::ranges::any_of(drivers, covers))
+            continue;
+
+        auto driver = ValueDriver::create(context.alloc, driverKind, path, analyzedSymbol,
+                                          DriverFlags::Unreachable);
+        driver->unreachableCause = entry.cause;
+        drivers.push_back(driver);
+    }
+
     // Drivers from invoked functions also get added to the procedure,
     // unless we're analyzing a subroutine. For procedures with implicit
     // sensitivity (always_comb, always_latch, and optionally continuous assign),
@@ -325,10 +355,23 @@ void AnalyzedProcedure::buildSensitivityList(AnalysisContext& context, DFAResult
         // It's a little inefficient to be rebuilding this map again
         // after we linearized it, but function calls in always_**
         // blocks should be rare anyway.
+        //
+        // SVMake K-3000: one rule for both sides. A write excludes its bits when it can run
+        // (ValueDriver::canRun: reachable, or dead only by two-state coverage of a four-state
+        // selector), whether it is in the block or in a called function.
         SmallMap<const ValueSymbol*, SymbolBitMap, 2> funcDrivenMap;
         for (auto driver : funcDrivers) {
+            if (!driver->canRun())
+                continue;
             auto& map = funcDrivenMap[&driver->getSymbol()];
             map.unionWith(driver->getBounds(), {}, dfa.getBitMapAllocator());
+        }
+        for (auto driver : drivers) {
+            if (driver->flags.has(DriverFlags::Unreachable) && driver->canRun() &&
+                driver->containingSymbol == analyzedSymbol) {
+                auto& map = funcDrivenMap[&driver->getSymbol()];
+                map.unionWith(driver->getBounds(), {}, dfa.getBitMapAllocator());
+            }
         }
 
         // Merge in the local DFA ranges for each symbol that also has

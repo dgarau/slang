@@ -9,6 +9,7 @@
 
 #include <vector>
 
+#include "slang/analysis/DFAResults.h"
 #include "slang/ast/ValuePath.h"
 #include "slang/text/SourceLocation.h"
 #include "slang/util/Util.h"
@@ -72,9 +73,13 @@ enum class SLANG_EXPORT DriverFlags : uint8_t {
     HasOverrideRange = 1 << 5,
 
     /// The driver connects through an indirect port, such as a modport or ref port.
-    ViaIndirectPort = 1 << 6
+    ViaIndirectPort = 1 << 6,
+
+    /// The write is in code the data flow analysis treats as unreachable (SVMake K-3000):
+    /// still a driver for 9.2.2.2 / 6.5, which are syntactic; see ValueDriver::unreachableCause.
+    Unreachable = 1 << 7
 };
-SLANG_BITMASK(DriverFlags, ViaIndirectPort)
+SLANG_BITMASK(DriverFlags, Unreachable)
 
 /// Represents an expression that drives a value by assigning
 /// to some range of its type.
@@ -96,6 +101,16 @@ public:
 
     /// The source of the driver (procedural block, subroutine, etc).
     DriverSource source;
+
+    /// For a DriverFlags::Unreachable driver, why its code is unreachable (SVMake K-3000).
+    UnreachableCause unreachableCause = UnreachableCause::None;
+
+    /// Indicates whether the driver's write can run: it is reachable, or unreachable only by
+    /// two-state coverage of a four-state case selector (12.5: the default runs on x or z).
+    bool canRun() const {
+        return !flags.has(DriverFlags::Unreachable) ||
+               unreachableCause == UnreachableCause::CaseCoverage4;
+    }
 
     /// Constructs a new ValueDriver instance.
     static ValueDriver* create(BumpAllocator& alloc, DriverKind kind, const ast::ValuePath& path,

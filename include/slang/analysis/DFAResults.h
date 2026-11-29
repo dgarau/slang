@@ -13,6 +13,7 @@
 #include "slang/util/IntervalMap.h"
 #include "slang/util/SmallMap.h"
 #include "slang/util/SmallVector.h"
+#include "slang/util/Util.h"
 
 namespace slang::ast {
 
@@ -28,6 +29,17 @@ class ValueSymbol;
 } // namespace slang::ast
 
 namespace slang::analysis {
+
+/// Why the data flow analysis treats a point in a procedure as unreachable (SVMake K-3000..K-3002).
+/// 9.2.2.2 / 6.5 are syntactic, so a write at such a point is still a driver; the cause says
+/// whether the write can run at all. CaseCoverage4 is the only one that can: a four-state
+/// selector whose items cover every two-state value still takes the default on x or z (12.5).
+/// LoopDependent writes are dead only for some iterations of an unrolled loop and are not drivers.
+#define UNREACHABLE_CAUSE(x) \
+    x(None) x(CaseCoverage4) x(CaseCoverage) x(CaseKnown) x(Constant) x(Jump) x(ZeroTrip) \
+        x(AfterForever) x(LoopDependent)
+SLANG_ENUM_SIZED(UnreachableCause, uint8_t, UNREACHABLE_CAUSE)
+#undef UNREACHABLE_CAUSE
 
 class AnalysisContext;
 class AnalyzedProcedure;
@@ -112,6 +124,18 @@ public:
     /// Gets all of the lvalues used in the procedure.
     std::span<const LValueSymbol> getLValues() const { return lvalues; }
 
+    /// An lvalue written only at a point the analysis treats as unreachable (SVMake K-3000):
+    /// the expression to evaluate for its path, and why the point is unreachable.
+    struct UnreachableLValue {
+        not_null<const ast::ValueSymbol*> symbol;
+        not_null<const ast::Expression*> expr;
+        UnreachableCause cause;
+    };
+
+    /// Gets the lvalues written in code the analysis treats as unreachable. They take no part in
+    /// the flow state; AnalyzedProcedure turns them into drivers flagged DriverFlags::Unreachable.
+    std::span<const UnreachableLValue> getUnreachableLValues() const { return unreachableLValues; }
+
     /// Gets lvalue state for the given symbol, or a nullptr if no state is tracked.
     const LValueSymbol* getLValue(const ast::ValueSymbol& symbol) const;
 
@@ -144,6 +168,9 @@ protected:
     /// Tracks the assigned ranges of each variable across the entire procedure,
     /// even if not all branches assign to it.
     SmallVector<LValueSymbol> lvalues;
+
+    /// Lvalues written in code the analysis treats as unreachable (SVMake K-3000).
+    SmallVector<UnreachableLValue> unreachableLValues;
 
     /// All of the nets and variables that have been read in the procedure.
     ReadSet rvalues;

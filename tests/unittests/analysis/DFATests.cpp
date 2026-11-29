@@ -1981,3 +1981,333 @@ endmodule
     CHECK(severityWith({"no-always-no-timing"}) == DiagnosticSeverity::Ignored);
     CHECK(severityWith({"error=always-no-timing"}) == DiagnosticSeverity::Error);
 }
+
+namespace {
+
+// SVMake K-3000..K-3003 helpers: the drivers slang records for `var` (an instance path), with
+// their Unreachable flag and cause.
+struct DriverInfo {
+    bool unreachable;
+    UnreachableCause cause;
+    uint64_t lo, hi;
+};
+
+struct DeadRun {
+    std::vector<std::string> codes;
+    std::vector<DriverInfo> drivers;
+};
+
+DeadRun deadRun(const std::string& code, std::string_view var, bool fcup = false) {
+    AnalysisOptions options;
+    if (fcup)
+        options.flags |= AnalysisFlags::FullCaseUniquePriority;
+
+    Compilation compilation;
+    AnalysisManager analysisManager(options);
+    auto diags = analyze(code, compilation, analysisManager);
+
+    DeadRun result;
+    for (auto& d : diags)
+        result.codes.emplace_back(toString(d.code));
+    std::ranges::sort(result.codes);
+
+    auto dot = var.find('.');
+    REQUIRE(dot != std::string_view::npos);
+    const Symbol* sym = nullptr;
+    for (auto inst : compilation.getRoot().topInstances) {
+        if (inst->name == var.substr(0, dot))
+            sym = inst->body.find(var.substr(dot + 1));
+    }
+    REQUIRE(sym);
+    for (auto d : analysisManager.getDrivers(sym->as<ValueSymbol>())) {
+        result.drivers.push_back({d->flags.has(DriverFlags::Unreachable), d->unreachableCause,
+                                  d->getBounds().first, d->getBounds().second});
+    }
+    return result;
+}
+
+bool hasCode(const DeadRun& run, std::string_view code) {
+    return std::ranges::find(run.codes, code) != run.codes.end();
+}
+
+} // namespace
+
+TEST_CASE("SVMake K-3000/K-3001/K-3002: a write in code the flow calls unreachable is a driver") {
+    // 9.2.2.2: "The variables assigned on the left-hand side of assignments shall not be
+    // assigned by any other process." It is syntactic: it has no reachability exception (probe
+    // rounds 58 and 59, decision items 463 and 475). In every design an always_comb writes `i`
+    // only where the flow says it cannot run, and an initial writes `i` too.
+    struct Case {
+        const char* name;
+        const char* body; // the always_comb body
+        UnreachableCause cause;
+    };
+    const Case cases[] = {
+        {"DD: a logic case whose items cover every two-state value",
+         "case (s) 2'd0, 2'd1: y = 0; 2'd2, 2'd3: y = 1; default: begin y = 1'bx; i = 1; end "
+         "endcase",
+         UnreachableCause::CaseCoverage4},
+        {"DB: the same with a bit selector",
+         "case (b) 2'd0, 2'd1: y = 0; 2'd2, 2'd3: y = 1; default: begin y = 1'bx; i = 1; end "
+         "endcase",
+         UnreachableCause::CaseCoverage},
+        {"IF0: if (1'b0)", "begin y = 1; if (1'b0) i = 1; end", UnreachableCause::Constant},
+        {"IFP: if (P) with P = 0", "begin y = 1; if (P) i = 1; end", UnreachableCause::Constant},
+        {"KND items: a constant selector's other item",
+         "begin y = 1; case (Q) 2'd0: i = 1; 2'd3: y = 0; endcase end",
+         UnreachableCause::CaseKnown},
+        {"TERN: a constant ?: arm", "begin y = 1; q = 1'b0 ? (i = 1) : 2'd0; end",
+         UnreachableCause::Constant},
+        {"SC: a short-circuited operand", "begin y = 1'b0 && (i++ > 0); end",
+         UnreachableCause::Constant},
+        {"RC: a zero-weight randcase arm", "begin y = 1; randcase 0: i = 1; 1: y = 0; endcase end",
+         UnreachableCause::Constant},
+        {"BRK: after a break", "begin y = 1; for (int k = 0; k < 2; k++) begin break; i = 1; end end",
+         UnreachableCause::Jump},
+        {"CONT: after a continue",
+         "begin y = 1; for (int k = 0; k < 2; k++) begin continue; i = 1; end end",
+         UnreachableCause::Jump},
+        {"DIS: after a disable", "begin : blk y = 1; disable blk; i = 1; end", UnreachableCause::Jump},
+        {"ZT: a zero-trip for", "begin y = 1; for (int k = 0; k < 0; k++) i = 1; end",
+         UnreachableCause::ZeroTrip},
+        {"WH0: while (0)", "begin y = 1; while (0) i = 1; end", UnreachableCause::Constant},
+    };
+
+    for (auto& c : cases) {
+        INFO(c.name);
+        auto code = std::string(R"(
+module t;
+  localparam bit P = 1'b0;
+  localparam logic [1:0] Q = 2'd3;
+  logic [1:0] s, q; bit [1:0] b; logic y; int i;
+  always_comb )") + c.body + R"(
+  initial begin #5 i = 5; end
+endmodule
+)";
+        for (bool fcup : {false, true}) {
+            INFO("FCUP " << fcup);
+            auto run = deadRun(code, "t.i", fcup);
+            CHECK(hasCode(run, "MultipleAlwaysAssigns"));
+            // The write takes no part in the flow state, so no latch is inferred for it.
+            CHECK(!hasCode(run, "InferredLatch"));
+            REQUIRE(run.drivers.size() == 2);
+            auto dead = std::ranges::count_if(run.drivers, [&](auto& d) {
+                return d.unreachable && d.cause == c.cause;
+            });
+            CHECK(dead == 1);
+        }
+    }
+}
+
+TEST_CASE("SVMake K-3000: controls that must not move") {
+    auto wrap = [](const char* items) {
+        return std::string(R"(
+module t;
+  localparam bit P = 1'b0;
+  logic en; logic y; int i;
+  )") + items + R"(
+  initial begin #5 i = 5; end
+endmodule
+)";
+    };
+    // IFV: a variable condition is reachable, as today: the error, and its latch.
+    auto ifv = deadRun(wrap("always_comb begin y = 1; if (en) i = 1; end"), "t.i");
+    CHECK(hasCode(ifv, "MultipleAlwaysAssigns"));
+    CHECK(hasCode(ifv, "InferredLatch"));
+    CHECK(std::ranges::none_of(ifv.drivers, [](auto& d) { return d.unreachable; }));
+
+    // IFG: a false generate-if instantiates nothing (27.5): no procedure, no driver.
+    auto ifg = deadRun(wrap("if (P) begin : g always_comb i = 1; end"), "t.i");
+    CHECK(!hasCode(ifg, "MultipleAlwaysAssigns"));
+    CHECK(ifg.drivers.size() == 1);
+
+    // REP0: repeat (0) is not folded, so it was a reachable driver already.
+    auto rep0 = deadRun(wrap("always_comb begin y = 1; repeat (0) i = 1; end"), "t.i");
+    CHECK(hasCode(rep0, "MultipleAlwaysAssigns"));
+    CHECK(std::ranges::none_of(rep0.drivers, [](auto& d) { return d.unreachable; }));
+}
+
+TEST_CASE("SVMake K-3002: the code after a constant case that matches no item runs") {
+    // 12.5: with no match and no default no item runs, and control continues after the case.
+    auto& code = R"(
+module t;
+  localparam logic [1:0] P = 2'd3;
+  logic y; int i;
+  always_comb begin
+    case (P)
+      2'd0: y = 1'b0;
+      2'd1: y = 1'b1;
+    endcase
+    i = 1;
+  end
+  initial begin #5 i = 5; end
+endmodule
+)";
+    auto run = deadRun(code, "t.i");
+    CHECK(hasCode(run, "MultipleAlwaysAssigns"));
+    REQUIRE(run.drivers.size() == 2);
+    // The write after the case is reachable now, not merely recorded.
+    CHECK(std::ranges::none_of(run.drivers, [](auto& d) { return d.unreachable; }));
+    // y is written only in the items, which no path reaches: no latch is inferred for it (its
+    // writes are drivers, flagged, and take no part in the flow).
+    CHECK(!hasCode(run, "InferredLatch"));
+
+    // Assigned after the case too: no latch on the KND path.
+    auto& code2 = R"(
+module t;
+  localparam logic [1:0] P = 2'd3;
+  logic y;
+  always_comb begin
+    case (P)
+      2'd0: y = 1'b0;
+      2'd1: y = 1'b1;
+    endcase
+    y = 1'b0;
+  end
+endmodule
+)";
+    auto run2 = deadRun(code2, "t.y");
+    CHECK(!hasCode(run2, "InferredLatch"));
+}
+
+TEST_CASE("SVMake K-3000: unrolled loops judge deadness with the loop variables unknown") {
+    auto design = [](const char* first, const char* second, int split = 2) {
+        return fmt::format(R"(
+module t;
+  localparam int SPLIT = {};
+  localparam bit P = 1'b0;
+  localparam int NA = {};
+  logic [1:0] sel; logic a, b, c; logic [3:0] x;
+  always_comb for (int i = 0; i < 4; i++) {}
+  always_comb for (int i = 0; i < 4; i++) {}
+endmodule
+)",
+                           split, split, first, second);
+    };
+
+    // a_loop at every SPLIT: dead only for some iterations, so no driver (accepted, as today).
+    for (int split : {0, 1, 2, 4}) {
+        INFO("SPLIT " << split);
+        auto run = deadRun(design("if (i < SPLIT) x[i] = a;", "if (i >= SPLIT) x[i] = b;", split),
+                           "t.x");
+        CHECK(!hasCode(run, "MultipleAlwaysAssigns"));
+        CHECK(std::ranges::none_of(run.drivers, [](auto& d) { return d.unreachable; }));
+    }
+
+    // (c): a disjunct on the loop variable makes the condition loop-dependent: accepted.
+    auto orRun = deadRun(design("if (i < 2 || P) x[i] = a;", "if (i >= 2) x[i] = b;"), "t.x");
+    CHECK(!hasCode(orRun, "MultipleAlwaysAssigns"));
+
+    // `if (P)` and `if (P && i < 4)` are dead for P's sake in every iteration: per element.
+    for (auto cond : {"if (P) x[i] = a;", "if (P && i < 4) x[i] = a;"}) {
+        INFO(cond);
+        auto run = deadRun(design(cond, "if (i >= 2) x[i] = b;"), "t.x");
+        CHECK(hasCode(run, "MultipleAlwaysAssigns"));
+        CHECK(std::ranges::count_if(run.drivers, [](auto& d) { return d.unreachable; }) == 4);
+    }
+
+    // A conditional break: the iterations after it are dead only by the iteration count.
+    auto brk = deadRun(design("begin if (i == 2) break; x[i] = a; end", "if (i >= 2) x[i] = b;"),
+                       "t.x");
+    CHECK(!hasCode(brk, "MultipleAlwaysAssigns"));
+
+    // (d): the default is coverage-dead only at i = 3, where it runs on x: kept.
+    auto dRun = deadRun(design("case (sel) 0, 1, 2: ; i[1:0]: ; default: x[i] = c; endcase",
+                               "if (i == 3) x[i] = b;"),
+                        "t.x");
+    CHECK(hasCode(dRun, "MultipleAlwaysAssigns"));
+    CHECK(std::ranges::count_if(dRun.drivers, [](auto& d) {
+              return d.unreachable && d.cause == UnreachableCause::CaseCoverage4 && d.lo == 3 &&
+                     d.hi == 3;
+          }) == 1);
+}
+
+TEST_CASE("SVMake K-3000: a zero-trip loop's write drives the whole variable at both ends") {
+    // Round 59 ZT: report. The loop variable is no constant where the driver is made, so
+    // `x[i]` has the longest static prefix `x` (11.5.3), whatever NA is.
+    for (int na : {0, 4}) {
+        INFO("NA " << na);
+        auto code = fmt::format(R"(
+module t;
+  localparam int NA = {};
+  logic [3:0] x, a, b;
+  always_comb for (int i = 0; i < NA; i++) x[i] = a[i];
+  always_comb for (int i = NA; i < 4; i++) x[i] = b[i];
+endmodule
+)",
+                                na);
+        auto run = deadRun(code, "t.x");
+        CHECK(hasCode(run, "MultipleAlwaysAssigns"));
+        CHECK(std::ranges::count_if(run.drivers, [](auto& d) {
+                  return d.unreachable && d.cause == UnreachableCause::ZeroTrip && d.lo == 0 &&
+                         d.hi == 3;
+              }) == 1);
+    }
+}
+
+TEST_CASE("SVMake K-3000: a coverage-dead write excludes its bits from the sensitivity list") {
+    // 9.2.2.2.1 b): variables written within the block are excluded; the default arm of a
+    // four-state selector runs on x, so its write counts, in the block and in a function alike.
+    // A write that can never run is excluded on neither side (as before this change).
+    auto sens = [](const std::string& code) {
+        Compilation compilation;
+        AnalysisManager analysisManager;
+        std::vector<std::string> names;
+        analysisManager.addListener([&](const AnalyzedProcedure& proc) {
+            if (proc.analyzedSymbol->kind == SymbolKind::ProceduralBlock) {
+                for (auto& rr : proc.getSensitivityList().reads)
+                    names.emplace_back(rr.symbol->name);
+            }
+        });
+        analyze(code, compilation, analysisManager);
+        std::ranges::sort(names);
+        return names;
+    };
+    auto cov = sens(R"(
+module t;
+  logic [1:0] s; logic y, i;
+  always_comb begin
+    case (s) 2'd0, 2'd1: y = 0; 2'd2, 2'd3: y = 1; default: begin y = 1'bx; i = 1; end endcase
+    y = y & i;
+  end
+endmodule
+)");
+    CHECK(std::ranges::find(cov, "i") == cov.end());
+
+    auto deadOwn = sens(R"(
+module t;
+  logic y, i;
+  always_comb begin if (1'b0) i = 1; y = i; end
+endmodule
+)");
+    auto deadFunc = sens(R"(
+module t;
+  logic y, i;
+  function automatic void f(); if (1'b0) i = 1; endfunction
+  always_comb begin f(); y = i; end
+endmodule
+)");
+    CHECK(std::ranges::find(deadOwn, "i") != deadOwn.end());
+    CHECK(std::ranges::find(deadFunc, "i") != deadFunc.end());
+}
+
+TEST_CASE("SVMake K-3000: a conflict at an unreachable write says why") {
+    auto& code = R"(
+module t;
+  logic y; int i;
+  always_comb begin y = 1; if (1'b0) i = 1; end
+  initial i = 5;
+endmodule
+)";
+    Compilation compilation;
+    AnalysisManager analysisManager;
+    auto diags = analyze(code, compilation, analysisManager);
+    bool found = false;
+    for (auto& d : diags) {
+        if (d.code != diag::MultipleAlwaysAssigns)
+            continue;
+        for (auto& n : d.notes)
+            found |= n.code == diag::NoteUnreachableDriver;
+    }
+    CHECK(found);
+}

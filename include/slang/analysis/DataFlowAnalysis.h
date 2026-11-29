@@ -512,6 +512,10 @@ protected:
         else if (!result.reachable) {
             result = copyState(other);
         }
+
+        // Two unreachable states: keep a reason for the joined one (SVMake K-3000).
+        if (!result.reachable && !other.reachable && result.deadCause == UnreachableCause::None)
+            result.deadCause = other.deadCause;
     }
 
     void meetState(TState& result, const TState& other) {
@@ -533,6 +537,7 @@ protected:
     TState copyState(const TState& source) {
         TState result;
         result.reachable = source.reachable;
+        result.deadCause = source.deadCause;
         result.assigned.reserve(source.assigned.size());
         for (size_t i = 0; i < source.assigned.size(); i++)
             result.assigned.emplace_back(source.assigned[i].clone(bitMapAllocator));
@@ -620,6 +625,30 @@ private:
     }
 
     void noteReference(const ValuePath& path);
+
+    void noteUnreachableLValue(const ValuePath& path, UnreachableCause cause) {
+        // Dead for some iterations of an unrolled loop only (a condition on the iteration
+        // variable, or an iteration after an earlier one left the loop): not a driver.
+        if (cause == UnreachableCause::LoopDependent)
+            return;
+
+        auto symbol = path.rootSymbol();
+        if (!symbol)
+            return;
+
+        if (this->inUnrolledForLoop) {
+            // The iteration's constants are baked in, as for a reachable write under unrolling.
+            auto cloned = path.clone(context.alloc, this->getEvalContext());
+            if (!cloned.lsp)
+                return;
+            unreachableLValues.push_back({symbol, cloned.lsp, cause});
+        }
+        else if (path.fullExpr) {
+            // The whole lvalue, evaluated again where the driver is made: a loop variable of a
+            // zero-trip loop is no constant there, so `x[i]` drives all of `x` (SVMake K-3000 L8).
+            unreachableLValues.push_back({symbol, path.fullExpr, cause});
+        }
+    }
 };
 
 template<typename TDerived, typename TState>
@@ -630,8 +659,13 @@ void DataFlowAnalysis<TDerived, TState>::noteReference(const ValuePath& initialP
     // is based on whatever level of heuristics we're willing to implement rather than
     // some well defined set of rules in the LRM.
     auto& currState = this->getState();
-    if (!currState.reachable)
+    if (!currState.reachable) {
+        // SVMake K-3000/K-3001: 9.2.2.2 and 6.5 are syntactic, so a write here is still a driver.
+        // It is recorded apart from the flow state, which it must not change.
+        if (isLValue)
+            noteUnreachableLValue(initialPath, currState.deadCause);
         return;
+    }
 
     auto path = initialPath;
     if (this->inUnrolledForLoop) {
@@ -695,6 +729,9 @@ struct SLANG_EXPORT DataFlowState {
 
     /// Whether the control flow that arrived at this point is reachable.
     bool reachable = true;
+
+    /// For an unreachable state, why it is unreachable (SVMake K-3000).
+    UnreachableCause deadCause = UnreachableCause::None;
 
     DataFlowState() = default;
     DataFlowState(DataFlowState&& other) = default;

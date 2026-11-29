@@ -43,6 +43,7 @@ ValueDriver* ValueDriver::create(BumpAllocator& alloc, EvalContext& evalContext,
     // may have a different source that can't otherwise be inferred, so just copy
     // over whatever the constructor set for us.
     result->source = copyFrom.source;
+    result->unreachableCause = copyFrom.unreachableCause;
 
     return result;
 }
