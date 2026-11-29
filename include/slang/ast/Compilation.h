@@ -352,6 +352,12 @@ public:
     /// instances will be elaborated and the compilation finalized. After that you can
     /// no longer make any modifications to the compilation object; any attempts to do
     /// so will result in an exception.
+    /// The bodies a class specialization over an instance-scoped type newly marked
+    /// uncacheable: the using bodies, and the enclosing ones marked above them (SVMake K-2473).
+    std::pair<size_t, size_t> getClassKeyUncacheableCounts() const {
+        return {classKeyUncacheableBodies, classKeyUncacheableAncestors};
+    }
+
     const RootSymbol& getRoot();
 
     /// Gets the root of the design without attempting to finalize it.
@@ -952,6 +958,7 @@ public:
 private:
     friend class Lookup;
     friend class Scope;
+    friend class GenericClassDefSymbol;
     friend struct DiagnosticVisitor;
 
     // Collected information about a resolved bind directive.
@@ -1004,6 +1011,10 @@ private:
     void checkVirtualIfaceInstance(const InstanceSymbol& instance);
     InstanceSideEffects& getOrAddSideEffects(const Symbol& instanceBody);
     void noteCannotCache(const Scope& scope);
+
+    /// As noteCannotCache, for a class specialization over an instance-scoped type
+    /// (SVMake K-2473), counting the bodies it newly marks.
+    void noteCannotCacheForClassKey(const Scope& scope);
     std::pair<DefinitionLookupResult, bool> resolveConfigRule(const Scope& scope,
                                                               const ConfigRule& rule) const;
     std::pair<DefinitionLookupResult, bool> resolveConfigRules(
@@ -1073,6 +1084,8 @@ private:
 
     // Map from instance bodies to side effects applied by them.
     flat_hash_map<const Symbol*, std::unique_ptr<InstanceSideEffects>> instanceSideEffectMap;
+    size_t classKeyUncacheableBodies = 0;
+    size_t classKeyUncacheableAncestors = 0;
 
     // Map from pointers (to symbols, statements, expressions) to their associated attributes.
     flat_hash_map<const void*, std::span<const AttributeSymbol* const>> attributeMap;

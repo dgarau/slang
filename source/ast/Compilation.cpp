@@ -2786,6 +2786,28 @@ void Compilation::noteCannotCache(const Scope& scope) {
     } while (currScope);
 }
 
+void Compilation::noteCannotCacheForClassKey(const Scope& scope) {
+    bool first = true;
+    auto currScope = &scope;
+    do {
+        auto& symbol = currScope->asSymbol();
+        if (symbol.kind == SymbolKind::InstanceBody) {
+            auto& entry = getOrAddSideEffects(symbol);
+            if (entry.cannotCache)
+                break;
+
+            entry.cannotCache = true;
+            if (first)
+                classKeyUncacheableBodies++;
+            else
+                classKeyUncacheableAncestors++;
+            first = false;
+        }
+
+        currScope = symbol.getHierarchicalParent();
+    } while (currScope);
+}
+
 template<typename TDefList>
 auto findDefByLib(TDefList& defList, const SourceLibrary& target)
     -> std::remove_reference_t<decltype(defList[0])> {

@@ -1175,6 +1175,20 @@ const Type* GenericClassDefSymbol::getSpecializationImpl(
     }
 
     classType->genericParameters = paramSymbols.copy(comp);
+
+    // SVMake K-2473 (B1b): a specialization over a type declared inside an instance is that
+    // instance's own (8.25 a, 6.22), so the body using it -- and every body above it -- must be
+    // elaborated for each instance, not shared through the instance cache.
+    if (!forceInvalidParams && !classType->isUninstantiated && !comp.isFrozen()) {
+        bool instanceScoped = false;
+        for (auto type : paramTypes)
+            instanceScoped |= type->hasInstanceScopedPart();
+        for (auto type : typeParams)
+            instanceScoped |= type->hasInstanceScopedPart();
+        if (instanceScoped)
+            comp.noteCannotCacheForClassKey(*context.scope);
+    }
+
     if (!forceInvalidParams) {
         detail::ClassSpecializationKey key(comp, paramValues.copy(comp), paramTypes.copy(comp),
                                            typeParams.copy(comp));
@@ -1279,6 +1293,11 @@ ClassSpecializationKey::ClassSpecializationKey(Compilation& comp,
     savedHash = h;
 }
 
+// SVMake K-2473: copies declared in different instances are unique types (6.22), so they
+// specialize separately (8.25 a); only copies made by specializations of one generic class
+// (a type declared in a parameter default, upstream 2da78106b) stand in for each other.
+static constexpr Type::ElaborationRoots classOnlyRoots{Type::ElaborationRoots::ClassOnly};
+
 bool ClassSpecializationKey::operator==(const ClassSpecializationKey& other) const {
     if (savedHash != other.savedHash || paramValues.size() != other.paramValues.size() ||
         paramTypes.size() != other.paramTypes.size() ||
@@ -1293,7 +1312,7 @@ bool ClassSpecializationKey::operator==(const ClassSpecializationKey& other) con
         const Type* l = *lit;
         const Type* r = *rit;
         if (l && r) {
-            if (!l->isMatchingAcrossElaborations(*r))
+            if (!l->isMatchingAcrossElaborations(*r, classOnlyRoots))
                 return false;
         }
         else if (l != r) {
@@ -1325,7 +1344,7 @@ bool ClassSpecializationKey::operator==(const ClassSpecializationKey& other) con
         if (l && r) {
             // A type declared in the default value of a type parameter (like an
             // inline enum or struct) is created anew in each specialization.
-            if (!l->isMatchingAcrossElaborations(*r))
+            if (!l->isMatchingAcrossElaborations(*r, classOnlyRoots))
                 return false;
         }
         else {

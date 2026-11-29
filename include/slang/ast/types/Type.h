@@ -299,6 +299,27 @@ public:
     /// types are compared through their element and field types.
     bool isMatchingAcrossElaborations(const Type& rhs) const;
 
+    /// Which elaborations' copies isMatchingAcrossElaborations may treat as interchangeable
+    /// (SVMake K-2473, K-2475). Any: copies from bodies of one definition or specializations of
+    /// one generic class (the instance cache). ClassOnly: specializations only, which is the
+    /// class specialization key's rule (8.25 a, 6.22: a type declared inside an instance is
+    /// unique to it). OwnBodies: specializations, or copies each declared in the given body of
+    /// its own key (the virtual interface cache: a type in the interface's own parameter list).
+    struct ElaborationRoots {
+        enum Kind { Any, ClassOnly, OwnBodies } kind = Any;
+        const Symbol* leftOwn = nullptr;
+        const Symbol* rightOwn = nullptr;
+    };
+
+    /// As isMatchingAcrossElaborations, under the given root rule, applied at every level of
+    /// the comparison (array elements, associative indices, enum bases, fields).
+    bool isMatchingAcrossElaborations(const Type& rhs, const ElaborationRoots& roots) const;
+
+    /// Returns true if this type, or a type it is built from (an array's element or index, a
+    /// field's type, a class specialization's arguments, a virtual interface's type
+    /// parameters), is declared inside an instance body (6.22: unique to that instance).
+    bool hasInstanceScopedPart() const;
+
     /// Appends the default member values (7.2.2) reachable from this type, in a fixed walk
     /// order: for each field of an unpacked struct or union, the field and its initializer's
     /// value (see MemberDefault), then the field's own type; for an unpacked array, its

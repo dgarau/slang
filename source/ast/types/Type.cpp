@@ -788,6 +788,10 @@ static bool isSameElaborationTarget(const Symbol& l, const Symbol& r) {
 }
 
 bool Type::isMatchingAcrossElaborations(const Type& rhs) const {
+    return isMatchingAcrossElaborations(rhs, ElaborationRoots{});
+}
+
+bool Type::isMatchingAcrossElaborations(const Type& rhs, const ElaborationRoots& roots) const {
     if (isMatching(rhs))
         return true;
 
@@ -802,10 +806,11 @@ bool Type::isMatchingAcrossElaborations(const Type& rhs) const {
 
         auto li = lt.getAssociativeIndexType();
         auto ri = rt.getAssociativeIndexType();
-        if (bool(li) != bool(ri) || (li && !li->isMatchingAcrossElaborations(*ri)))
+        if (bool(li) != bool(ri) || (li && !li->isMatchingAcrossElaborations(*ri, roots)))
             return false;
 
-        return lt.getArrayElementType()->isMatchingAcrossElaborations(*rt.getArrayElementType());
+        return lt.getArrayElementType()->isMatchingAcrossElaborations(*rt.getArrayElementType(),
+                                                                      roots);
     }
 
     // Copies of one declaration come from the same syntax, in different
@@ -818,12 +823,20 @@ bool Type::isMatchingAcrossElaborations(const Type& rhs) const {
     if (!lroot || !rroot || !isSameElaborationTarget(*lroot, *rroot))
         return false;
 
+    // SVMake K-2473 / K-2475: whose copies may stand in for each other.
+    if (roots.kind != ElaborationRoots::Any && lroot->kind != SymbolKind::ClassType) {
+        if (roots.kind == ElaborationRoots::ClassOnly)
+            return false;
+        if (lroot != roots.leftOwn || rroot != roots.rightOwn)
+            return false;
+    }
+
     // The declaration may depend on parameters of its elaboration,
     // so its contents still need to match.
     if (lt.isEnum()) {
         auto& le = lt.as<EnumType>();
         auto& re = rt.as<EnumType>();
-        if (!le.baseType.isMatchingAcrossElaborations(re.baseType))
+        if (!le.baseType.isMatchingAcrossElaborations(re.baseType, roots))
             return false;
 
         auto lv = le.values();
@@ -842,7 +855,8 @@ bool Type::isMatchingAcrossElaborations(const Type& rhs) const {
         auto rr = rt.as<Scope>().membersOfType<FieldSymbol>();
         auto rit = rr.begin();
         for (auto& field : lr) {
-            if (rit == rr.end() || !field.getType().isMatchingAcrossElaborations(rit->getType()))
+            if (rit == rr.end() ||
+                !field.getType().isMatchingAcrossElaborations(rit->getType(), roots))
                 return false;
             ++rit;
         }
@@ -850,6 +864,77 @@ bool Type::isMatchingAcrossElaborations(const Type& rhs) const {
     }
 
     return true;
+}
+
+static bool hasInstanceScopedPartImpl(const Type& type, int depth) {
+    if (depth > 16)
+        return false;
+
+    auto& ct = type.getCanonicalType();
+    if (ct.isArray()) {
+        if (auto index = ct.getAssociativeIndexType();
+            index && hasInstanceScopedPartImpl(*index, depth + 1)) {
+            return true;
+        }
+        auto elem = ct.getArrayElementType();
+        return elem && hasInstanceScopedPartImpl(*elem, depth + 1);
+    }
+
+    if (ct.isVirtualInterface()) {
+        for (auto param : ct.as<VirtualInterfaceType>().iface.body.getParameters()) {
+            if (param->symbol.kind == SymbolKind::TypeParameter) {
+                if (hasInstanceScopedPartImpl(
+                        param->symbol.as<TypeParameterSymbol>().targetType.getType(), depth + 1)) {
+                    return true;
+                }
+            }
+            else if (hasInstanceScopedPartImpl(param->symbol.as<ParameterSymbol>().getType(),
+                                               depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (ct.isClass()) {
+        // A class declared inside an instance (or a specialization of a generic class declared
+        // there) is unique to that instance (8.25); a package class is not.
+        if (auto root = getElaborationRoot(ct); root && root->kind == SymbolKind::InstanceBody)
+            return true;
+        auto& cls = ct.as<ClassType>();
+        if (!cls.genericClass)
+            return false;
+        for (auto& member : cls.members()) {
+            if (member.kind == SymbolKind::TypeParameter) {
+                if (hasInstanceScopedPartImpl(member.as<TypeParameterSymbol>().targetType.getType(),
+                                              depth + 1)) {
+                    return true;
+                }
+            }
+            else if (member.kind == SymbolKind::Parameter &&
+                     !member.as<ParameterSymbol>().isLocalParam()) {
+                if (hasInstanceScopedPartImpl(member.as<ParameterSymbol>().getType(), depth + 1))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    if (ct.isEnum() || ct.isStruct() || ct.isUnion()) {
+        if (auto root = getElaborationRoot(ct); root && root->kind == SymbolKind::InstanceBody)
+            return true;
+        if (ct.isEnum())
+            return false;
+        for (auto& field : ct.as<Scope>().membersOfType<FieldSymbol>()) {
+            if (hasInstanceScopedPartImpl(field.getType(), depth + 1))
+                return true;
+        }
+    }
+    return false;
+}
+
+bool Type::hasInstanceScopedPart() const {
+    return hasInstanceScopedPartImpl(*this, 0);
 }
 
 bool Type::isIdenticalStructUnion(const Type& rhs) const {

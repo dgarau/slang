@@ -440,81 +440,86 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
         // Once everything has been visited, go back over and check things that might
         // have been influenced by visiting later symbols.
 
-        // For all hierarchical assignments, make sure we actually visited their
-        // target instances and didn't skip them due to caching.
-        while (!compilation.hierarchicalAssignments.empty()) {
-            disableCache = true;
-            auto hierarchicalAssignments = std::move(compilation.hierarchicalAssignments);
-            compilation.hierarchicalAssignments.clear();
+        // SVMake K-2473 (plan review HIGH-1): a class specialization first bound here can mark a
+        // body uncacheable after another instance already reused it, so those instances are
+        // visited on their own and everything below runs again until nothing changes.
+        SmallSet<const Type*, 8> visitedSpecs;
+        SmallSet<const GenericClassDefSymbol*, 8> visitedInvalid;
+        do {
+            // For all hierarchical assignments, make sure we actually visited their
+            // target instances and didn't skip them due to caching.
+            while (!compilation.hierarchicalAssignments.empty()) {
+                disableCache = true;
+                auto hierarchicalAssignments = std::move(compilation.hierarchicalAssignments);
+                compilation.hierarchicalAssignments.clear();
 
-            for (auto hierRef : hierarchicalAssignments) {
-                // Walk the path and visit all instances we find that were previously cached.
-                for (auto& [sym, _] : hierRef->path) {
-                    if (sym->kind == SymbolKind::Instance) {
-                        // If this instance has a canonical pointer it means we previously
-                        // determined we could cache it, so we need to visit it here.
-                        // Additionally we will unset the canonical pointer so that
-                        // we don't try to cache it again in the future.
-                        auto& inst = sym->as<InstanceSymbol>();
-                        if (inst.getCanonicalBody() != nullptr) {
-                            inst.setCanonicalBody(nullptr);
-                            inst.visit(*this);
+                for (auto hierRef : hierarchicalAssignments) {
+                    // Walk the path and visit all instances we find that were previously cached.
+                    for (auto& [sym, _] : hierRef->path) {
+                        if (sym->kind == SymbolKind::Instance) {
+                            // If this instance has a canonical pointer it means we previously
+                            // determined we could cache it, so we need to visit it here.
+                            // Additionally we will unset the canonical pointer so that
+                            // we don't try to cache it again in the future.
+                            auto& inst = sym->as<InstanceSymbol>();
+                            if (inst.getCanonicalBody() != nullptr) {
+                                inst.setCanonicalBody(nullptr);
+                                inst.visit(*this);
+                            }
                         }
                     }
                 }
             }
-        }
 
-        // Check the validity of virtual interface assignments.
-        while (!compilation.virtualIfaceInstances.empty()) {
-            auto vii = std::move(compilation.virtualIfaceInstances);
-            compilation.virtualIfaceInstances.clear();
+            // Check the validity of virtual interface assignments.
+            while (!compilation.virtualIfaceInstances.empty()) {
+                auto vii = std::move(compilation.virtualIfaceInstances);
+                compilation.virtualIfaceInstances.clear();
 
-            for (auto inst : vii) {
-                visitingVirtualIfaceExample = true;
-                inst->visit(*this);
-                visitingVirtualIfaceExample = false;
-                compilation.checkVirtualIfaceInstance(*inst);
-            }
-        }
-
-        // Visiting a specialization can trigger more specializations to be made for the
-        // same or other generic classes, so keep going until nothing new shows up.
-        // specializations() returns a snapshot so it's safe to visit while iterating.
-        //
-        // We also go back over and find generic classes that were never instantiated
-        // and force an empty one to make sure we collect all diagnostics that
-        // don't depend on parameter values. Visiting one of those can itself create
-        // new specializations (e.g. a nested class that extends a specialization of
-        // its enclosing class) so those need to be part of the same loop.
-        //
-        // Note: genericClasses can grow while we iterate (from nested generic classes)
-        // so iterate by index.
-        SmallSet<const Type*, 8> visitedSpecs;
-        SmallSet<const GenericClassDefSymbol*, 8> visitedInvalid;
-        bool didSomething;
-        do {
-            didSomething = false;
-            for (size_t i = 0; i < genericClasses.size(); i++) {
-                for (auto spec : genericClasses[i]->specializations()) {
-                    if (visitedSpecs.emplace(spec).second) {
-                        spec->visit(*this);
-                        didSomething = true;
-                    }
+                for (auto inst : vii) {
+                    visitingVirtualIfaceExample = true;
+                    inst->visit(*this);
+                    visitingVirtualIfaceExample = false;
+                    compilation.checkVirtualIfaceInstance(*inst);
                 }
             }
 
-            if (!didSomething) {
+            // Visiting a specialization can trigger more specializations to be made for the
+            // same or other generic classes, so keep going until nothing new shows up.
+            // specializations() returns a snapshot so it's safe to visit while iterating.
+            //
+            // We also go back over and find generic classes that were never instantiated
+            // and force an empty one to make sure we collect all diagnostics that
+            // don't depend on parameter values. Visiting one of those can itself create
+            // new specializations (e.g. a nested class that extends a specialization of
+            // its enclosing class) so those need to be part of the same loop.
+            //
+            // Note: genericClasses can grow while we iterate (from nested generic classes)
+            // so iterate by index.
+            bool didSomething;
+            do {
+                didSomething = false;
                 for (size_t i = 0; i < genericClasses.size(); i++) {
-                    auto symbol = genericClasses[i];
-                    if (symbol->numSpecializations() == 0 &&
-                        visitedInvalid.emplace(symbol).second) {
-                        symbol->getInvalidSpecialization().visit(*this);
-                        didSomething = true;
+                    for (auto spec : genericClasses[i]->specializations()) {
+                        if (visitedSpecs.emplace(spec).second) {
+                            spec->visit(*this);
+                            didSomething = true;
+                        }
                     }
                 }
-            }
-        } while (didSomething);
+
+                if (!didSomething) {
+                    for (size_t i = 0; i < genericClasses.size(); i++) {
+                        auto symbol = genericClasses[i];
+                        if (symbol->numSpecializations() == 0 &&
+                            visitedInvalid.emplace(symbol).second) {
+                            symbol->getInvalidSpecialization().visit(*this);
+                            didSomething = true;
+                        }
+                    }
+                }
+            } while (didSomething);
+        } while (revisitUncacheable());
 
         // Visit all attributes and force their values to resolve.
         // Map is copied in case binding the expression causes map mutation
@@ -572,8 +577,10 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
 
         // If we haven't resolved the side effects entry yet do that now.
         // We do this opportunistically here because we know we have a cache hit.
+        // A missing entry is looked up again on every hit: a body can be marked after the
+        // first hit (SVMake K-2473: a class specialization bound later in the visit).
         auto& entry = it->second;
-        if (!entry.sideEffects) {
+        if (!entry.sideEffects || !*entry.sideEffects) {
             if (auto sideEffectIt = compilation.instanceSideEffectMap.find(entry.canonicalBody);
                 sideEffectIt != compilation.instanceSideEffectMap.end()) {
                 entry.sideEffects = sideEffectIt->second.get();
@@ -599,6 +606,7 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
         // in other instances to facilitate downstream consumers in not needing to recreate
         // this duplication detection logic again.
         symbol.setCanonicalBody(entry.canonicalBody);
+        reusingInstances.push_back(&symbol);
 
         // If this is an interface or an instance instantiated within an interface
         // we want to return false so that we continue visiting the body. This is
@@ -617,6 +625,30 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
         return true;
     }
 
+    // Visits on their own the instances given a canonical body that has since been marked
+    // uncacheable (SVMake K-2473). Returns true if it visited any.
+    bool revisitUncacheable() {
+        bool any = false;
+        for (size_t i = 0; i < reusingInstances.size(); i++) {
+            auto inst = reusingInstances[i];
+            auto canonical = inst->getCanonicalBody();
+            if (!canonical)
+                continue;
+
+            auto it = compilation.instanceSideEffectMap.find(canonical);
+            if (it == compilation.instanceSideEffectMap.end() || !it->second->cannotCache)
+                continue;
+
+            inst->setCanonicalBody(nullptr);
+            auto savedDisable = std::exchange(disableCache, true);
+            inst->visit(*this);
+            disableCache = savedDisable;
+            numRevisited++;
+            any = true;
+        }
+        return any;
+    }
+
     struct InstanceCacheEntry {
         not_null<const InstanceBodySymbol*> canonicalBody;
         std::optional<const Compilation::InstanceSideEffects*> sideEffects;
@@ -633,6 +665,10 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
     bool hierarchyProblem = false;
     bool visitingVirtualIfaceExample = false;
     flat_hash_map<InstanceCacheKey, InstanceCacheEntry> instanceCache;
+    SmallVector<const InstanceSymbol*> reusingInstances;
+
+    /// Instances visited on their own by revisitUncacheable (SVMake K-2473).
+    size_t numRevisited = 0;
     flat_hash_set<const InstanceBodySymbol*> activeInstanceBodies;
     flat_hash_set<const DefinitionSymbol*> usedIfacePorts;
     SmallVector<const GenericClassDefSymbol*> genericClasses;

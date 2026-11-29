@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 #include "Test.h"
+#include "slang/ast/symbols/BlockSymbols.h"
+#include "slang/ast/symbols/ClassSymbols.h"
 #include <fmt/format.h>
 
 #include "slang/ast/symbols/CompilationUnitSymbols.h"
@@ -2686,4 +2688,129 @@ endmodule
     };
     CHECK(spec("a_t") == spec("b_t"));
     CHECK(isShared(root, "top.u1"));
+}
+
+// SVMake K-2473: 6.22 "each instance with a user-defined type declared inside the instance creates
+// a unique type"; 8.25 a): specializations are shared only between matching type arguments. So
+// copies of one local typedef in two instances give two specializations, and the bodies that use
+// them are not shared through the instance cache (probe round 58 CL0-CL6, decision item 463).
+namespace {
+const Type* specOf(const RootSymbol& root, std::string_view path, std::string_view alias = "c_t") {
+    auto sym = root.lookupName(path);
+    REQUIRE(sym);
+    const Scope* scope = sym->kind == SymbolKind::Instance
+                             ? static_cast<const Scope*>(&sym->as<InstanceSymbol>().body)
+                             : static_cast<const Scope*>(&sym->as<GenerateBlockSymbol>());
+    auto found = scope->find(alias);
+    REQUIRE(found);
+    return &found->as<TypeAliasType>().targetType.getType().getCanonicalType();
+}
+} // namespace
+
+TEST_CASE("SVMake K-2473: copies declared in different instances specialize apart") {
+    auto tree = SyntaxTree::fromText(R"(
+package pc; class C #(type T = int); static int n; endclass endpackage
+package p0; typedef struct { int x; } s_t; endpackage
+package p1; typedef struct { int x; } s_t; endpackage
+package p2; typedef struct { int x; } s_t; endpackage
+package q1; typedef int i_t; endpackage
+package q2; typedef int i_t; endpackage
+module w #(int K = 1);
+  typedef struct { int x; } s_t;
+  typedef s_t arr_t [2];
+  typedef pc::C#(s_t) c_t;
+  typedef pc::C#(arr_t) a_t;
+  typedef pc::C#(p0::s_t) shared_t;
+endmodule
+module t;
+  w #(1) w1();
+  w #(10) w2();
+  typedef struct { int x; } a3_t;
+  typedef struct { int x; } b3_t;
+  typedef p1::s_t r_t;
+  typedef pc::C#(p1::s_t) cl2a; typedef pc::C#(p2::s_t) cl2b;
+  typedef pc::C#(a3_t) cl3a; typedef pc::C#(b3_t) cl3b;
+  typedef pc::C#(r_t) cl4a; typedef pc::C#(p1::s_t) cl4b;
+  typedef pc::C#(q1::i_t) cl5a; typedef pc::C#(q2::i_t) cl5b;
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& root = compilation.getRoot();
+    CHECK(specOf(root, "t.w1") != specOf(root, "t.w2"));                         // CL1P
+    CHECK(specOf(root, "t.w1", "a_t") != specOf(root, "t.w2", "a_t"));           // b_arr
+    CHECK(specOf(root, "t.w1", "shared_t") == specOf(root, "t.w2", "shared_t")); // CL0
+    CHECK(specOf(root, "t", "cl2a") != specOf(root, "t", "cl2b"));               // CL2
+    CHECK(specOf(root, "t", "cl3a") != specOf(root, "t", "cl3b"));               // CL3
+    CHECK(specOf(root, "t", "cl4a") == specOf(root, "t", "cl4b"));               // CL4
+    CHECK(specOf(root, "t", "cl5a") == specOf(root, "t", "cl5b"));               // CL5
+}
+
+TEST_CASE("SVMake K-2473: generate-local copies in one instance specialize apart") {
+    auto tree = SyntaxTree::fromText(R"(
+package pc; class C #(type T = int); static int n; endclass endpackage
+module t;
+  for (genvar g = 0; g < 2; g++) begin : gb
+    typedef struct { int x; } s_t;
+    typedef pc::C#(s_t) c_t;
+  end
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& root = compilation.getRoot();
+    CHECK(specOf(root, "t.gb[0]") != specOf(root, "t.gb[1]"));
+}
+
+TEST_CASE("SVMake K-2473: a body using an instance-scoped specialization is not shared") {
+    auto tree = SyntaxTree::fromText(R"(
+package pc; class C #(type T = int); static int n; endclass endpackage
+module w;
+  typedef struct { int x; } s_t;
+  initial pc::C#(s_t)::n += 1;
+endmodule
+module show #(type T = int);
+  initial pc::C#(T)::n += 1;
+endmodule
+module wrap #(int TAG = 0);
+  typedef struct { int x; } s_t;
+  show #(.T(s_t)) u();
+endmodule
+module plain;
+  typedef struct { int x; } s_t;
+  s_t v;
+endmodule
+module late;
+  typedef struct { int x; } s_t;
+  class K #(int N = 1);
+    static function void bump(); pc::C#(s_t)::n += 1; endfunction
+  endclass
+  initial K#(1)::bump();
+endmodule
+module t;
+  w w1(); w w2();                       // CL1
+  wrap #(1) x1(); wrap #(2) x2();       // b_nest
+  plain p1(); plain p2();               // control: no class use, still shared
+  late l1(); late l2();                 // LM: the use is first bound in finalize()
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& root = compilation.getRoot();
+    auto canonical = [&](std::string_view path) {
+        return root.lookupName<InstanceSymbol>(path).getCanonicalBody();
+    };
+    CHECK(canonical("t.w2") == nullptr);
+    CHECK(canonical("t.x2.u") == nullptr);
+    CHECK(canonical("t.p2") != nullptr);
+    CHECK(canonical("t.l2") == nullptr); // late mark
+    auto [bodies, ancestors] = compilation.getClassKeyUncacheableCounts();
+    CHECK(bodies >= 3);
+    (void)ancestors;
 }
