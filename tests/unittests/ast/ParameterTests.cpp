@@ -2748,6 +2748,25 @@ endmodule
     CHECK(specOf(root, "t", "cl5a") == specOf(root, "t", "cl5b"));               // CL5
 }
 
+TEST_CASE("SVMake K-2473: copies made by two class specializations still compare their defaults") {
+    // ClassType roots stay interchangeable (upstream 2da78106b); K-2470's member-default list is
+    // then what keeps K#(0)::s_t and K#(1)::s_t apart (their defaults are 0 and 1).
+    auto tree = SyntaxTree::fromText(R"(
+package pc; class C #(type T = int); static int n; endclass endpackage
+class K #(int N = 0); typedef struct { int x = N; } s_t; endclass
+module t;
+  typedef pc::C#(K#(0)::s_t) k0_t;
+  typedef pc::C#(K#(1)::s_t) k1_t;
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& root = compilation.getRoot();
+    CHECK(specOf(root, "t", "k0_t") != specOf(root, "t", "k1_t"));
+}
+
 TEST_CASE("SVMake K-2473: generate-local copies in one instance specialize apart") {
     auto tree = SyntaxTree::fromText(R"(
 package pc; class C #(type T = int); static int n; endclass endpackage

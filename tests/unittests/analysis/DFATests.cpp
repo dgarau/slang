@@ -2216,6 +2216,11 @@ endmodule
                        "t.x");
     CHECK(!hasCode(brk, "MultipleAlwaysAssigns"));
 
+    // An unconditional break after the first write: iterations 1..3 never run, only because the
+    // first one left the loop (plan review C2, mutant C2m4).
+    auto brk0 = deadRun(design("begin x[i] = a; break; end", "if (i == 3) x[i] = b;"), "t.x");
+    CHECK(!hasCode(brk0, "MultipleAlwaysAssigns"));
+
     // (d): the default is coverage-dead only at i = 3, where it runs on x: kept.
     auto dRun = deadRun(design("case (sel) 0, 1, 2: ; i[1:0]: ; default: x[i] = c; endcase",
                                "if (i == 3) x[i] = b;"),
@@ -2338,6 +2343,23 @@ endmodule
     auto off = deadRun(code, "t.z", false);
     CHECK(on.codes == off.codes);
     CHECK(!hasCode(on, "InferredLatch"));
+
+    // With another unique case in the procedure the flow-only pass runs; pc1's case is still
+    // decided by its known branch there, so the code after it runs (mutant A3m): q's conditional
+    // write after the case infers a latch with FCUP on too; w's (the assumed-covered case) does not.
+    auto& two = R"(
+module t;
+  localparam logic [1:0] P = 2'd3;
+  logic [1:0] s; logic en, y, w, q;
+  always_comb begin
+    unique case (s) 2'd0: w = 1'b0; 2'd1: w = 1'b1; endcase
+    unique case (P) 2'd0: y = 1'b0; 2'd1: y = 1'b1; default: ; endcase
+    if (en) q = 1'b1;
+  end
+endmodule
+)";
+    CHECK(std::ranges::count(deadRun(two, "t.q", true).codes, "InferredLatch") == 1);
+    CHECK(std::ranges::count(deadRun(two, "t.q", false).codes, "InferredLatch") == 2);
 
     // A unique case with a known no-match and no default (PUN): no flow-only pass is needed.
     auto& pun = R"(
