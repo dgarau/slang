@@ -1814,7 +1814,12 @@ endmodule
         CHECK(on.codes == c.on);
         CHECK(off.codes == c.off);
         CHECK(on.drivers == off.drivers);
-        CHECK(on.stats.numFlowOnlyPasses >= 1);
+        // SVMake K-3003 (L1): a known selector gives FCUP nothing to assume, so pc1 runs no
+        // flow-only pass.
+        if (std::string_view(c.name).starts_with("pc1"))
+            CHECK(on.stats.numFlowOnlyPasses == 0);
+        else
+            CHECK(on.stats.numFlowOnlyPasses >= 1);
         CHECK(off.stats.numFlowOnlyPasses == 0);
     }
 }
@@ -2310,4 +2315,42 @@ endmodule
             found |= n.code == diag::NoteUnreachableDriver;
     }
     CHECK(found);
+}
+
+TEST_CASE("SVMake K-3003: FullCaseUniquePriority does not override a known branch") {
+    // pc1: the constant selects the default, so the code after the case runs in both passes
+    // and the joined-flow codes are FCUP-off's: `y` is assigned on every path, no latch.
+    auto& code = R"(
+module t;
+  localparam logic [1:0] P = 2'd3;
+  logic y, z;
+  always_comb begin
+    unique case (P)
+      2'd0: y = 1'b0;
+      2'd1: y = 1'b1;
+      default: y = 1'bx;
+    endcase
+    z = y;
+  end
+endmodule
+)";
+    auto on = deadRun(code, "t.z", true);
+    auto off = deadRun(code, "t.z", false);
+    CHECK(on.codes == off.codes);
+    CHECK(!hasCode(on, "InferredLatch"));
+
+    // A unique case with a known no-match and no default (PUN): no flow-only pass is needed.
+    auto& pun = R"(
+module t;
+  localparam logic [1:0] P = 2'd3;
+  logic y;
+  always_comb begin unique case (P) 2'd0: y = 1'b0; 2'd1: y = 1'b1; endcase y = 1'b0; end
+endmodule
+)";
+    AnalysisOptions options;
+    options.flags |= AnalysisFlags::FullCaseUniquePriority;
+    Compilation compilation;
+    AnalysisManager analysisManager(options);
+    analyze(pun, compilation, analysisManager);
+    CHECK(analysisManager.getStats().numFlowOnlyPasses == 0);
 }

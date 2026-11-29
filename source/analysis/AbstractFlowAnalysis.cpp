@@ -303,7 +303,8 @@ bool FlowAnalysisBase::isFullyCovered(const CaseStatement& stmt, const Statement
 
     // If the case statement asserts it has full coverage, and our flags allow it,
     // assume full coverage without checking.
-    if (options.flags.has(AnalysisFlags::FullCaseUniquePriority) &&
+    // A known selector is not assumed over: the known branch decides (SVMake K-3003).
+    if (options.flags.has(AnalysisFlags::FullCaseUniquePriority) && !isKnown &&
         (stmt.check == UniquePriorityCheck::Unique ||
          stmt.check == UniquePriorityCheck::Priority)) {
         return true;

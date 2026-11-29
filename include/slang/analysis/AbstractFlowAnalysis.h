@@ -447,8 +447,10 @@ protected:
         // Determine whether the case statement has full coverage of all possible
         // inputs, such that we're guaranteed to select one of the case items.
         const bool covered = isFullyCovered(stmt, knownBranch, isKnown);
-        if (!covered && (stmt.check == UniquePriorityCheck::Unique ||
-                         stmt.check == UniquePriorityCheck::Priority)) {
+        // A known selector gives FullCaseUniquePriority nothing to assume (SVMake K-3003, L1).
+        if (!covered && !isKnown &&
+            (stmt.check == UniquePriorityCheck::Unique ||
+             stmt.check == UniquePriorityCheck::Priority)) {
             fcupWouldAssume = true;
         }
 
