@@ -436,7 +436,17 @@ ProceduralBlockSymbol& ProceduralBlockSymbol::createProceduralBlock(
 // (and parses as a system name) only in Verilog-AMS source, so this is VAMS-only by syntax. A
 // cross() that is not a valid digital event control (`posedge cross(...)`, `x = cross(...)`)
 // is an error at binding and leaves its variable unused.
+//
+// SVMake VAMS-OWED (C6F-L3): the walk runs only when the compilation has a VAMS definition. A
+// `cross` call binds to the analog builtin only inside a VAMS scope (Lookup.cpp, isVamsScope), so
+// without one no hidden variable could be used. The gate is compilation-wide, not per scope: a
+// generate block gets its members before it is attached to its parent, so a parent walk from
+// here would read "not VAMS" inside every generate block.
 static void addVamsA2DVariables(Scope& scope, const StatementSyntax& stmtSyntax) {
+    auto& compilation = scope.getCompilation();
+    if (!compilation.hasVamsDefinitions())
+        return;
+    compilation.noteVamsA2DWalk();
     struct Visitor : public SyntaxVisitor<Visitor> {
         Scope& scope;
         explicit Visitor(Scope& scope) : scope(scope) {}

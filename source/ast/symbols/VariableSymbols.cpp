@@ -288,6 +288,8 @@ void VariableSymbol::serializeTo(ASTSerializer& serializer) const {
             str += "checker_free,";
         if (flags.has(VariableFlags::RefStatic))
             str += "ref_static,";
+        if (flags.has(VariableFlags::VamsA2D))
+            str += "vams_a2d,"; // SVMake VAMS-OWED (C6F-L4)
         if (!str.empty()) {
             str.pop_back();
             serializer.write("flags", str);

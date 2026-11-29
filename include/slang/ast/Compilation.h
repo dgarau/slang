@@ -552,6 +552,18 @@ public:
     /// SVMake VAMS P0.4 C6: records @a var as the next hidden A2D event variable of @a scope.
     void addVamsA2DVariable(const Scope& scope, const VariableSymbol& var);
 
+    /// SVMake VAMS-OWED (C6F-L3): true once a Verilog-AMS definition (DefinitionSymbol::isVams)
+    /// has been created. A `cross` call binds to the analog builtin only inside a VAMS scope
+    /// (Lookup: isVamsScope), so a compilation with no VAMS definition needs no A2D walk.
+    bool hasVamsDefinitions() const { return anyVamsDefinition; }
+
+    /// SVMake VAMS-OWED (C6F-L3): the number of per-procedural-block A2D walks run so far
+    /// (tests only: a plain-SV compilation runs none).
+    size_t getVamsA2DWalkCount() const { return vamsA2DWalkCount; }
+
+    /// SVMake VAMS-OWED (C6F-L3): counts one A2D walk.
+    void noteVamsA2DWalk() { vamsA2DWalkCount++; }
+
     /// SVMake VAMS P0.1: registers a nature or discipline declared in @a unit.
     void addNature(const syntax::NatureDeclarationSyntax& syntax, const Scope& unit);
     void addDiscipline(const syntax::DisciplineDeclarationSyntax& syntax, const Scope& unit);
@@ -1105,6 +1117,10 @@ private:
 
     // SVMake VAMS P0.4 C6: hidden A2D event variables, per scope, in source order.
     flat_hash_map<const Scope*, std::vector<const VariableSymbol*>> vamsA2DVariables;
+
+    // SVMake VAMS-OWED (C6F-L3): any VAMS definition created; A2D walks run.
+    bool anyVamsDefinition = false;
+    size_t vamsA2DWalkCount = 0;
 
     // A list of known system subroutines, indexed via KnownSystemName values.
     std::vector<std::shared_ptr<SystemSubroutine>> systemSubroutines;

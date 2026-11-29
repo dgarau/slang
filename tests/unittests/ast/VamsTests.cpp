@@ -1493,6 +1493,110 @@ endmodule
     CHECK(genVars[1]->getHierarchicalPath() == "top.g[1].__vams_a2d_0");
 }
 
+TEST_CASE("VAMS-OWED C6F-L3: the A2D walk is gated on a VAMS definition") {
+    // Plain SystemVerilog, with procedural blocks and a covergroup cross: no walk at all.
+    auto plain = SyntaxTree::fromText(R"(
+module p;
+    logic clk, a, b;
+    int n;
+    always @(posedge clk) n <= n + 1;
+    always_comb b = a;
+    initial n = 0;
+    covergroup cg @(posedge clk);
+        ca: coverpoint a;
+        cb: coverpoint b;
+        cross ca, cb;
+    endgroup
+    cg c = new;
+endmodule
+)");
+    {
+        Compilation compilation;
+        compilation.addSyntaxTree(plain);
+        NO_COMPILATION_ERRORS;
+        CHECK(!compilation.hasVamsDefinitions());
+        CHECK(compilation.getVamsA2DWalkCount() == 0);
+    }
+
+    // A VAMS design: a digital @(cross) in a generate-if block and in a generate-for block. Both
+    // blocks get their members before they are attached to the module, so a parent-walking gate
+    // would drop both variables.
+    auto tree = vamsTree(R"(
+`include "disciplines.vams"
+module top;
+    parameter integer USE = 1;
+    electrical a;
+    reg q;
+    if (USE) begin : g_if
+        always @(cross(V(a) - 0.5)) q = 1;
+    end
+    for (genvar i = 0; i < 2; i++) begin : g_for
+        always @(cross(V(a) - i)) q = i;
+    end
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+    CHECK(compilation.hasVamsDefinitions());
+
+    auto& top = compilation.getRoot().lookupName<InstanceSymbol>("top").body;
+    std::vector<std::string> paths;
+    top.visit(makeVisitor([&](auto& v, const GenerateBlockSymbol& block) {
+        for (auto var : a2dVars(block))
+            paths.push_back(var->getHierarchicalPath());
+        v.visitDefault(block);
+    }));
+    REQUIRE(paths.size() == 3);
+    CHECK(paths[0] == "top.g_if.__vams_a2d_0");
+    CHECK(paths[1] == "top.g_for[0].__vams_a2d_0");
+    CHECK(paths[2] == "top.g_for[1].__vams_a2d_0");
+    CHECK(compilation.getVamsA2DWalkCount() >= 3);
+}
+
+TEST_CASE("VAMS-OWED C6F-L4: an A2D variable serializes its vams_a2d flag") {
+    auto tree = vamsTree(R"(
+`include "disciplines.vams"
+module top;
+    electrical a;
+    reg q;
+    always @(cross(V(a) - 0.5)) q = 1;
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+    auto& top = compilation.getRoot().lookupName<InstanceSymbol>("top").body;
+    auto vars = a2dVars(top);
+    REQUIRE(vars.size() == 1);
+    JsonWriter writer;
+    ASTSerializer serializer(compilation, writer);
+    serializer.serialize(*vars[0]);
+    std::string json(writer.view());
+    CHECK(json.find("compiler_generated,vams_a2d") != std::string::npos);
+
+    // Plain SV keeps its JSON: a covergroup's option variable is compiler_generated only.
+    auto plain = SyntaxTree::fromText(R"(
+module p;
+    logic clk, a;
+    covergroup cg @(posedge clk);
+        coverpoint a;
+    endgroup
+endmodule
+)");
+    {
+        Compilation compilation;
+        compilation.addSyntaxTree(plain);
+        NO_COMPILATION_ERRORS;
+        JsonWriter pw;
+        ASTSerializer ps(compilation, pw);
+        ps.serialize(compilation.getRoot());
+        std::string pjson(pw.view());
+        CHECK(pjson.find("vams_a2d") == std::string::npos);
+        CHECK(pjson.find("compiler_generated") != std::string::npos);
+    }
+}
+
 TEST_CASE("VAMS P0.4 C6: user code cannot name an A2D variable") {
     auto tree = vamsTree(R"(
 `include "disciplines.vams"
