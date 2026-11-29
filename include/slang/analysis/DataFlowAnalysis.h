@@ -513,9 +513,11 @@ protected:
             result = copyState(other);
         }
 
-        // Two unreachable states: keep a reason for the joined one (SVMake K-3000).
-        if (!result.reachable && !other.reachable && result.deadCause == UnreachableCause::None)
-            result.deadCause = other.deadCause;
+        // Two unreachable states: the joined point is as alive as its most alive edge (a join is a
+        // disjunction): CaseCoverage4 (runs on x/z), then LoopDependent / AfterLoopExit (dead only
+        // for this iteration), then the first other reason (SVMake K-3000, closing review HIGH-1/3).
+        if (!result.reachable && !other.reachable)
+            result.deadCause = joinedCause(result.deadCause, other.deadCause);
     }
 
     void meetState(TState& result, const TState& other) {
@@ -542,6 +544,23 @@ protected:
         for (size_t i = 0; i < source.assigned.size(); i++)
             result.assigned.emplace_back(source.assigned[i].clone(bitMapAllocator));
         return result;
+    }
+
+    static UnreachableCause joinedCause(UnreachableCause a, UnreachableCause b) {
+        auto rank = [](UnreachableCause c) {
+            switch (c) {
+                case UnreachableCause::CaseCoverage4:
+                    return 3;
+                case UnreachableCause::LoopDependent:
+                case UnreachableCause::AfterLoopExit:
+                    return 2;
+                case UnreachableCause::None:
+                    return 0;
+                default:
+                    return 1;
+            }
+        };
+        return rank(b) > rank(a) ? b : a;
     }
 
     TState unreachableState() const {
@@ -626,11 +645,30 @@ private:
 
     void noteReference(const ValuePath& path);
 
+    // The original lvalue expressions dead for a reason of their own in an unrolled iteration that
+    // started live, with that reason (SVMake K-3000).
+    flat_hash_map<const Expression*, UnreachableCause> deadInLiveIteration;
+
     void noteUnreachableLValue(const ValuePath& path, UnreachableCause cause) {
         // Dead for some iterations of an unrolled loop only (a condition on the iteration
-        // variable, or an iteration after an earlier one left the loop): not a driver.
+        // variable): not a driver.
         if (cause == UnreachableCause::LoopDependent)
             return;
+
+        // SVMake K-3000 (closing review MEDIUM-6): after a loop exit, a write is a driver only if
+        // the same write was already dead for a reason of its own in an iteration that started
+        // live (`if (P) break; x[i] = a;` drives every element; `x[i] = a; break;` none after 0).
+        if (this->inUnrolledForLoop) {
+            if (cause == UnreachableCause::AfterLoopExit) {
+                auto it = deadInLiveIteration.find(path.fullExpr);
+                if (it == deadInLiveIteration.end())
+                    return;
+                cause = it->second;
+            }
+            else if (this->iterationStartedReachable && path.fullExpr) {
+                deadInLiveIteration.emplace(path.fullExpr, cause);
+            }
+        }
 
         auto symbol = path.rootSymbol();
         if (!symbol)

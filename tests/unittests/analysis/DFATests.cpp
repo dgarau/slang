@@ -2376,3 +2376,144 @@ endmodule
     analyze(pun, compilation, analysisManager);
     CHECK(analysisManager.getStats().numFlowOnlyPasses == 0);
 }
+
+TEST_CASE("SVMake K-3000: dead causes join as a lattice and nest as a conjunction (closing review)") {
+    auto loop = [](const char* body, const char* other) {
+        return fmt::format(R"(
+module t;
+  localparam bit P = 1'b1;
+  logic a, b; logic [3:0] x;
+  always_comb for (int i = 0; i < 4; i++) begin {} end
+  always_comb begin {} end
+endmodule
+)",
+                           body, other);
+    };
+    // HIGH-1: legal early exits, either polarity: accepted.
+    for (auto body : {"if (i == 2) break; x[i] = a;", "if (i != 2) ; else break; x[i] = a;",
+                      "case (i) 2: break; default: ; endcase x[i] = a;",
+                      "if (i < 2) ; else continue; x[i] = a;", "if (i >= 2) continue; x[i] = a;",
+                      "if (i < 2) x[i] = a; else break;"}) {
+        INFO(body);
+        auto run = deadRun(loop(body, "x[2] = b; x[3] = b;"), "t.x");
+        CHECK(!hasCode(run, "MultipleAlwaysAssigns"));
+    }
+    // MEDIUM-6: an exit that does not depend on i leaves every element's write dead: each is a
+    // driver, whichever element the other writer touches.
+    for (auto body : {"if (P) break; x[i] = a;", "break; x[i] = a;"}) {
+        for (auto other : {"x[0] = b;", "x[2] = b;"}) {
+            INFO(body << " / " << other);
+            auto run = deadRun(loop(body, other), "t.x");
+            CHECK(hasCode(run, "MultipleAlwaysAssigns"));
+        }
+    }
+    // ... but a write that ran live before the exit is no driver after it.
+    auto live = deadRun(loop("x[i] = a; break;", "x[2] = b;"), "t.x");
+    CHECK(!hasCode(live, "MultipleAlwaysAssigns"));
+
+    // HIGH-2: a constant-dead write inside a coverage-dead default cannot run.
+    auto nest = deadRun(R"(
+module t; logic [1:0] s; logic y; int i;
+  always_comb begin case (s) 2'd0, 2'd1, 2'd2, 2'd3: ; default: if (1'b0) i = 1; endcase y = i[0]; end
+endmodule
+)",
+                        "t.i");
+    REQUIRE(nest.drivers.size() == 1);
+    CHECK(nest.drivers[0].cause == UnreachableCause::Constant);
+
+    // HIGH-2 (nest_loop): an a_loop inside a coverage-dead default stays accepted.
+    auto nestLoop = deadRun(R"(
+module t; logic [1:0] s; logic a, b; logic [3:0] x;
+  always_comb case (s) 2'd0, 2'd1, 2'd2, 2'd3: ; default: for (int i = 0; i < 4; i++) if (i < 2) x[i] = a; endcase
+  always_comb for (int i = 0; i < 4; i++) if (i >= 2) x[i] = b;
+endmodule
+)",
+                            "t.x");
+    CHECK(!hasCode(nestLoop, "MultipleAlwaysAssigns"));
+
+    // HIGH-3 (dd_after): the code after a covered case whose items all jump runs on x, via the default.
+    auto after = deadRun(R"(
+module t; logic [1:0] s; logic i;
+  always_comb begin : blk
+    case (s) 2'd0, 2'd1, 2'd2, 2'd3: disable blk; default: ; endcase
+    i = 1'b1;
+  end
+endmodule
+)",
+                         "t.i");
+    REQUIRE(after.drivers.size() == 1);
+    CHECK(after.drivers[0].cause == UnreachableCause::CaseCoverage4);
+
+    // MEDIUM-1: casex treats x as don't-care, so its default never runs; casez's still does on x.
+    auto cx = deadRun(R"(
+module t; logic [1:0] s; int i;
+  always_comb begin casex (s) 2'b?0, 2'b?1: ; default: i = 1; endcase end
+endmodule
+)",
+                      "t.i");
+    REQUIRE(cx.drivers.size() == 1);
+    CHECK(cx.drivers[0].cause == UnreachableCause::CaseCoverage);
+    auto cz = deadRun(R"(
+module t; logic [1:0] s; int i;
+  always_comb begin casez (s) 2'b?0, 2'b?1: ; default: i = 1; endcase end
+endmodule
+)",
+                      "t.i");
+    REQUIRE(cz.drivers.size() == 1);
+    CHECK(cz.drivers[0].cause == UnreachableCause::CaseCoverage4);
+
+    // MEDIUM-5: a continue in an unrolled loop ends only its iteration: x[2] and x[3] are live drivers.
+    auto cont = deadRun(R"(
+module t; logic a; logic [3:0] x;
+  always_comb for (int i = 0; i < 4; i++) begin if (i == 1) continue; x[i] = a; end
+endmodule
+)",
+                        "t.x");
+    CHECK(std::ranges::count_if(cont.drivers, [](auto& d) { return !d.unreachable; }) == 3);
+    CHECK(std::ranges::none_of(cont.drivers, [](auto& d) { return d.unreachable; }));
+}
+
+TEST_CASE("SVMake K-3003: the known-branch guard moves the joined-flow codes (closing review MEDIUM-3)") {
+    // a3f2: the s-case needs the flow-only pass; P = 3 takes the empty default and falls off the end.
+    auto& a3f2 = R"(
+module t;
+  localparam logic [1:0] P = 2'd3;
+  function automatic logic f(logic a, logic [1:0] s);
+    logic d;
+    unique case (s) 2'd0: d = 1'b0; endcase
+    unique case (P)
+      2'd0: return 1'b0;
+      2'd1: return a;
+      default: ;
+    endcase
+  endfunction
+  logic y, a; logic [1:0] s;
+  always_comb y = f(a, s);
+endmodule
+)";
+    CHECK(hasCode(deadRun(a3f2, "t.y", true), "IncompleteReturn"));
+    // a3l2: the default's `if (en)` latches d.
+    auto& a3l2 = R"(
+module t;
+  localparam logic [1:0] P = 2'd3;
+  logic a, en, d, e; logic [1:0] s;
+  always_comb begin
+    unique case (s) 2'd0: e = a; endcase
+    unique case (P)
+      2'd0: d = 1'b0;
+      2'd1: d = a;
+      default: if (en) d = a;
+    endcase
+  end
+endmodule
+)";
+    Compilation compilation;
+    AnalysisOptions options;
+    options.flags |= AnalysisFlags::FullCaseUniquePriority;
+    AnalysisManager analysisManager(options);
+    auto diags = analyze(a3l2, compilation, analysisManager);
+    bool latchD = false;
+    for (auto& d : diags)
+        latchD |= d.code == diag::InferredLatch && d.location.offset() > std::string_view(a3l2).find("default");
+    CHECK(latchD);
+}

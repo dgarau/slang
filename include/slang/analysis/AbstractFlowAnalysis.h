@@ -69,6 +69,9 @@ protected:
     /// Set to true if we're currently walking through an unrolled for loop.
     bool inUnrolledForLoop = false;
 
+    /// Whether the unrolled iteration being walked started reachable (SVMake K-3000).
+    bool iterationStartedReachable = true;
+
     /// The iteration variables of every unrolled for loop being walked, outermost first
     /// (SVMake K-3000: deadness inside an unrolled loop is judged with these unknown).
     SmallVector<ForLoopVars*> activeIterVars;
@@ -200,8 +203,18 @@ protected:
     void setUnreachable(UnreachableCause cause = UnreachableCause::Jump) {
         SLANG_ASSERT(!isStateSplit);
         if (!isReachable(state))
-            cause = causeOf(state);
+            cause = nestedCause(causeOf(state), cause);
         state = unreachableBecause(cause);
+    }
+
+    /// A point already dead for `outer` is made dead again for `inner`. Nesting is a conjunction:
+    /// a write that is dead for any reason besides two-state coverage of a four-state selector
+    /// cannot run, even inside such a default, so `inner` replaces CaseCoverage4; otherwise the
+    /// first reason stands (SVMake K-3000, closing review HIGH-2).
+    static UnreachableCause nestedCause(UnreachableCause outer, UnreachableCause inner) {
+        if (outer == UnreachableCause::CaseCoverage4 && inner != UnreachableCause::None)
+            return inner;
+        return outer == UnreachableCause::None ? inner : outer;
     }
 
     /// An unreachable state carrying the given reason, where the state type records one.
@@ -364,7 +377,13 @@ protected:
         setUnreachable();
     }
 
-    void visitStmt(const ContinueStatement&) { setUnreachable(); }
+    void visitStmt(const ContinueStatement&) {
+        // In an unrolled loop the state goes to the iteration's end (SVMake K-3000 MEDIUM-5);
+        // elsewhere it is dropped, as upstream does.
+        if (!continueTargets.empty() && continueTargets.back())
+            continueTargets.back()->emplace_back(std::move(state));
+        setUnreachable();
+    }
 
     void visitStmt(const DisableStatement& stmt) {
         // If the target is within our currently executing
@@ -466,7 +485,9 @@ protected:
                 // SVMake K-3000: coverage counts two-state values unless FullCaseFourState, so a
                 // four-state selector still takes the default on x or z (12.5); its writes run.
                 setState((DERIVED).copyState(initialState));
+                // casex treats x and z as don't-care (12.5.1), so its default never runs.
                 setUnreachable(stmt.expr.type->isFourState() &&
+                                       stmt.condition != CaseStatementCondition::WildcardXOrZ &&
                                        !options.flags.has(AnalysisFlags::FullCaseFourState)
                                    ? UnreachableCause::CaseCoverage4
                                    : UnreachableCause::CaseCoverage);
@@ -580,6 +601,9 @@ protected:
 
         auto oldBreakStates = std::move(breakStates);
         breakStates.clear();
+        // SVMake K-3000 (closing review MEDIUM-5): an unrolled iteration rejoins its continue states.
+        SmallVector<TState> iterationContinues;
+        continueTargets.push_back(iterValues.empty() ? nullptr : &iterationContinues);
         setState(std::move(bodyState));
 
         auto savedCheckLoopVars = std::exchange(inCheckLoopVars, true);
@@ -606,20 +630,28 @@ protected:
             auto savedUnrollFlag = std::exchange(inUnrolledForLoop, true);
             activeIterVars.push_back(&iterVars);
             const bool startedReachable = isReachable(state);
+            auto savedIterationReachable = iterationStartedReachable;
             for (size_t i = 0; i < iterValues.size();) {
                 // SVMake K-3000: an iteration that starts unreachable because an earlier one
-                // left the loop is dead only by the iteration count: not a reason for a driver.
+                // left the loop (break, return) is dead by the iteration count: only a write that
+                // was already dead for a reason of its own in a live iteration is a driver there
+                // (closing review MEDIUM-6; DataFlowAnalysis::noteUnreachableLValue).
                 if (i > 0 && startedReachable && !isReachable(state)) {
                     if constexpr (requires { state.deadCause; })
-                        state.deadCause = UnreachableCause::LoopDependent;
+                        state.deadCause = UnreachableCause::AfterLoopExit;
                 }
+                iterationStartedReachable = isReachable(state);
                 for (auto& [local, _] : iterVars)
                     *local = std::move(iterValues[i++]);
 
                 visit(stmt.body);
+                for (auto& cs : iterationContinues)
+                    (DERIVED).joinState(state, cs);
+                iterationContinues.clear();
                 for (auto step : stmt.steps)
                     visit(*step);
             }
+            iterationStartedReachable = savedIterationReachable;
             activeIterVars.pop_back();
             inUnrolledForLoop = savedUnrollFlag;
         }
@@ -644,6 +676,7 @@ protected:
         auto currState = (DERIVED).copyState(state);
         auto oldBreakStates = std::move(breakStates);
         breakStates.clear();
+        continueTargets.push_back(nullptr);
         visit(stmt.body);
 
         // If the repeat count is known to be positive we know the
@@ -661,6 +694,7 @@ protected:
         auto currState = (DERIVED).copyState(state);
         auto oldBreakStates = std::move(breakStates);
         breakStates.clear();
+        continueTargets.push_back(nullptr);
 
         auto savedCheckLoopVars = std::exchange(inCheckLoopVars, true);
         visit(stmt.body);
@@ -692,6 +726,7 @@ protected:
 
         auto oldBreakStates = std::move(breakStates);
         breakStates.clear();
+        continueTargets.push_back(nullptr);
         visit(stmt.body);
 
         loopTail(std::move(exitState), std::move(oldBreakStates));
@@ -700,6 +735,7 @@ protected:
     void visitStmt(const DoWhileLoopStatement& stmt) {
         auto oldBreakStates = std::move(breakStates);
         breakStates.clear();
+        continueTargets.push_back(nullptr);
         visit(stmt.body);
 
         visitCondition(stmt.cond);
@@ -710,6 +746,7 @@ protected:
     void visitStmt(const ForeverLoopStatement& stmt) {
         auto oldBreakStates = std::move(breakStates);
         breakStates.clear();
+        continueTargets.push_back(nullptr);
         visit(stmt.body);
 
         // The exit state is by default unreachable but
@@ -1225,6 +1262,10 @@ private:
     bool inExpression = false;
 
     SmallVector<TState> breakStates;
+
+    // Where a continue statement sends its state: the innermost loop's iteration end when that
+    // loop is unrolled, otherwise null (SVMake K-3000 MEDIUM-5).
+    SmallVector<SmallVector<TState>*> continueTargets;
     SmallVector<TState> returnStates;
     flat_hash_map<const Symbol*, SmallVector<TState>> disableBranches;
 
@@ -1238,10 +1279,10 @@ private:
             // SVMake K-3000: the side this constant rules out is dead for the constant's
             // reason, or (inside an unrolled loop) for some iterations only when the value
             // depends on an iteration variable. A side already unreachable keeps its reason.
-            auto cause = !isReachable(state) ? causeOf(state)
-                         : knownWithoutLoopVars([&] { return bool(tryEvalBool(expr)); })
-                             ? UnreachableCause::Constant
-                             : UnreachableCause::LoopDependent;
+            auto own = knownWithoutLoopVars([&] { return bool(tryEvalBool(expr)); })
+                           ? UnreachableCause::Constant
+                           : UnreachableCause::LoopDependent;
+            auto cause = !isReachable(state) ? nestedCause(causeOf(state), own) : own;
             if (cv.isTrue())
                 setConditionalState(std::move(state), unreachableBecause(cause));
             else
@@ -1254,6 +1295,8 @@ private:
     }
 
     void loopTail(TState exitState, SmallVector<TState>&& oldBreakStates) {
+        if (!continueTargets.empty())
+            continueTargets.pop_back();
         for (auto& bs : breakStates)
             (DERIVED).joinState(exitState, bs);
 
