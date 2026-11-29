@@ -21,8 +21,9 @@ bool InstanceCacheKey::isEligibleForCaching(const InstanceSymbol& symbol) {
 }
 
 InstanceCacheKey::InstanceCacheKey(const InstanceSymbol& symbol, bool& valid,
-                                   SmallSet<const InstanceSymbol*, 2>& visitedInstances) :
-    symbol(&symbol) {
+                                   SmallSet<const InstanceSymbol*, 2>& visitedInstances,
+                                   bool strict) :
+    symbol(&symbol), strict(strict) {
     size_t h = 0;
     hash_combine(h, &symbol.getDefinition());
 
@@ -77,7 +78,7 @@ InstanceCacheKey::InstanceCacheKey(const InstanceSymbol& symbol, bool& valid,
                     return;
                 }
 
-                InstanceCacheKey ifaceKey(ifaceInst, valid, visitedInstances);
+                InstanceCacheKey ifaceKey(ifaceInst, valid, visitedInstances, strict);
                 if (!valid)
                     return;
 
@@ -94,6 +95,17 @@ InstanceCacheKey::InstanceCacheKey(const InstanceSymbol& symbol, bool& valid,
 }
 
 bool InstanceCacheKey::operator==(const InstanceCacheKey& other) const {
+    // SVMake K-2475: in the virtual interface cache, copies declared by another elaboration
+    // and identical structs from elsewhere are different types; only a copy each key's own
+    // body declares (a type in the interface's own parameter list) stands in for the other's.
+    const Type::ElaborationRoots ownRoots{Type::ElaborationRoots::OwnBodies, &symbol->body,
+                                          &other.symbol->body};
+    auto typesMatch = [&](const Type& l, const Type& r) {
+        if (strict || other.strict)
+            return l.isMatchingAcrossElaborations(r, ownRoots);
+        return l.isMatchingAcrossElaborations(r) || l.isIdenticalStructUnion(r);
+    };
+
     if (savedHash != other.savedHash ||
         &symbol->getDefinition() != &other.symbol->getDefinition() ||
         ifaceKeys.size() != other.ifaceKeys.size()) {
@@ -121,13 +133,13 @@ bool InstanceCacheKey::operator==(const InstanceCacheKey& other) const {
             // See the constructor for why the type is compared too.
             auto& lpt = lps.getType();
             auto& rpt = rps.getType();
-            if (!lpt.isMatchingAcrossElaborations(rpt) && !lpt.isIdenticalStructUnion(rpt))
+            if (!typesMatch(lpt, rpt))
                 return false;
         }
         else {
             auto& lt = lp->symbol.as<TypeParameterSymbol>().targetType.getType();
             auto& rt = rp->symbol.as<TypeParameterSymbol>().targetType.getType();
-            if (!lt.isMatchingAcrossElaborations(rt) && !lt.isIdenticalStructUnion(rt))
+            if (!typesMatch(lt, rt))
                 return false;
         }
     }
