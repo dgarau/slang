@@ -967,6 +967,8 @@ void Compilation::createDefinition(const Scope& scope, LookupLocation location,
                    .get();
 
     def->isVams = metadata.vamsSource;
+    if (def->isVams)
+        anyVamsDefinition = true; // SVMake VAMS-OWED (C6F-L3): gates the A2D walk
     insertDefinition(*def, scope);
 
     auto targetScope = scope.asSymbol().kind == SymbolKind::CompilationUnit ? root.get() : &scope;
