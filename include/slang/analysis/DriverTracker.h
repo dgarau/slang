@@ -35,7 +35,7 @@ class AnalysisContext;
 class AnalyzedProcedure;
 class ValueDriver;
 
-enum class DriverFlags : uint8_t;
+enum class DriverFlags : uint16_t;
 enum class DriverKind : uint8_t;
 enum class DriverSource : uint8_t;
 

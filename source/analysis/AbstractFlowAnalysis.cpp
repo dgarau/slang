@@ -26,6 +26,30 @@ ConstantValue FlowAnalysisBase::tryEvalBool(const Expression& expr) const {
     return expr.eval(evalContext);
 }
 
+bool FlowAnalysisBase::refersToLoopVars(const Expression& expr) const {
+    if (activeIterVars.empty())
+        return false;
+
+    struct Finder : public ASTVisitor<Finder, VisitFlags::AllGood> {
+        const SmallVector<ForLoopVars*>& vars;
+        bool found = false;
+        explicit Finder(const SmallVector<ForLoopVars*>& vars) : vars(vars) {}
+
+        void handle(const NamedValueExpression& nv) {
+            for (auto list : vars) {
+                for (auto& [_, var] : *list) {
+                    if (&nv.symbol == var)
+                        found = true;
+                }
+            }
+        }
+    };
+
+    Finder finder(activeIterVars);
+    expr.visit(finder);
+    return finder.found;
+}
+
 namespace {
 
 struct LoopModifiesVarsVisitor : public ASTVisitor<LoopModifiesVarsVisitor, VisitFlags::AllGood> {

@@ -270,9 +270,13 @@ void AnalysisManager::getFunctionValUses(const CallExpression& expr, const Symbo
         if (hasFlag(AnalysisFlags::AllowMultiDrivenLocals) && isLocal(driver->getSymbol()))
             continue;
 
+        // A write the function's own flow treats as unreachable stays one in the caller
+        // (SVMake K-3000).
         auto newDriver = ValueDriver::create(context.alloc, driver->kind, driver->path,
-                                             containingSymbol, DriverFlags::None,
+                                             containingSymbol,
+                                             driver->flags & DriverFlags::Unreachable,
                                              &expr.sourceRange);
+        newDriver->unreachableCause = driver->unreachableCause;
 
         drivers.push_back(newDriver);
     }
@@ -339,8 +343,13 @@ void AnalysisManager::getTaskDrivers(const CallExpression& expr, const Symbol& c
             if (isLocalOrMember(driver->getSymbol()))
                 continue;
 
-            drivers.push_back(ValueDriver::create(context.alloc, driver->kind, driver->path,
-                                                  containingSymbol, flags, &expr.sourceRange));
+            // As in getFunctionValUses, an unreachable write stays one in the caller.
+            auto newDriver = ValueDriver::create(context.alloc, driver->kind, driver->path,
+                                                 containingSymbol,
+                                                 flags | (driver->flags & DriverFlags::Unreachable),
+                                                 &expr.sourceRange);
+            newDriver->unreachableCause = driver->unreachableCause;
+            drivers.push_back(newDriver);
         }
     }
 

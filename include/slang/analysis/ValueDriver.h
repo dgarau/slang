@@ -9,6 +9,7 @@
 
 #include <vector>
 
+#include "slang/analysis/DFAResults.h"
 #include "slang/ast/ValuePath.h"
 #include "slang/text/SourceLocation.h"
 #include "slang/util/Util.h"
@@ -47,7 +48,7 @@ SLANG_ENUM_SIZED(DriverKind, uint8_t, DRIVER)
 #undef DRIVER
 
 /// A set of flags that control how assignments are checked.
-enum class SLANG_EXPORT DriverFlags : uint8_t {
+enum class SLANG_EXPORT DriverFlags : uint16_t {
     /// No special assignment behavior specified.
     None = 0,
 
@@ -77,9 +78,13 @@ enum class SLANG_EXPORT DriverFlags : uint8_t {
     /// The driver is an assignment inside a task (or something called by a task)
     /// that the containing procedure calls. Such assignments don't belong to the
     /// procedure for the single-driver rules of always_comb / always_latch / always_ff.
-    ViaTaskCall = 1 << 7
+    ViaTaskCall = 1 << 7,
+
+    /// The write is in code the data flow analysis treats as unreachable (SVMake K-3000):
+    /// still a driver for 9.2.2.2 / 6.5, which are syntactic; see ValueDriver::unreachableCause.
+    Unreachable = 1 << 8
 };
-SLANG_BITMASK(DriverFlags, ViaTaskCall)
+SLANG_BITMASK(DriverFlags, Unreachable)
 
 /// Represents an expression that drives a value by assigning
 /// to some range of its type.
@@ -101,6 +106,16 @@ public:
 
     /// The source of the driver (procedural block, subroutine, etc).
     DriverSource source;
+
+    /// For a DriverFlags::Unreachable driver, why its code is unreachable (SVMake K-3000).
+    UnreachableCause unreachableCause = UnreachableCause::None;
+
+    /// Indicates whether the driver's write can run: it is reachable, or unreachable only by
+    /// two-state coverage of a four-state case selector (12.5: the default runs on x or z).
+    bool canRun() const {
+        return !flags.has(DriverFlags::Unreachable) ||
+               unreachableCause == UnreachableCause::CaseCoverage4;
+    }
 
     /// Constructs a new ValueDriver instance.
     static ValueDriver* create(BumpAllocator& alloc, DriverKind kind, const ast::ValuePath& path,
