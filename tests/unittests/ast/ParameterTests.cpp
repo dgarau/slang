@@ -2924,4 +2924,20 @@ endmodule
     CHECK(g0 != g1);
     CHECK(k0 != k1);
     CHECK(path(specOf(root, "t", "i_t")) == "pc::C#(int)::n");
+
+    // A class declared inside an instance, as an argument (SVMake K-2476, census).
+    auto tree2 = SyntaxTree::fromText(R"(
+package pc; class C #(type T = int); static int n; endclass endpackage
+module w;
+  class K; endclass
+  typedef pc::C#(K) c_t;
+endmodule
+module t; w w1(); w w2(); endmodule
+)");
+    Compilation compilation2;
+    compilation2.addSyntaxTree(tree2);
+    auto& root2 = compilation2.getRoot();
+    auto p1 = path(specOf(root2, "t.w1")), p2 = path(specOf(root2, "t.w2"));
+    INFO(p1 << " / " << p2);
+    CHECK(p1 != p2);
 }

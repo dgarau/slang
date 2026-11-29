@@ -414,6 +414,19 @@ void TypePrinter::visit(const ClassType& type, std::string_view) {
         buffer->append("class ");
         printScope(type.getParentScope());
     }
+    else if (options.instanceScopePaths) {
+        // SVMake K-2476: a class declared inside an instance (or a specialization of a generic
+        // declared there) is that instance's own, so it is named by the instance's path.
+        bool inInstance = false;
+        for (auto s = type.getParentScope(); s; s = s->asSymbol().getParentScope()) {
+            if (s->asSymbol().kind == SymbolKind::InstanceBody) {
+                inInstance = true;
+                break;
+            }
+        }
+        if (inInstance)
+            buffer->append(getScopePath(type.getParentScope(), options));
+    }
     buffer->append(type.name);
     if (type.genericClass)
         appendParameters(type.genericParameters, false);
