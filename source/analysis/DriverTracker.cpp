@@ -289,9 +289,13 @@ static void handleOverlap(AnalysisContext& context, const ValueSymbol& symbol,
 
     if ((isUnidirectionNetPort && !isUWire && !isSingleDriverUDNT) ||
         (!isNet && (first->isInputPort() || second->isInputPort()))) {
+        // A net reaches here with exactly one port driver (addDriver: one side unidirectional).
+        // The label follows that port's direction, not the order the drivers were seen in: a
+        // net declaration assignment on an input port is recorded before the port's own driver
+        // and is still an input port used as an output (23.3.3.1; SVMake K-3087).
         auto code = diag::InputPortAssign;
         if (isNet) {
-            if (first->flags.has(DriverFlags::InputPort))
+            if (first->isInputPort() || second->isInputPort())
                 code = diag::InputPortCoercion;
             else
                 code = diag::OutputPortCoercion;
