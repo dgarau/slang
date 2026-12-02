@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "AnalysisTests.h"
+#include <map>
 #include <set>
 
 TEST_CASE("Class method driver crash regress GH #552") {
@@ -929,6 +930,94 @@ endmodule
     REQUIRE(diags.size() == 2);
     CHECK(diags[0].code == diag::OutputPortCoercion);
     CHECK(diags[1].code == diag::InputPortCoercion);
+}
+
+TEST_CASE("SVMake K-3087: net port coercion is labelled by the port's direction, not by driver order") {
+    // c1: a net declaration assignment on an input port is recorded BEFORE the port's own
+    // driver; it used to be reported as "output net port 'i'". c2 is the port-first control.
+    // top's w1 / w2: an output port with the other driver seen before and after it.
+    auto& code = R"(
+module c1(i); input i; wire i = 1'b1; endmodule
+module c2(i); input i; assign i = 1'b1; endmodule
+module o(output wire y); assign y = 1'b1; endmodule
+module top;
+    wire a, b;
+    c1 u1(.i(a));
+    c2 u2(.i(b));
+    wire w1 = 1'b0;
+    o u3(.y(w1));
+    wire w2;
+    o u4(.y(w2));
+    assign w2 = 1'b0;
+endmodule
+)";
+
+    Compilation compilation;
+    AnalysisManager analysisManager;
+
+    auto diags = analyze(code, compilation, analysisManager);
+    auto& sm = *compilation.getSourceManager();
+    std::map<size_t, DiagCode> byLine;
+    for (auto& d : diags) {
+        REQUIRE(d.notes.size() >= 1);
+        if (d.code == diag::InputPortCoercion)
+            CHECK(d.notes[0].code == diag::NoteDeclarationHere);
+        else if (d.code == diag::OutputPortCoercion)
+            CHECK(d.notes[0].code == diag::NoteDrivenHere);
+        byLine[sm.getLineNumber(d.location)] = d.code; // one warning per line: nothing overwritten
+    }
+    REQUIRE(diags.size() == 4);
+    CHECK(byLine[2] == diag::InputPortCoercion);
+    CHECK(byLine[3] == diag::InputPortCoercion);
+    CHECK(byLine[10] == diag::OutputPortCoercion);
+    CHECK(byLine[12] == diag::OutputPortCoercion);
+}
+
+TEST_CASE("SVMake K-3087: hierarchical and port-expression drivers of an input net port") {
+    // A parent's `assign uX.i` drives the child's input port (the warning sits at the assignment,
+    // the note at the port's declaration), and the D3 shape through port expressions: two
+    // input ports on one net with a net declaration assignment.
+    auto& code = R"(
+module h(input wire i); endmodule
+module pe(.a(x), .b(x)); input x; wire x = 1'b1; endmodule
+module top;
+    wire a, b;
+    h u1(.i(a));
+    h u2(.i(b));
+    assign u1.i = 1'b0;
+    assign u2.i = 1'b1;
+    wire c;
+    pe u3(.a(c), .b(c));
+endmodule
+)";
+
+    Compilation compilation;
+    AnalysisManager analysisManager;
+
+    auto diags = analyze(code, compilation, analysisManager);
+    auto& sm = *compilation.getSourceManager();
+    auto at = [&](SourceLocation loc) {
+        return std::pair{sm.getLineNumber(loc), sm.getColumnNumber(loc)};
+    };
+    // One warning per line here, so keying by line loses nothing.
+    std::map<size_t, const Diagnostic*> byLine;
+    for (auto& d : diags)
+        byLine[sm.getLineNumber(d.location)] = &d;
+    REQUIRE(diags.size() == 3);
+    REQUIRE(byLine.size() == 3);
+    for (auto line : {3, 8, 9}) {
+        auto d = byLine[size_t(line)];
+        REQUIRE(d);
+        CHECK(d->code == diag::InputPortCoercion);
+        REQUIRE(d->notes.size() >= 1);
+        CHECK(d->notes[0].code == diag::NoteDeclarationHere);
+    }
+    CHECK(at(byLine[3]->location) == std::pair<size_t, size_t>{3, 40});
+    CHECK(at(byLine[3]->notes[0].location) == std::pair<size_t, size_t>{3, 40});
+    CHECK(at(byLine[8]->location) == std::pair<size_t, size_t>{8, 12});
+    CHECK(at(byLine[8]->notes[0].location) == std::pair<size_t, size_t>{2, 21});
+    CHECK(at(byLine[9]->location) == std::pair<size_t, size_t>{9, 12});
+    CHECK(at(byLine[9]->notes[0].location) == std::pair<size_t, size_t>{2, 21});
 }
 
 TEST_CASE("Assigning to output clock var") {
