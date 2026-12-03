@@ -898,6 +898,36 @@ endmodule
     CHECK(j.getValue().integer() == 14);
 }
 
+TEST_CASE("A command-line override never reaches a localparam (6.20.4) (SVMake K-3314)") {
+    // Two tops share the name P: ta's is a value parameter, tb's a localparam in its port list and
+    // tc's a localparam in its body. `P=9` overrides ta's alone; the localparams keep their values.
+    auto tree = SyntaxTree::fromText(R"(
+module ta #(parameter int P = 1);
+endmodule
+
+module tb #(localparam int P = 2);
+endmodule
+
+module tc;
+    localparam int P = 3;
+endmodule
+)");
+
+    CompilationOptions options;
+    options.paramOverrides.push_back("P=9");
+
+    Compilation compilation(options);
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto getParam = [&](std::string_view name) {
+        return compilation.getRoot().lookupName<ParameterSymbol>(name).getValue().integer();
+    };
+    CHECK(getParam("ta.P") == 9);
+    CHECK(getParam("tb.P") == 2);
+    CHECK(getParam("tc.P") == 3);
+}
+
 TEST_CASE("Invalid param override option handling") {
     auto tree = SyntaxTree::fromText(R"(
 module m #(parameter int foo, string bar, real baz);

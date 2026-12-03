@@ -630,7 +630,10 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
         for (auto [result, _] : topDefs) {
             auto& def = result.definition->as<DefinitionSymbol>();
             for (auto& param : def.parameters) {
-                if (!param.isTypeParam && param.hasSyntax) {
+                // SVMake K-3314: a localparam is never overridden (6.20.4), so a command-line
+                // override names only a top's value parameters, as an instance's named
+                // assignment does (AssignedToLocalPortParam).
+                if (!param.isTypeParam && !param.isLocalParam && param.hasSyntax) {
                     auto it = cliOverrides.find(param.name);
                     if (it != cliOverrides.end()) {
                         hierarchyOverrides.childNodes[*def.getSyntax()].paramOverrides.emplace(
