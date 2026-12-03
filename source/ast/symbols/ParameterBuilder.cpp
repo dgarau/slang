@@ -27,7 +27,10 @@ void ParameterBuilder::setAssignments(const ParameterValueAssignmentSyntax& synt
                                       bool isFromConfig) {
     // Special case for config param assignments: if the assignment
     // syntax list is empty, we set all params back to their defaults.
-    if (isFromConfig && syntax.parameters.empty()) {
+    // SVMake K-3315: that reset is the configuration's own assignment of every parameter, so it
+    // takes precedence over a defparam or a command-line override as a named one does (33.4.3).
+    configResetsAll = isFromConfig && syntax.parameters.empty();
+    if (configResetsAll) {
         assignments.clear();
         return;
     }
@@ -142,6 +145,8 @@ const ParameterSymbolBase& ParameterBuilder::createParam(
     bool isFromConfig = false;
     if (auto it = assignments.find(decl.name); it != assignments.end())
         std::tie(newInitializer, isFromConfig) = it->second;
+    else if (configResetsAll && !decl.isLocalParam)
+        isFromConfig = true; // SVMake K-3315: `use #()` set it back to its default
 
     if (decl.isTypeParam) {
         auto typeRestriction = ForwardTypeRestriction::None;

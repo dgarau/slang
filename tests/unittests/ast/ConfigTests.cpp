@@ -668,6 +668,55 @@ endconfig
     CHECK(getParam("test.t.a2.W").integer() == 48);
 }
 
+TEST_CASE("A config's empty use #() takes precedence over a command-line override and a defparam (33.4.3) (SVMake K-3315)") {
+    // 33.4.3: `use #()` sets every parameter of the instance back to its default, and a configuration
+    // takes precedence over a defparam. The command-line `QB=7` reaches tb (no rule) and not ta
+    // (`use #()`); tw keeps the named `.QB(3)`; the defparam on t.a1 loses to `use #()`.
+    auto tree = SyntaxTree::fromText(R"(
+module ta #(parameter int QB = 1);
+endmodule
+
+module tb #(parameter int QB = 1);
+endmodule
+
+module tw #(parameter int QB = 1);
+endmodule
+
+module adder #(parameter int W = 8);
+endmodule
+
+module td;
+    adder a1();
+    adder a2();
+    defparam a1.W = 16;
+    defparam a2.W = 32;
+endmodule
+
+config cfg;
+    design ta tb tw td;
+    instance ta use #();
+    instance tw use #(.QB(3));
+    instance td.a1 use #();
+endconfig
+)");
+    CompilationOptions options;
+    options.topModules.emplace("cfg");
+    options.paramOverrides.push_back("QB=7");
+
+    Compilation compilation(options);
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto getParam = [&](std::string_view name) {
+        return compilation.getRoot().lookupName<ParameterSymbol>(name).getValue().integer();
+    };
+    CHECK(getParam("ta.QB") == 1);
+    CHECK(getParam("tb.QB") == 7);
+    CHECK(getParam("tw.QB") == 3);
+    CHECK(getParam("td.a1.W") == 8);
+    CHECK(getParam("td.a2.W") == 32);
+}
+
 TEST_CASE("Config cell overrides with param assignments") {
     auto tree = SyntaxTree::fromText(R"(
 config cfg1;

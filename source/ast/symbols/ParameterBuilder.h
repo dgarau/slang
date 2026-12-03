@@ -61,6 +61,7 @@ private:
     SmallMap<std::string_view, std::pair<const syntax::ExpressionSyntax*, bool>, 8> assignments;
     const ASTContext* instanceContext = nullptr;
     const HierarchyOverrideNode* overrideNode = nullptr;
+    bool configResetsAll = false; // SVMake K-3315: a configuration's `use #()`
     const Scope* configScope = nullptr;
     bool forceInvalidValues = false;
     bool suppressErrors = false;
