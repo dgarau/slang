@@ -516,6 +516,50 @@ public:
     }
 };
 
+// SVMake VIP-K (K-3703), §21.7.1.1 and §21.7.3.2-§21.7.3.5: a VCD file name "is an expression that is a
+// string literal, string data type, or an integral data type containing a character string". A null
+// entry in `argTypes` is such a file name: bound self-determined, kept integral, and checked string-like
+// (as $readmem's is); every other entry binds as SimpleSystemTask's would.
+class FileNameTask : public SystemTaskBase {
+public:
+    FileNameTask(KnownSystemName knownNameId, size_t requiredArgs,
+                 std::vector<const Type*> argTypes) :
+        SystemTaskBase(knownNameId), requiredArgs(requiredArgs), argTypes(std::move(argTypes)) {}
+
+    const Expression& bindArgument(size_t argIndex, const ASTContext& context,
+                                   const ExpressionSyntax& syntax, const Args& args) const final {
+        if (argIndex >= argTypes.size() || !argTypes[argIndex])
+            return SystemTaskBase::bindArgument(argIndex, context, syntax, args);
+
+        return Expression::bindArgument(*argTypes[argIndex], ArgumentDirection::In, {}, syntax,
+                                        context);
+    }
+
+    const Type& checkArguments(const ASTContext& context, const Args& args, SourceRange range,
+                               const Expression*) const final {
+        auto& comp = context.getCompilation();
+        if (!checkArgCount(context, false, args, range, requiredArgs, argTypes.size()))
+            return comp.getErrorType();
+
+        for (size_t i = 0; i < args.size(); i++) {
+            if (argTypes[i])
+                continue;
+
+            const Type& ft = *args[i]->type;
+            if (!ft.canBeStringLike()) {
+                context.addDiag(diag::InvalidStringArg, args[i]->sourceRange) << ft;
+                return comp.getErrorType();
+            }
+        }
+
+        return comp.getVoidType();
+    }
+
+private:
+    size_t requiredArgs;
+    std::vector<const Type*> argTypes;
+};
+
 class DumpPortsTask : public SystemTaskBase {
 public:
     using SystemTaskBase::SystemTaskBase;
@@ -1062,17 +1106,23 @@ void Builtins::registerSystemTasks() {
     TASK(KnownSystemName::MonitorOn, 0, );
     TASK(KnownSystemName::MonitorOff, 0, );
 
-    TASK(KnownSystemName::DumpFile, 0, &stringType);
+#define FILE_TASK(name, required, ...)                                         \
+    addSystemSubroutine(std::make_shared<FileNameTask>(name, required,         \
+                                                       std::vector<const Type*>{__VA_ARGS__}))
+
+    FILE_TASK(KnownSystemName::DumpFile, 0, nullptr);
     TASK(KnownSystemName::DumpOn, 0, );
     TASK(KnownSystemName::DumpOff, 0, );
     TASK(KnownSystemName::DumpAll, 0, );
     TASK(KnownSystemName::DumpLimit, 1, &intType);
     TASK(KnownSystemName::DumpFlush, 0, );
-    TASK(KnownSystemName::DumpPortsOn, 0, &stringType);
-    TASK(KnownSystemName::DumpPortsOff, 0, &stringType);
-    TASK(KnownSystemName::DumpPortsAll, 0, &stringType);
-    TASK(KnownSystemName::DumpPortsLimit, 1, &intType, &stringType);
-    TASK(KnownSystemName::DumpPortsFlush, 0, &stringType);
+    FILE_TASK(KnownSystemName::DumpPortsOn, 0, nullptr);
+    FILE_TASK(KnownSystemName::DumpPortsOff, 0, nullptr);
+    FILE_TASK(KnownSystemName::DumpPortsAll, 0, nullptr);
+    FILE_TASK(KnownSystemName::DumpPortsLimit, 1, &intType, nullptr);
+    FILE_TASK(KnownSystemName::DumpPortsFlush, 0, nullptr);
+
+#undef FILE_TASK
 
     TASK(KnownSystemName::Input, 1, &stringType);
     TASK(KnownSystemName::Key, 0, &stringType);
