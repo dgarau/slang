@@ -653,6 +653,38 @@ public:
     std::optional<bitwidth_t> getEffectiveWidth() const final { return 1; }
 };
 
+// SVMake VIP-K (K-3703), §21.3.1: "filename is an expression that is a string literal, string data
+// type, or an integral data type containing a character string", and `type` likewise. Each argument
+// is bound self-determined and kept as it is -- an integral name is NOT converted to `string` (that
+// assignment needs a cast, §6.16) -- the same rule $readmem, $dumpports and $sdf_annotate apply.
+class FOpenFunc : public SystemSubroutine {
+public:
+    FOpenFunc() : SystemSubroutine(KnownSystemName::FOpen, SubroutineKind::Function) {}
+
+    const Type& checkArguments(const ASTContext& context, const Args& args, SourceRange range,
+                               const Expression*) const final {
+        auto& comp = context.getCompilation();
+        if (!checkArgCount(context, false, args, range, 1, 2))
+            return comp.getErrorType();
+
+        for (auto arg : args) {
+            const Type& ft = *arg->type;
+            if (!ft.canBeStringLike()) {
+                context.addDiag(diag::InvalidStringArg, arg->sourceRange) << ft;
+                return comp.getErrorType();
+            }
+        }
+
+        return comp.getIntType();
+    }
+
+    ConstantValue eval(EvalContext& context, const Args&, SourceRange range,
+                       const CallExpression::SystemCallInfo&) const final {
+        notConst(context, range);
+        return nullptr;
+    }
+};
+
 void Builtins::registerNonConstFuncs() {
     using parsing::KnownSystemName;
 
@@ -667,8 +699,7 @@ void Builtins::registerNonConstFuncs() {
     REGISTER(KnownSystemName::URandomRange, uintType, 1,
              std::vector<const Type*>{&uintType, &uintType});
 
-    REGISTER(KnownSystemName::FOpen, intType, 1,
-             std::vector<const Type*>{&stringType, &stringType});
+    addSystemSubroutine(std::make_shared<FOpenFunc>());   // SVMake K-3703, 21.3.1: see FOpenFunc
     REGISTER(KnownSystemName::FClose, voidType, 1, intArg);
     REGISTER(KnownSystemName::FGetC, intType, 1, intArg);
     REGISTER(KnownSystemName::UngetC, intType, 2, std::vector<const Type*>{&intType, &intType});

@@ -3025,3 +3025,88 @@ endmodule
     CHECK(tooMany >= 1);
     CHECK(empty >= 2);
 }
+
+TEST_CASE("SVMake K-3703: a file name may be an integral value holding characters (21.3.1, 21.7)") {
+    // IEEE 1800-2023 21.3.1 ($fopen filename and type), 21.4 ($readmem), 21.7.1.1 ($dumpfile) and
+    // 21.7.3.2-21.7.3.5 ($dumpportson/off/all/limit/flush): "an expression that is a string literal,
+    // string data type, or an integral data type containing a character string". AMD's
+    // blk_mem_gen_v8_4.v writes `reg [1023*8-1:0] init_file_str; $fopen(init_file_str, "r")`.
+    auto tree = SyntaxTree::fromText(R"(
+module m;
+    reg [1023*8-1:0] name = "a.mem";
+    logic [15:0] mode = "r";
+    string s = "b.mem";
+    integer fd, mcd;
+    logic [7:0] mem [0:3];
+    initial begin
+        fd = $fopen(name, "r");
+        fd = $fopen(name, mode);
+        fd = $fopen(s, mode);
+        fd = $fopen("c.mem", "r");
+        mcd = $fopen(name);
+        $readmemh(name, mem);
+        $writememh(name, mem);
+        $dumpfile(name);
+        $dumpportson(name);
+        $dumpportsoff(name);
+        $dumpportsall(name);
+        $dumpportsflush(name);
+        $dumpportslimit(100, name);
+    end
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    // The integral name is kept as it is -- not wrapped in a conversion to `string` (21.3.1 does not
+    // convert; 6.16 makes integral-to-string a cast) -- so a consumer sees the vector it was given.
+    size_t integralNames = 0;
+    compilation.getRoot().visit(makeVisitor([&](auto&, const CallExpression& call) {
+        if (!call.isSystemCall() || call.arguments().empty())
+            return;
+        auto name = call.getSubroutineName();
+        if (name != "$fopen" && !name.starts_with("$dump"))
+            return;
+        for (auto arg : call.arguments()) {
+            if (arg->kind == ExpressionKind::NamedValue && arg->type->isIntegral())
+                integralNames++;
+            CHECK(arg->kind != ExpressionKind::Conversion);
+        }
+    }));
+    // $fopen: `name` three times (the mcd form included) and `mode` twice; $dump*: `name` six times.
+    CHECK(integralNames == 11);
+}
+
+TEST_CASE("SVMake K-3703: a file name that is not string-like is still an error") {
+    auto tree = SyntaxTree::fromText(R"(
+module m;
+    real r = 1.5;
+    integer fd;
+    initial begin
+        fd = $fopen(r);
+        fd = $fopen("a", r);
+        fd = $fopen();
+        fd = $fopen("a", "r", "x");
+        $dumpfile(r);
+        $dumpportslimit(100, r);
+    end
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    auto& diags = compilation.getAllDiagnostics();
+    size_t invalid = 0, tooFew = 0, tooMany = 0;
+    for (auto& d : diags) {
+        invalid += d.code == diag::InvalidStringArg;
+        tooFew += d.code == diag::TooFewArguments;
+        tooMany += d.code == diag::TooManyArguments;
+    }
+    CHECK(invalid == 4);
+    CHECK(tooFew == 1);
+    CHECK(tooMany == 1);
+    CHECK(diags.size() == 6);
+}
