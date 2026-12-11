@@ -716,22 +716,12 @@ const CompilationUnitSymbol* Compilation::getCompilationUnit(
     return nullptr;
 }
 
-Compilation::DefinitionLookupResult Compilation::tryGetDefinition(std::string_view lookupName,
-                                                                  const Scope& scope) const {
-    // Try to find a config block for this scope to help choose the right definition.
-    const ResolvedConfig* resolvedConfig = nullptr;
-    if (auto inst = scope.getContainingInstance(); inst && inst->parentInstance)
-        resolvedConfig = inst->parentInstance->resolvedConfig;
-
+const std::vector<Symbol*>* Compilation::findDefinitions(std::string_view lookupName,
+                                                         const Scope& scope) const {
     // Always search in the root scope to start. Most definitions are global.
     auto it = definitionMap.find({lookupName, root.get()});
-    if (it == definitionMap.end()) {
-        // If there's a config it might be able to provide an
-        // override for this cell name.
-        if (resolvedConfig)
-            return resolveConfigRules(lookupName, scope, resolvedConfig, nullptr, {}).first;
-        return {};
-    }
+    if (it == definitionMap.end())
+        return nullptr;
 
     // If the second flag is set it means there are nested modules
     // with this name, so we need to do full scope resolution.
@@ -748,7 +738,26 @@ Compilation::DefinitionLookupResult Compilation::tryGetDefinition(std::string_vi
         } while (searchScope && searchScope != root.get());
     }
 
-    auto& defList = it->second.first;
+    return &it->second.first;
+}
+
+Compilation::DefinitionLookupResult Compilation::tryGetDefinition(std::string_view lookupName,
+                                                                  const Scope& scope) const {
+    // Try to find a config block for this scope to help choose the right definition.
+    const ResolvedConfig* resolvedConfig = nullptr;
+    if (auto inst = scope.getContainingInstance(); inst && inst->parentInstance)
+        resolvedConfig = inst->parentInstance->resolvedConfig;
+
+    auto defs = findDefinitions(lookupName, scope);
+    if (!defs) {
+        // If there's a config it might be able to provide an
+        // override for this cell name.
+        if (resolvedConfig)
+            return resolveConfigRules(lookupName, scope, resolvedConfig, nullptr, {}).first;
+        return {};
+    }
+
+    auto& defList = *defs;
     if (resolvedConfig) {
         auto result = resolveConfigRules(lookupName, scope, resolvedConfig, nullptr, defList).first;
 
@@ -807,14 +816,13 @@ Compilation::DefinitionLookupResult Compilation::getDefinition(std::string_view 
     if (auto inst = scope.getContainingInstance(); inst && inst->parentInstance)
         resolvedConfig = inst->parentInstance->resolvedConfig;
 
+    // The rule selects an instance, not what its name means: a module declared
+    // in an enclosing scope hides the global ones (3.12.1, 23.4).
     std::pair<DefinitionLookupResult, bool> result;
-    if (auto it = definitionMap.find({lookupName, root.get()}); it != definitionMap.end()) {
-        result = resolveConfigRules(lookupName, scope, resolvedConfig, &configRule,
-                                    it->second.first);
-    }
-    else {
+    if (auto defs = findDefinitions(lookupName, scope))
+        result = resolveConfigRules(lookupName, scope, resolvedConfig, &configRule, *defs);
+    else
         result = resolveConfigRules(lookupName, scope, resolvedConfig, &configRule, {});
-    }
 
     if (!result.first.definition && !result.second) {
         // No definition found and no error issued, so issue one ourselves.
