@@ -740,14 +740,41 @@ const ConfigRule* ConfigBlockSymbol::findRuleFromSyntax(const syntax::SyntaxNode
     return nullptr;
 }
 
+// Returns true if @a other sets a parameter that @a rule leaves alone.
+static bool suppliesParams(const ParameterValueAssignmentSyntax& rule,
+                           const ParameterValueAssignmentSyntax& other) {
+    // An empty list sets every parameter back to its default (33.4.3).
+    if (rule.parameters.empty())
+        return false;
+    if (other.parameters.empty())
+        return true;
+
+    auto nameOf = [](const ParamAssignmentSyntax& param) {
+        return param.kind == SyntaxKind::NamedParamAssignment
+                   ? param.as<NamedParamAssignmentSyntax>().name.valueText()
+                   : ""sv;
+    };
+    for (auto param : other.parameters) {
+        bool found = false;
+        for (auto p : rule.parameters)
+            found |= nameOf(*p) == nameOf(*param);
+        if (!found)
+            return true;
+    }
+    return false;
+}
+
 const ConfigRule& ConfigBlockSymbol::combineRules(const ConfigRule& rule, const ConfigRule& other,
                                                   bool takeParams) const {
     rule.isUsed = true;
 
     const bool takeCell = rule.useCell.name.empty() && !other.useCell.name.empty();
     const bool takeList = !rule.liblist && other.liblist;
-    takeParams = takeParams && !rule.paramOverrides && other.paramOverrides;
-    if (!takeCell && !takeList && !takeParams)
+    takeParams = takeParams && other.paramOverrides;
+    const bool mergeParams = takeParams && rule.paramOverrides && !rule.cellParamOverrides &&
+                             suppliesParams(*rule.paramOverrides, *other.paramOverrides);
+    takeParams = takeParams && !rule.paramOverrides;
+    if (!takeCell && !takeList && !takeParams && !mergeParams)
         return rule;
 
     other.isUsed = true;
@@ -759,6 +786,8 @@ const ConfigRule& ConfigBlockSymbol::combineRules(const ConfigRule& rule, const 
         result.liblist = other.liblist;
     if (takeParams)
         result.paramOverrides = other.paramOverrides;
+    if (mergeParams)
+        result.cellParamOverrides = other.paramOverrides;
     return result;
 }
 

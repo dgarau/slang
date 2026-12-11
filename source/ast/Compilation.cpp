@@ -3247,6 +3247,7 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
                         merged = scope.getCompilation().emplace<ConfigRule>(*rule.syntax);
                     }
                     merged->paramOverrides = rule.paramOverrides;
+                    merged->cellParamOverrides = rule.cellParamOverrides;
                     topRule = merged;
                 }
             }
@@ -3331,8 +3332,11 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
                 if (auto def = findDefByLib(defList, targetLib)) {
                     if (instanceRule)
                         libRule = &config.combineRules(*instanceRule, *libRule);
-                    if (cellOverride->defaultRule)
-                        libRule = &config.combineRules(*libRule, *cellOverride->defaultRule);
+                    if (cellOverride->defaultRule) {
+                        // Of two cell clauses, the one with the library name gives the parameters.
+                        libRule = &config.combineRules(*libRule, *cellOverride->defaultRule,
+                                                       /* takeParams */ !libRule->paramOverrides);
+                    }
                     return std::pair<Compilation::DefinitionLookupResult, bool>{
                         {def, nullptr, libRule}, false};
                 }

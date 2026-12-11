@@ -707,10 +707,7 @@ void InstanceSymbol::fromSyntax(Compilation& comp, const HierarchyInstantiationS
                 comp.noteNestedConfigRule(*context.scope, *confRule);
             }
 
-            if (confRule->paramOverrides) {
-                paramBuilder.setConfigScope(rc->useConfig);
-                paramBuilder.setAssignments(*confRule->paramOverrides, /* isFromConfig */ true);
-            }
+            paramBuilder.setConfigAssignments(*confRule, rc->useConfig);
         }
 
         builder.reset(definition, paramBuilder, localConfig, defResult.configRoot, confRule,
@@ -1294,8 +1291,7 @@ InstanceBodySymbol& InstanceBodySymbol::fromDefinition(
 
     if (configRule && configRule->paramOverrides) {
         SLANG_ASSERT(configBlock);
-        paramBuilder.setConfigScope(*configBlock);
-        paramBuilder.setAssignments(*configRule->paramOverrides, /* isFromConfig */ true);
+        paramBuilder.setConfigAssignments(*configRule, *configBlock);
     }
 
     return fromDefinition(compilation, definition, instanceLoc, paramBuilder, flags);
