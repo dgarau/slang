@@ -707,7 +707,13 @@ void InstanceSymbol::fromSyntax(Compilation& comp, const HierarchyInstantiationS
                 comp.noteNestedConfigRule(*context.scope, *confRule);
             }
 
-            paramBuilder.setConfigAssignments(*confRule, rc->useConfig);
+            // The rule of a nested configuration's own top is evaluated in that configuration
+            // (SVMake K-3775), unless its parameters come from the use clause that selected
+            // the nested configuration.
+            const Scope& confScope = defResult.configRoot && !confRule->paramsFromUseClause
+                                         ? *defResult.configRoot
+                                         : rc->useConfig;
+            paramBuilder.setConfigAssignments(*confRule, confScope);
         }
 
         builder.reset(definition, paramBuilder, localConfig, defResult.configRoot, confRule,

@@ -312,6 +312,11 @@ struct SLANG_EXPORT ConfigRule {
     /// @a paramOverrides come from an instance clause. Those win where both name a parameter.
     const syntax::ParameterValueAssignmentSyntax* cellParamOverrides = nullptr;
 
+    /// Set for the rule of a nested configuration's top cell if its parameter overrides come from
+    /// the use clause that selected the nested configuration; they are evaluated in the
+    /// configuration of that clause.
+    bool paramsFromUseClause = false;
+
     /// The syntax node that created this config rule.
     not_null<const syntax::SyntaxNode*> syntax;
 

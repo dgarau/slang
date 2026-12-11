@@ -1201,6 +1201,7 @@ TEST_CASE("Parameters of a cell clause and an instance clause apply together (33
     // resets every parameter. A parameter that neither names keeps what the design gives it
     // (33.4.3, Example 4). Every parameter's own default is 1 and the design passes 5.
     auto lib1 = std::make_unique<SourceLibrary>("lib1", 1);
+    auto lib2 = std::make_unique<SourceLibrary>("lib2", 2);
     const std::string defaults = "#(parameter int P = 1, Q = 1, R = 1)";
 
     using Values = std::array<int, 3>;
@@ -1222,6 +1223,8 @@ TEST_CASE("Parameters of a cell clause and an instance clause apply together (33
         Compilation compilation(options);
         compilation.addSyntaxTree(SyntaxTree::fromText(
             cells, SyntaxTree::getDefaultSourceManager(), "source", "", {}, lib1.get()));
+        compilation.addSyntaxTree(SyntaxTree::fromText(
+            cells, SyntaxTree::getDefaultSourceManager(), "source2", "", {}, lib2.get()));
         compilation.addSyntaxTree(SyntaxTree::fromText(top));
         auto configTree = SyntaxTree::fromText(config);
         compilation.addSyntaxTree(configTree);
@@ -1345,6 +1348,96 @@ TEST_CASE("Parameters of a cell clause and an instance clause apply together (33
         check("cell m use #(.X(3)); instance top.y use #(.Q(7));", leaf, {{"top.y", {5, 7, 5}}},
               {diag::ParameterDoesNotExist});
     }
+
+    // A cell clause's parameters are for the cell it names, or for the selected cell if it
+    // names none (33.4.1.4). Under an instance clause that binds another cell they are not
+    // taken; a cell of the same name in another library takes them.
+    SECTION("an instance clause that binds another cell") {
+        check("cell m use lib1.m2 #(.P(3)); instance top.y use lib2.m #(.Q(7));", leaf,
+              {{"top.y", {5, 7, 5}}}, unusedCell);
+        check("cell m use lib1.m2 #(.P(3)); instance top.y use lib2.m;", leaf,
+              {{"top.y", {5, 5, 5}}}, unusedCell);
+        check("cell m use m2 #(.P(3)); instance top.y use lib2.m;", leaf, {{"top.y", {5, 5, 5}}},
+              unusedCell);
+        check("cell m use lib1.m2 #(.P(3)); instance top.y use lib2.m2 #(.Q(7));", leaf,
+              {{"top.y", {3, 7, 5}}});
+        check("cell m use lib1.m #(.P(3)); instance top.y use lib2.m #(.Q(7));", leaf,
+              {{"top.y", {3, 7, 5}}});
+    }
+
+    // A cell clause with a library name and parameters only is for that library's cell, also
+    // when the instance clause names the cell.
+    SECTION("an instance clause that names a cell, and a cell clause with a library name") {
+        check("cell lib1.m use #(.P(3)); instance top.y use lib1.m #(.Q(7));", leaf,
+              {{"top.y", {3, 7, 5}}});
+        check("cell lib1.m use #(.P(3)); instance top.y use lib1.m;", leaf,
+              {{"top.y", {3, 5, 5}}});
+        check("cell lib1.m use #(.P(3), .R(4)); instance top.y use lib1.m #(.P(7));", leaf,
+              {{"top.y", {7, 5, 4}}});
+        check("cell lib1.m use #(.P(3)); instance top.y use lib2.m #(.Q(7));", leaf,
+              {{"top.y", {5, 7, 5}}}, unusedCell);
+        check("cell lib1.m use #(.P(3)); instance top.y use lib1.m2 #(.Q(7));", leaf,
+              {{"top.y", {5, 7, 5}}}, unusedCell);
+
+        // A clause that selects another cell gives its parameters to that cell.
+        check("cell lib1.m use lib2.m #(.P(3)); instance top.y use lib1.m #(.Q(7));", leaf,
+              {{"top.y", {5, 7, 5}}}, unusedCell);
+
+        // The clause with the library name gives the parameters over the other cell clause.
+        check("cell lib1.m use #(.P(3)); cell m use #(.R(4)); instance top.y use lib1.m #(.Q(7));",
+              leaf, {{"top.y", {3, 7, 5}}}, unusedCell);
+        check("cell lib1.m use #(.P(3)); cell m use #(.R(4)); instance top.y use lib1.m;", leaf,
+              {{"top.y", {3, 5, 5}}}, unusedCell);
+    }
+}
+
+TEST_CASE("A nested configuration's rule on its own top is evaluated in it (SVMake K-3775)") {
+    auto lib1 = std::make_unique<SourceLibrary>("lib1", 1);
+    auto check = [&](std::string_view sub, std::vector<DiagCode> codes, int p, int q,
+                     std::string_view use = "sub:config") {
+        CAPTURE(sub);
+        auto cells = "module m #(parameter int P = 1, Q = 1); endmodule\n"
+                     "module mid; m #(.P(5), .Q(5)) q(); endmodule\n";
+        auto config = "config cfg; localparam S = 9; design top; default liblist lib1; "
+                      "instance top.a use " +
+                      std::string(use) + "; endconfig\nconfig sub; " + std::string(sub) +
+                      " endconfig";
+
+        CompilationOptions options;
+        options.topModules.emplace("cfg");
+        Compilation compilation(options);
+        compilation.addSyntaxTree(SyntaxTree::fromText(
+            cells, SyntaxTree::getDefaultSourceManager(), "source", "", {}, lib1.get()));
+        compilation.addSyntaxTree(
+            SyntaxTree::fromText("module top; m #(.P(5), .Q(5)) a(); endmodule"));
+        compilation.addSyntaxTree(SyntaxTree::fromText(config));
+
+        std::vector<DiagCode> found;
+        for (auto& diag : compilation.getAllDiagnostics())
+            found.push_back(diag.code);
+        CHECK(found == codes);
+
+        auto& body = compilation.getRoot().lookupName<InstanceSymbol>("top.a").body;
+        auto get = [&](std::string_view name) {
+            return body.find<ParameterSymbol>(name).getValue().integer().as<int>().value();
+        };
+        CHECK(get("P") == p);
+        CHECK(get("Q") == q);
+    };
+
+    // Both configurations declare S: the nested one's is taken.
+    check("localparam S = 2; design lib1.m; default liblist lib1; instance m use #(.P(S));", {},
+          2, 5);
+    check("localparam S = 2; design lib1.m; default liblist lib1; cell m use #(.P(S));", {}, 2,
+          5);
+
+    // Only the nested configuration declares T.
+    check("localparam T = 3; design lib1.m; default liblist lib1; instance m use #(.Q(T));", {},
+          5, 3);
+
+    // The use clause's own parameters are evaluated in the configuration of that clause.
+    check("localparam S = 2; design lib1.m; default liblist lib1;", {}, 9, 5,
+          "sub #(.P(S)):config");
 }
 
 TEST_CASE("Config cell overrides with param assignments") {
