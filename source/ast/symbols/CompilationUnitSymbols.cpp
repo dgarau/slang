@@ -740,6 +740,28 @@ const ConfigRule* ConfigBlockSymbol::findRuleFromSyntax(const syntax::SyntaxNode
     return nullptr;
 }
 
+const ConfigRule& ConfigBlockSymbol::combineRules(const ConfigRule& rule, const ConfigRule& other,
+                                                  bool takeParams) const {
+    rule.isUsed = true;
+
+    const bool takeCell = rule.useCell.name.empty() && !other.useCell.name.empty();
+    const bool takeList = !rule.liblist && other.liblist;
+    takeParams = takeParams && !rule.paramOverrides && other.paramOverrides;
+    if (!takeCell && !takeList && !takeParams)
+        return rule;
+
+    other.isUsed = true;
+
+    auto& result = *getCompilation().emplace<ConfigRule>(rule);
+    if (takeCell)
+        result.useCell = other.useCell;
+    if (takeList)
+        result.liblist = other.liblist;
+    if (takeParams)
+        result.paramOverrides = other.paramOverrides;
+    return result;
+}
+
 void ConfigBlockSymbol::resolve() const {
     SLANG_ASSERT(!resolved);
     resolved = true;
@@ -951,21 +973,20 @@ void ConfigBlockSymbol::resolve() const {
     }
 
     for (auto& topCell : topCellsBuf) {
-        // If we already set a rule for this cell via an instance
-        // override we don't need a less specific cell override.
-        if (topCell.rule)
-            continue;
-
         if (auto it = cellOverrides.find(topCell.definition.name); it != cellOverrides.end()) {
-            topCell.rule = it->second.defaultRule;
+            auto cellRule = it->second.defaultRule;
             auto& specificLibRules = it->second.specificLibRules;
             if (auto specificIt = specificLibRules.find(&topCell.definition.sourceLibrary);
                 specificIt != specificLibRules.end()) {
-                topCell.rule = specificIt->second;
+                cellRule = specificIt->second;
             }
 
-            if (topCell.rule)
-                checkTopOverride(*topCell.rule);
+            if (cellRule) {
+                // An instance rule for this cell leaves the cell rule in effect
+                // for what it does not state (SVMake K-3746).
+                checkTopOverride(*cellRule);
+                topCell.rule = topCell.rule ? &combineRules(*topCell.rule, *cellRule) : cellRule;
+            }
         }
     }
 
