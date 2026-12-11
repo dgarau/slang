@@ -699,7 +699,11 @@ void InstanceSymbol::fromSyntax(Compilation& comp, const HierarchyInstantiationS
                 rc->liblist = *confRule->liblist;
             localConfig = rc;
 
-            paramBuilder.setConfigAssignments(*confRule, rc->useConfig);
+            // The rule of a nested configuration's own top is evaluated in that configuration
+            // (SVMake K-3775).
+            const Scope& confScope = defResult.configRoot ? *defResult.configRoot
+                                                          : rc->useConfig;
+            paramBuilder.setConfigAssignments(*confRule, confScope);
         }
 
         builder.reset(definition, paramBuilder, localConfig, defResult.configRoot, confRule,
