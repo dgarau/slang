@@ -2906,7 +2906,9 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
         // rule with no liblist of its own still searches the inherited one.
         liblist = parentConfig->liblist;
 
-        // Cell rules are only considered if no instance rule was given.
+        // Clause 33 gives no precedence between an instance clause and a cell clause that
+        // select the same instance. Here the instance rule is taken alone and the cell rule
+        // is not considered; whether that is right is undecided (SVMake K-3746).
         if (!rule) {
             auto& overrides = parentConfig->useConfig.getCellOverrides();
             if (auto overrideIt = overrides.find(lookupName); overrideIt != overrides.end()) {
