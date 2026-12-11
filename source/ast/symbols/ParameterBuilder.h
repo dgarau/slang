@@ -14,6 +14,7 @@ namespace slang::ast {
 
 class ParameterSymbolBase;
 class Scope;
+struct ConfigRule;
 struct HierarchyOverrideNode;
 
 /// This is a helper type for turning parameter-related syntax nodes into actual
@@ -31,6 +32,10 @@ public:
 
     void setAssignments(const syntax::ParameterValueAssignmentSyntax& syntax, bool isFromConfig);
 
+    /// Applies the parameter overrides of a configuration rule, which are evaluated
+    /// in the given scope.
+    void setConfigAssignments(const ConfigRule& rule, const Scope& confScope);
+
     void addAssignment(std::string_view name, const syntax::ExpressionSyntax& syntax) {
         assignments.emplace(name, std::make_pair(&syntax, false));
     }
@@ -39,7 +44,6 @@ public:
     void setForceInvalidValues(bool set) { forceInvalidValues = set; }
     void setSuppressErrors(bool set) { suppressErrors = set; }
     void setInstanceContext(const ASTContext& context) { instanceContext = &context; }
-    void setConfigScope(const Scope& confScope) { configScope = &confScope; }
 
     const HierarchyOverrideNode* getOverrides() const { return overrideNode; }
 

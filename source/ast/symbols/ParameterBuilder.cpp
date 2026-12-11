@@ -10,6 +10,7 @@
 #include "slang/ast/ASTContext.h"
 #include "slang/ast/Compilation.h"
 #include "slang/ast/Scope.h"
+#include "slang/ast/symbols/CompilationUnitSymbols.h"
 #include "slang/ast/symbols/ParameterSymbols.h"
 #include "slang/diagnostics/DeclarationsDiags.h"
 #include "slang/syntax/AllSyntax.h"
@@ -29,8 +30,8 @@ void ParameterBuilder::setAssignments(const ParameterValueAssignmentSyntax& synt
     // syntax list is empty, we set all params back to their defaults.
     // SVMake K-3315: that reset is the configuration's own assignment of every parameter, so it
     // takes precedence over a defparam or a command-line override as a named one does (33.4.3).
-    configResetsAll = isFromConfig && syntax.parameters.empty();
-    if (configResetsAll) {
+    if (isFromConfig && syntax.parameters.empty()) {
+        configResetsAll = true;
         assignments.clear();
         return;
     }
@@ -126,6 +127,18 @@ void ParameterBuilder::setAssignments(const ParameterValueAssignmentSyntax& synt
             }
         }
     }
+}
+
+void ParameterBuilder::setConfigAssignments(const ConfigRule& rule, const Scope& confScope) {
+    if (!rule.paramOverrides)
+        return;
+
+    // A cell clause's go first, so that the instance clause's replace them by name; what
+    // neither names is left as it is (33.4.3) (SVMake K-3753).
+    configScope = &confScope;
+    if (rule.cellParamOverrides)
+        setAssignments(*rule.cellParamOverrides, /* isFromConfig */ true);
+    setAssignments(*rule.paramOverrides, /* isFromConfig */ true);
 }
 
 const ParameterSymbolBase& ParameterBuilder::createParam(
