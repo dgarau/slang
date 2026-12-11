@@ -766,11 +766,7 @@ TEST_CASE("An instance rule's use clause keeps the inherited library list (33.4.
     auto lib1 = std::make_unique<SourceLibrary>("lib1", 1);
     auto lib2 = std::make_unique<SourceLibrary>("lib2", 2);
 
-    auto check = [&](std::string_view config, std::string_view top,
-                     std::initializer_list<std::tuple<std::string_view, const SourceLibrary*, int>>
-                         expected) {
-        CAPTURE(config);
-
+    auto compile = [&](std::string_view config, std::string_view top) {
         auto& sm = SyntaxTree::getDefaultSourceManager();
         auto tree1 = SyntaxTree::fromText(R"(
 module m #(parameter int P = 1);
@@ -790,9 +786,12 @@ endmodule
 )",
                                           sm, "source", "", {}, lib2.get());
 
-        // The default library holds another m.
+        // The default library holds another m, and the only only0.
         auto tree3 = SyntaxTree::fromText(R"(
 module m #(parameter int P = 1);
+endmodule
+
+module only0 #(parameter int P = 1);
 endmodule
 )");
         auto tree4 = SyntaxTree::fromText(top);
@@ -801,12 +800,21 @@ endmodule
         CompilationOptions options;
         options.topModules.emplace("cfg");
 
-        Compilation compilation(options);
-        compilation.addSyntaxTree(tree1);
-        compilation.addSyntaxTree(tree2);
-        compilation.addSyntaxTree(tree3);
-        compilation.addSyntaxTree(tree4);
-        compilation.addSyntaxTree(tree5);
+        auto compilation = std::make_unique<Compilation>(options);
+        compilation->addSyntaxTree(tree1);
+        compilation->addSyntaxTree(tree2);
+        compilation->addSyntaxTree(tree3);
+        compilation->addSyntaxTree(tree4);
+        compilation->addSyntaxTree(tree5);
+        return compilation;
+    };
+
+    auto check = [&](std::string_view config, std::string_view top,
+                     std::initializer_list<std::tuple<std::string_view, const SourceLibrary*, int>>
+                         expected) {
+        CAPTURE(config);
+        auto ptr = compile(config, top);
+        auto& compilation = *ptr;
         NO_COMPILATION_ERRORS;
 
         for (auto& [path, lib, value] : expected) {
@@ -899,6 +907,23 @@ endmodule
               two, {{"top.y", nullptr, 7}, {"top.z", l1, 1}});
         check("config cfg; design top; instance top.y use #(.P(7)); endconfig", two,
               {{"top.y", nullptr, 7}, {"top.z", nullptr, 1}});
+    }
+
+    // The parent's library is searched only when there is no list, so a cell the list does not
+    // hold is unknown, with the rule as without it (33.4.1.5).
+    SECTION("a cell outside the list") {
+        auto top = "module top; only0 y(); endmodule"sv;
+        for (auto config :
+             {"config cfg; design top; default liblist lib1; endconfig"sv,
+              "config cfg; design top; default liblist lib1; instance top.y use #(); endconfig"sv,
+              "config cfg; design top; default liblist lib1; instance top.y use #(.P(7)); "
+              "endconfig"sv}) {
+            CAPTURE(config);
+            auto compilation = compile(config, top);
+            auto& diags = compilation->getAllDiagnostics();
+            REQUIRE(diags.size() == 1);
+            CHECK(diags[0].code == diag::UnknownModule);
+        }
     }
 }
 
