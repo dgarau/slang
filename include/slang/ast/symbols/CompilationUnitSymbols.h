@@ -292,6 +292,10 @@ struct SLANG_EXPORT ConfigRule {
     /// Parameter overrides to apply to the instance.
     const syntax::ParameterValueAssignmentSyntax* paramOverrides = nullptr;
 
+    /// Parameter overrides from a cell clause that apply to the instance too, by name, when
+    /// @a paramOverrides come from an instance clause. Those win where both name a parameter.
+    const syntax::ParameterValueAssignmentSyntax* cellParamOverrides = nullptr;
+
     /// The syntax node that created this config rule.
     not_null<const syntax::SyntaxNode*> syntax;
 
@@ -380,7 +384,8 @@ public:
     const ConfigRule* findRuleFromSyntax(const syntax::SyntaxNode& syntax) const;
 
     /// Combines two rules that select the same instance: @a other supplies what @a rule
-    /// does not state, except parameters when @a takeParams is false. Marks @a rule as
+    /// does not state. That goes for each parameter by name, unless @a rule resets them all
+    /// with an empty list; no parameter is taken if @a takeParams is false. Marks @a rule as
     /// used, and @a other if it supplies anything.
     const ConfigRule& combineRules(const ConfigRule& rule, const ConfigRule& other,
                                    bool takeParams = true) const;

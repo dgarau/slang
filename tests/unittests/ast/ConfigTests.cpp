@@ -11,6 +11,7 @@
 #include "slang/ast/symbols/VariableSymbols.h"
 #include "slang/ast/types/AllTypes.h"
 #include "slang/driver/Driver.h"
+#include "slang/syntax/SyntaxPrinter.h"
 #include "slang/util/OS.h"
 #include "slang/util/ScopeGuard.h"
 #include "slang/util/String.h"
@@ -1174,6 +1175,157 @@ TEST_CASE("An instance clause and a cell clause that select one instance (33.4.1
               "config cfg; design top; cell mid use sub:config; instance top.a use #(.P(7)); "
               "endconfig",
               nested, {{"top.a", l1, 5}, {"top.a.q", l1, 5}}, {diag::ConfigParamsIgnored});
+    }
+}
+
+TEST_CASE("Parameters of a cell clause and an instance clause apply together (33.4.3) (SVMake K-3753)") {
+    // Both clauses' parameters apply, by name; the instance clause's win, and its empty list
+    // resets every parameter. A parameter that neither names keeps what the design gives it
+    // (33.4.3, Example 4). Every parameter's own default is 1 and the design passes 5.
+    auto lib1 = std::make_unique<SourceLibrary>("lib1", 1);
+    const std::string defaults = "#(parameter int P = 1, Q = 1, R = 1)";
+
+    using Values = std::array<int, 3>;
+    auto check = [&](std::string_view rules, std::string_view top,
+                     std::initializer_list<std::pair<std::string_view, Values>> expected,
+                     std::vector<DiagCode> codes = {}, std::vector<std::string> overrides = {}) {
+        CAPTURE(rules);
+        CAPTURE(top);
+
+        auto cells = "module m " + defaults + "; endmodule\nmodule m2 " + defaults +
+                     "; endmodule\nmodule mid; m #(.P(5), .Q(5), .R(5)) q(); endmodule\n";
+        auto config = "config cfg; localparam S = 6; design top; default liblist lib1; " +
+                      std::string(rules) + " endconfig";
+
+        CompilationOptions options;
+        options.topModules.emplace("cfg");
+        options.paramOverrides = overrides;
+
+        Compilation compilation(options);
+        compilation.addSyntaxTree(SyntaxTree::fromText(
+            cells, SyntaxTree::getDefaultSourceManager(), "source", "", {}, lib1.get()));
+        compilation.addSyntaxTree(SyntaxTree::fromText(top));
+        auto configTree = SyntaxTree::fromText(config);
+        compilation.addSyntaxTree(configTree);
+
+        std::vector<DiagCode> found;
+        for (auto& diag : compilation.getAllDiagnostics())
+            found.push_back(diag.code);
+        CHECK(found == codes);
+
+        for (auto& [path, values] : expected) {
+            CAPTURE(path);
+            auto& body = compilation.getRoot().lookupName<InstanceSymbol>(path).body;
+            auto get = [&](std::string_view name) {
+                return body.find<ParameterSymbol>(name).getValue().integer().as<int>().value();
+            };
+            CHECK(Values{get("P"), get("Q"), get("R")} == values);
+        }
+
+        // Combining the two leaves the configuration's own syntax as it was.
+        CHECK(SyntaxPrinter::printFile(*configTree) == config);
+    };
+
+    auto leaf = "module top; m #(.P(5), .Q(5), .R(5)) y(); endmodule"sv;
+    const std::vector<DiagCode> unusedCell{diag::UnusedConfigCell};
+
+    SECTION("different parameters") {
+        check("cell m use #(.P(3)); instance top.y use #(.Q(7));", leaf, {{"top.y", {3, 7, 5}}});
+        check("instance top.y use #(.Q(7)); cell m use #(.P(3));", leaf, {{"top.y", {3, 7, 5}}});
+
+        // Each value is evaluated in the configuration.
+        check("cell m use #(.P(S)); instance top.y use #(.Q(S + 1));", leaf,
+              {{"top.y", {6, 7, 5}}});
+
+        // Only the instance that the clause names has the instance clause's.
+        check("cell m use #(.P(3)); instance top.y use #(.Q(7));",
+              "module top; m #(.P(5), .Q(5), .R(5)) y(), z(); endmodule",
+              {{"top.y", {3, 7, 5}}, {"top.z", {3, 5, 5}}});
+    }
+
+    SECTION("the same parameter") {
+        check("cell m use #(.P(3), .Q(4)); instance top.y use #(.Q(7));", leaf,
+              {{"top.y", {3, 7, 5}}});
+
+        // Nothing is left for the cell clause to supply.
+        check("cell m use #(.P(3)); instance top.y use #(.P(7), .R(8));", leaf,
+              {{"top.y", {7, 5, 8}}}, unusedCell);
+    }
+
+    // "A parameter override with empty parentheses will set the parameter back to its default".
+    SECTION("one parameter with no value") {
+        check("cell m use #(.P(3), .Q(4)); instance top.y use #(.P());", leaf,
+              {{"top.y", {1, 4, 5}}});
+        check("cell m use #(.P()); instance top.y use #(.Q(7));", leaf, {{"top.y", {1, 7, 5}}});
+    }
+
+    SECTION("an empty list") {
+        check("cell m use #(.P(3)); instance top.y use #();", leaf, {{"top.y", {1, 1, 1}}},
+              unusedCell);
+        check("cell m use #(); instance top.y use #(.Q(7));", leaf, {{"top.y", {1, 7, 1}}});
+    }
+
+    SECTION("an instance clause with no parameter list") {
+        check("cell m use #(.P(3)); instance top.y liblist lib1;", leaf, {{"top.y", {3, 5, 5}}});
+        check("cell m use #(.P(3)); instance top.y use lib1.m;", leaf, {{"top.y", {3, 5, 5}}});
+    }
+
+    // The cell clause's parameters are for the cell it names (33.4.1.4).
+    SECTION("an instance clause that names the cell") {
+        check("cell m use #(.P(3)); instance top.y use lib1.m #(.Q(7));", leaf,
+              {{"top.y", {3, 7, 5}}});
+        check("cell m use #(.P(3)); instance top.y use lib1.m2 #(.Q(7));", leaf,
+              {{"top.y", {5, 7, 5}}}, unusedCell);
+    }
+
+    SECTION("a cell clause that names the cell") {
+        check("cell m use lib1.m2 #(.P(3)); instance top.y use #(.Q(7));", leaf,
+              {{"top.y", {3, 7, 5}}});
+    }
+
+    // Both take precedence over a defparam for the same parameter; the others take the defparam.
+    SECTION("a defparam") {
+        auto top = "module top; m #(.P(5), .Q(5), .R(5)) y(); "
+                   "defparam y.P = 9, y.Q = 9, y.R = 9; endmodule"sv;
+        check("cell m use #(.P(3)); instance top.y use #(.Q(7));", top, {{"top.y", {3, 7, 9}}});
+        check("cell m use #(); instance top.y use #(.Q(7));", top, {{"top.y", {1, 7, 1}}});
+    }
+
+    SECTION("a top cell") {
+        auto top = "module top " + defaults + "; endmodule";
+        check("cell top use #(.P(3)); instance top use #(.Q(7));", top, {{"top", {3, 7, 1}}});
+        check("cell top use #(.P(3)); instance top use #(.Q(7));", top, {{"top", {3, 7, 9}}}, {},
+              {"P=9", "Q=9", "R=9"});
+    }
+
+    SECTION("an instance array") {
+        check("cell m use #(.P(3)); instance top.y use #(.Q(7));",
+              "module top; m #(.P(5), .Q(5), .R(5)) y[1:0](); endmodule",
+              {{"top.y[0]", {3, 7, 5}}, {"top.y[1]", {3, 7, 5}}});
+    }
+
+    SECTION("a nested configuration") {
+        check("instance top.a use sub:config; endconfig\n"
+              "config sub; design lib1.mid; default liblist lib1; cell m use #(.P(3)); "
+              "instance mid.q use #(.Q(7));",
+              "module top; mid a(); endmodule", {{"top.a.q", {3, 7, 5}}});
+    }
+
+    SECTION("a cell clause with a library name") {
+        check("cell lib1.m use #(.P(3)); instance top.y use #(.Q(7));", leaf,
+              {{"top.y", {3, 7, 5}}});
+
+        // Two cell clauses are not merged: the one with the library name gives the parameters,
+        // with an instance clause as without one. The plain one's R is dropped with no
+        // warning in both cases (SVMake K-3754).
+        check("cell lib1.m use #(.P(3)); cell m use #(.R(4));", leaf, {{"top.y", {3, 5, 5}}});
+        check("cell lib1.m use #(.P(3)); cell m use #(.R(4)); instance top.y use #(.Q(7));", leaf,
+              {{"top.y", {3, 7, 5}}});
+    }
+
+    SECTION("a parameter that does not exist") {
+        check("cell m use #(.X(3)); instance top.y use #(.Q(7));", leaf, {{"top.y", {5, 7, 5}}},
+              {diag::ParameterDoesNotExist});
     }
 }
 
