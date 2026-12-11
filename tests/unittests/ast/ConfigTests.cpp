@@ -901,6 +901,110 @@ endmodule
     }
 }
 
+TEST_CASE("A nested module declaration under a config instance rule (3.12.1, 23.4) (SVMake K-3745)") {
+    // The nested scope is searched first, "including nested module declarations" (3.12.1), so an
+    // instance rule does not turn a nested m into a global one. The nested ones have Nested = 1.
+    auto lib1 = std::make_unique<SourceLibrary>("lib1", 1);
+
+    auto check = [&](std::string_view config, std::string_view source,
+                     std::initializer_list<std::tuple<std::string_view, int, int>> expected) {
+        CAPTURE(config);
+        CAPTURE(source);
+
+        auto tree1 = SyntaxTree::fromText(R"(
+module m #(parameter int P = 1);
+    localparam int Nested = 0;
+endmodule
+)",
+                                          SyntaxTree::getDefaultSourceManager(), "source", "", {},
+                                          lib1.get());
+        auto tree2 = SyntaxTree::fromText(source);
+        auto tree3 = SyntaxTree::fromText(config);
+
+        CompilationOptions options;
+        options.topModules.emplace("cfg");
+
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree1);
+        compilation.addSyntaxTree(tree2);
+        compilation.addSyntaxTree(tree3);
+        NO_COMPILATION_ERRORS;
+
+        for (auto& [path, nested, value] : expected) {
+            CAPTURE(path);
+            auto& body = compilation.getRoot().lookupName<InstanceSymbol>(path).body;
+            CHECK(body.find<ParameterSymbol>("Nested").getValue().integer() == nested);
+            CHECK(body.find<ParameterSymbol>("P").getValue().integer() == value);
+        }
+    };
+
+#define NESTED_M "module m #(parameter int P = 1); localparam int Nested = 1; endmodule "
+#define GLOBAL_M "module m #(parameter int P = 1); localparam int Nested = 0; endmodule "
+
+    auto top = "module top; " NESTED_M "m y(), z(); endmodule"sv;
+
+    // The inherited list finds lib1's m before the parent's library.
+    SECTION("a cell of that name in the inherited list") {
+        check("config cfg; design top; default liblist lib1 work; instance top.y use #(.P(7)); "
+              "endconfig",
+              top, {{"top.y", 1, 7}, {"top.z", 1, 1}});
+    }
+
+    SECTION("a global cell of that name in the same library") {
+        check("config cfg; design top; default liblist work; instance top.y use #(.P(7)); "
+              "endconfig",
+              GLOBAL_M "module top; " NESTED_M "m y(), z(); endmodule",
+              {{"top.y", 1, 7}, {"top.z", 1, 1}});
+    }
+
+    SECTION("the rule's own liblist clause") {
+        check("config cfg; design top; instance top.y liblist lib1 work; endconfig", top,
+              {{"top.y", 1, 1}, {"top.z", 1, 1}});
+    }
+
+    SECTION("no list") {
+        check("config cfg; design top; instance top.y use #(.P(7)); endconfig", top,
+              {{"top.y", 1, 7}, {"top.z", 1, 1}});
+    }
+
+    // Declared further out than the scope of the instance.
+    SECTION("an outer scope") {
+        check("config cfg; design top; default liblist lib1 work; instance top.g.y use #(.P(7)); "
+              "instance top.i.y use #(.P(8)); endconfig",
+              "module top; " NESTED_M "if (1) begin : g m y(); end "
+              "module inner; m y(); endmodule inner i(); endmodule",
+              {{"top.g.y", 1, 7}, {"top.i.y", 1, 8}});
+    }
+
+    // A nested module with no ports that is never instantiated is instantiated once, under its
+    // own name (23.4).
+    SECTION("an implicit instance") {
+        check("config cfg; design top; default liblist lib1 work; instance top.m use #(.P(7)); "
+              "endconfig",
+              "module top; module m; parameter int P = 1; localparam int Nested = 1; endmodule "
+              "endmodule",
+              {{"top.m", 1, 7}});
+    }
+
+    // Another module's nested m is not visible.
+    SECTION("a module nested elsewhere") {
+        check("config cfg; design top; default liblist lib1 work; instance top.y use #(.P(7)); "
+              "endconfig",
+              "module other; " NESTED_M "m x(); endmodule module top; other o(); m y(); endmodule",
+              {{"top.o.x", 1, 1}, {"top.y", 0, 7}});
+    }
+
+    // An explicit use of a library cell is still that cell.
+    SECTION("a use clause that names a cell") {
+        check("config cfg; design top; default liblist lib1 work; instance top.y use lib1.m; "
+              "endconfig",
+              top, {{"top.y", 0, 1}, {"top.z", 1, 1}});
+    }
+
+#undef NESTED_M
+#undef GLOBAL_M
+}
+
 TEST_CASE("Config cell overrides with param assignments") {
     auto tree = SyntaxTree::fromText(R"(
 config cfg1;

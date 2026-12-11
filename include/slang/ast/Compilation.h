@@ -1070,6 +1070,12 @@ private:
     /// As noteCannotCache, for a class specialization over an instance-scoped type
     /// (SVMake K-2473), counting the bodies it newly marks.
     void noteCannotCacheForClassKey(const Scope& scope);
+
+    /// Finds the definitions the given name refers to in the given scope: those of the innermost
+    /// enclosing scope that declares a nested module of that name, or else the global ones, one
+    /// per library. Returns nullptr if there are none.
+    const std::vector<Symbol*>* findDefinitions(std::string_view name, const Scope& scope) const;
+
     std::pair<DefinitionLookupResult, bool> resolveConfigRule(const Scope& scope,
                                                               const ConfigRule& rule) const;
     std::pair<DefinitionLookupResult, bool> resolveConfigRules(
