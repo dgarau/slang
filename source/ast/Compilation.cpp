@@ -3058,6 +3058,11 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
     std::string_view lookupName, const Scope& scope, const ResolvedConfig* parentConfig,
     const ConfigRule* rule, const std::vector<Symbol*>& defList) const {
 
+    // An instance clause and a cell clause can select the same instance, and clause 33 ranks
+    // neither above the other. Both are in effect: each supplies what it states (a cell, a
+    // library list, parameters), and the instance clause wins where both state the same thing
+    // (SVMake K-3746). The cell clause is the one for the name the instance is declared with.
+    const auto instanceRule = rule;
     const ConfigBlockSymbol::CellOverride* cellOverride = nullptr;
     std::span<const SourceLibrary* const> liblist;
     if (parentConfig) {
@@ -3065,16 +3070,31 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
         // rule with no liblist of its own still searches the inherited one.
         liblist = parentConfig->liblist;
 
-        // Clause 33 gives no precedence between an instance clause and a cell clause that
-        // select the same instance. Here the instance rule is taken alone and the cell rule
-        // is not considered; whether that is right is undecided (SVMake K-3746).
-        if (!rule) {
-            auto& overrides = parentConfig->useConfig.getCellOverrides();
-            if (auto overrideIt = overrides.find(lookupName); overrideIt != overrides.end()) {
-                cellOverride = &overrideIt->second;
-                rule = cellOverride->defaultRule;
-            }
+        auto& overrides = parentConfig->useConfig.getCellOverrides();
+        if (auto overrideIt = overrides.find(lookupName); overrideIt != overrides.end())
+            cellOverride = &overrideIt->second;
+    }
+
+    if (instanceRule && !instanceRule->useCell.name.empty()) {
+        auto result = resolveConfigRule(scope, *instanceRule);
+
+        // The instance clause names the cell; the cell clause still supplies the list that the
+        // instance's children inherit. Its parameters are for the cell it names (33.4.1.4), so
+        // they are taken only if the instance is bound to a cell of that name. Nothing is taken
+        // for a nested configuration, whose own rules apply below the instance (33.4.2).
+        if (cellOverride && cellOverride->defaultRule && result.first.definition &&
+            !result.first.configRoot) {
+            result.first.configRule = &parentConfig->useConfig.combineRules(
+                *instanceRule, *cellOverride->defaultRule,
+                /* takeParams */ result.first.definition->name == lookupName);
         }
+        return result;
+    }
+
+    if (cellOverride && cellOverride->defaultRule) {
+        rule = instanceRule ? &parentConfig->useConfig.combineRules(*instanceRule,
+                                                                    *cellOverride->defaultRule)
+                            : cellOverride->defaultRule;
     }
 
     if (rule) {
@@ -3093,7 +3113,23 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
         if (cellOverride) {
             if (auto it = cellOverride->specificLibRules.find(&targetLib);
                 it != cellOverride->specificLibRules.end()) {
-                return resolveConfigRule(scope, *it->second);
+                auto& config = parentConfig->useConfig;
+                const ConfigRule* libRule = it->second;
+                if (!libRule->useCell.name.empty()) {
+                    if (instanceRule)
+                        libRule = &config.combineRules(*instanceRule, *libRule);
+                    return resolveConfigRule(scope, *libRule);
+                }
+
+                // A rule with parameters only applies to the cell found in this library.
+                if (auto def = findDefByLib(defList, targetLib)) {
+                    if (instanceRule)
+                        libRule = &config.combineRules(*instanceRule, *libRule);
+                    if (cellOverride->defaultRule)
+                        libRule = &config.combineRules(*libRule, *cellOverride->defaultRule);
+                    return std::pair<Compilation::DefinitionLookupResult, bool>{
+                        {def, nullptr, libRule}, false};
+                }
             }
         }
 

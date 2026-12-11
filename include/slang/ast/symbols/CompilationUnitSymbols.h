@@ -333,7 +333,7 @@ class SLANG_EXPORT ConfigBlockSymbol final : public Symbol, public Scope {
 public:
     struct TopCell {
         const DefinitionSymbol& definition;
-        ConfigRule* rule = nullptr;
+        const ConfigRule* rule = nullptr;
         SourceRange sourceRange;
 
         TopCell(const DefinitionSymbol& definition, SourceRange sourceRange) :
@@ -381,6 +381,12 @@ public:
     }
 
     const ConfigRule* findRuleFromSyntax(const syntax::SyntaxNode& syntax) const;
+
+    /// Combines two rules that select the same instance: @a other supplies what @a rule
+    /// does not state, except parameters when @a takeParams is false. Marks @a rule as
+    /// used, and @a other if it supplies anything.
+    const ConfigRule& combineRules(const ConfigRule& rule, const ConfigRule& other,
+                                   bool takeParams = true) const;
 
     void checkUnusedRules() const;
 

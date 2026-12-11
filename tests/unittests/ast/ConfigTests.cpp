@@ -988,6 +988,195 @@ endmodule
 #undef GLOBAL_M
 }
 
+TEST_CASE("An instance clause and a cell clause that select one instance (33.4.1) (SVMake K-3746)") {
+    // Each clause supplies only what it states (a cell, a library list, parameters), and the
+    // instance clause wins where both state the same thing. Every module here is in lib1 and in
+    // lib2, and m is in the default library too.
+    auto lib1 = std::make_unique<SourceLibrary>("lib1", 1);
+    auto lib2 = std::make_unique<SourceLibrary>("lib2", 2);
+
+    auto compile = [&](std::string_view config, std::string_view top) {
+        constexpr auto m = "module m #(parameter int P = 1); endmodule\n"sv;
+        constexpr auto both = "module m #(parameter int P = 1); endmodule\n"
+                              "module mid #(parameter int P = 1); m #(5) q(); endmodule\n"
+                              "module mid2 #(parameter int P = 1); m #(5) q(); endmodule\n"
+                              "module noP; endmodule\n"sv;
+
+        auto& sm = SyntaxTree::getDefaultSourceManager();
+        CompilationOptions options;
+        options.topModules.emplace("cfg");
+
+        auto compilation = std::make_unique<Compilation>(options);
+        compilation->addSyntaxTree(
+            SyntaxTree::fromText(both, sm, "source", "", {}, lib1.get()));
+        compilation->addSyntaxTree(
+            SyntaxTree::fromText(both, sm, "source", "", {}, lib2.get()));
+        compilation->addSyntaxTree(SyntaxTree::fromText(m));
+        compilation->addSyntaxTree(SyntaxTree::fromText(top));
+        compilation->addSyntaxTree(SyntaxTree::fromText(config));
+        return compilation;
+    };
+
+    // Every diagnostic is compared, as an unused rule is only a warning.
+    auto check = [&](std::string_view config, std::string_view top,
+                     std::initializer_list<std::tuple<std::string_view, const SourceLibrary*, int>>
+                         expected,
+                     std::vector<DiagCode> codes = {}) {
+        CAPTURE(config);
+        auto compilation = compile(config, top);
+
+        std::vector<DiagCode> found;
+        for (auto& diag : compilation->getAllDiagnostics())
+            found.push_back(diag.code);
+        CHECK(found == codes);
+
+        for (auto& [path, lib, value] : expected) {
+            CAPTURE(path);
+            auto& inst = compilation->getRoot().lookupName<InstanceSymbol>(path);
+            auto& library = inst.getDefinition().sourceLibrary;
+            CHECK((library.isDefault ? nullptr : &library) == lib);
+            CHECK(inst.body.find<ParameterSymbol>("P").getValue().integer() == value);
+        }
+    };
+
+    auto l1 = lib1.get();
+    auto l2 = lib2.get();
+
+    auto leaf = "module top; m #(5) y(); endmodule"sv;
+    auto nested = "module top; mid #(5) a(); endmodule"sv;
+    const std::vector<DiagCode> unusedCell{diag::UnusedConfigCell};
+
+    // SVMake probe round 78, row 20.
+    SECTION("the cell clause gives the list, the instance clause parameters") {
+        check("config cfg; design top; default liblist lib1 work; cell m liblist lib2; "
+              "instance top.y use #(.P(7)); endconfig",
+              leaf, {{"top.y", l2, 7}});
+    }
+
+    // Rows 21 and 21V.
+    SECTION("the instance's children inherit the cell clause's list") {
+        check("config cfg; design top; default liblist work lib1; cell mid liblist lib2 lib1; "
+              "instance top.a use #(); endconfig",
+              nested, {{"top.a", l2, 1}, {"top.a.q", l2, 5}});
+        check("config cfg; design top; default liblist work lib1; cell mid liblist lib2 lib1; "
+              "instance top.a use #(.P(7)); endconfig",
+              nested, {{"top.a", l2, 7}, {"top.a.q", l2, 5}});
+    }
+
+    // Row 22.
+    SECTION("the cell clause gives the list, the instance clause the cell") {
+        check("config cfg; design top; default liblist work lib1; cell mid liblist lib2 lib1; "
+              "instance top.a use lib1.mid; endconfig",
+              nested, {{"top.a", l1, 5}, {"top.a.q", l2, 5}});
+    }
+
+    // Row 23.
+    SECTION("the cell clause gives the cell, the instance clause parameters") {
+        check("config cfg; design top; default liblist lib1 work; cell m use lib2.m; "
+              "instance top.y use #(.P(7)); endconfig",
+              leaf, {{"top.y", l2, 7}});
+    }
+
+    SECTION("the instance clause's own list replaces the cell clause's") {
+        check("config cfg; design top; cell m liblist lib2; instance top.y liblist lib1; "
+              "instance top.y use #(.P(7)); endconfig",
+              leaf, {{"top.y", l1, 7}}, unusedCell);
+        check("config cfg; design top; default liblist lib1; cell m liblist lib2; "
+              "instance top.y liblist; instance top.y use #(.P(7)); endconfig",
+              leaf, {{"top.y", nullptr, 7}}, unusedCell);
+    }
+
+    // The list is searched "in the absence of an applicable binding expansion clause" (33.4.1.5).
+    SECTION("the cell clause gives the cell, the instance clause the list") {
+        check("config cfg; design top; default liblist work; cell mid use lib2.mid; "
+              "instance top.a liblist lib1; endconfig",
+              nested, {{"top.a", l2, 5}, {"top.a.q", l1, 5}});
+    }
+
+    SECTION("the cell clause gives parameters") {
+        check("config cfg; design top; cell m use #(.P(3)); instance top.y liblist lib2; "
+              "endconfig",
+              leaf, {{"top.y", l2, 3}});
+        check("config cfg; design top; cell m use #(.P(3)); instance top.y use lib2.m; "
+              "endconfig",
+              leaf, {{"top.y", l2, 3}});
+        check("config cfg; design top; cell m use #(.P(3)); instance top.y use #(.P(7)); "
+              "endconfig",
+              leaf, {{"top.y", nullptr, 7}}, unusedCell);
+    }
+
+    // The cell clause "names the cell to which it applies" (33.4.1.4): its parameters are not
+    // for a cell of another name that the instance clause selects, whether or not that cell has
+    // a parameter of the same name.
+    SECTION("the cell clause's parameters and an instance bound to another cell") {
+        auto two = "module top; mid a(), b(); endmodule"sv;
+        check("config cfg; design top; default liblist lib1; cell mid use #(.P(3)); "
+              "instance top.a use lib1.mid2; endconfig",
+              two, {{"top.a", l1, 1}, {"top.b", l1, 3}});
+        check("config cfg; design top; default liblist lib1; cell mid use #(.P(3)); "
+              "instance top.a use lib1.noP; endconfig",
+              two, {{"top.b", l1, 3}});
+        check("config cfg; design top; default liblist lib1; cell mid use #(.P(3)); "
+              "instance top.a use lib2.mid; endconfig",
+              two, {{"top.a", l2, 3}, {"top.b", l1, 3}});
+
+        // The list is still the cell clause's.
+        check("config cfg; design top; default liblist lib1; cell mid use #(.P(3)); "
+              "cell mid liblist lib2; instance top.a use lib1.mid2; endconfig",
+              two, {{"top.a", l1, 1}, {"top.a.q", l2, 5}, {"top.b", l2, 3}});
+
+        // Nothing is taken, so the cell clause is unused.
+        check("config cfg; design top; default liblist lib1; cell mid use #(.P(3)); "
+              "instance top.a use lib1.mid2; endconfig",
+              nested, {{"top.a", l1, 5}}, unusedCell);
+    }
+
+    SECTION("a top cell") {
+        auto top = "module top #(parameter int P = 1); m #(5) y(); endmodule"sv;
+        check("config cfg; design top; default liblist lib1; cell top liblist lib2; "
+              "instance top use #(.P(7)); endconfig",
+              top, {{"top", nullptr, 7}, {"top.y", l2, 5}});
+    }
+
+    // A cell clause with a library name applies where that library's cell is considered.
+    SECTION("a cell clause with a library name") {
+        check("config cfg; design top; default liblist lib1; cell lib1.m use lib2.m; "
+              "instance top.y use #(.P(7)); endconfig",
+              leaf, {{"top.y", l2, 7}});
+
+        // Parameters only: this was an assertion failure without an instance clause.
+        check("config cfg; design top; default liblist lib1; cell lib1.m use #(.P(3)); endconfig",
+              leaf, {{"top.y", l1, 3}});
+        check("config cfg; design top; default liblist lib2; cell lib1.m use #(.P(3)); endconfig",
+              leaf, {{"top.y", l2, 5}}, unusedCell);
+        check("config cfg; design top; cell lib1.m use #(.P(3)); instance top.y liblist lib1; "
+              "endconfig",
+              leaf, {{"top.y", l1, 3}});
+        check("config cfg; design top; default liblist lib1; cell mid liblist lib2; "
+              "cell lib2.mid use #(.P(3)); endconfig",
+              nested, {{"top.a", l2, 3}, {"top.a.q", l2, 5}});
+    }
+
+    SECTION("nested configurations") {
+        // The nested configuration's rules apply below the instance (33.4.2), not the outer
+        // cell clause's list.
+        check("config sub; design lib1.mid; default liblist lib1; endconfig\n"
+              "config cfg; design top; cell mid liblist lib2; instance top.a use sub:config; "
+              "endconfig",
+              nested, {{"top.a", l1, 5}, {"top.a.q", l1, 5}}, unusedCell);
+        check("config sub; design lib1.mid; default liblist lib1; cell m liblist lib2; "
+              "instance mid.q use #(.P(7)); endconfig\n"
+              "config cfg; design top; instance top.a use sub:config; endconfig",
+              nested, {{"top.a", l1, 5}, {"top.a.q", l2, 7}});
+
+        // A configuration takes no parameters, whichever clause gives them.
+        check("config sub; design lib1.mid; default liblist lib1; endconfig\n"
+              "config cfg; design top; cell mid use sub:config; instance top.a use #(.P(7)); "
+              "endconfig",
+              nested, {{"top.a", l1, 5}, {"top.a.q", l1, 5}}, {diag::ConfigParamsIgnored});
+    }
+}
+
 TEST_CASE("Config cell overrides with param assignments") {
     auto tree = SyntaxTree::fromText(R"(
 config cfg1;
