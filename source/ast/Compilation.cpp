@@ -3079,14 +3079,33 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
         auto result = resolveConfigRule(scope, *instanceRule);
 
         // The instance clause names the cell; the cell clause still supplies the list that the
-        // instance's children inherit. Its parameters are for the cell it names (33.4.1.4), so
-        // they are taken only if the instance is bound to a cell of that name. Nothing is taken
-        // for a nested configuration, whose own rules apply below the instance (33.4.2).
-        if (cellOverride && cellOverride->defaultRule && result.first.definition &&
-            !result.first.configRoot) {
-            result.first.configRule = &parentConfig->useConfig.combineRules(
-                *instanceRule, *cellOverride->defaultRule,
-                /* takeParams */ result.first.definition->name == lookupName);
+        // instance's children inherit. Its parameters are for the cell it names (33.4.1.4), or
+        // for the selected cell if it names none, so they are taken only if the instance is
+        // bound to a cell of that name. Nothing is taken for a nested configuration, whose own
+        // rules apply below the instance (33.4.2).
+        auto def = result.first.definition;
+        if (cellOverride && def && !result.first.configRoot) {
+            auto& config = parentConfig->useConfig;
+            const ConfigRule* combined = instanceRule;
+
+            // A cell clause with a library name and parameters only is for the cell of
+            // that name in that library; it gives the parameters over the other cell clause.
+            bool libParams = false;
+            if (auto it = cellOverride->specificLibRules.find(def->getSourceLibrary());
+                it != cellOverride->specificLibRules.end() && it->second->useCell.name.empty() &&
+                def->name == lookupName) {
+                combined = &config.combineRules(*combined, *it->second);
+                libParams = it->second->paramOverrides != nullptr;
+            }
+
+            if (auto cellRule = cellOverride->defaultRule) {
+                auto cellName = cellRule->useCell.name.empty() ? lookupName
+                                                               : cellRule->useCell.name;
+                combined = &config.combineRules(*combined, *cellRule,
+                                                /* takeParams */ !libParams &&
+                                                    def->name == cellName);
+            }
+            result.first.configRule = combined;
         }
         return result;
     }
