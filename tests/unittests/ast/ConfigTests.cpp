@@ -717,6 +717,148 @@ endconfig
     CHECK(getParam("td.a2.W") == 32);
 }
 
+TEST_CASE("An instance rule's use clause keeps the inherited library list (33.4.1.6) (SVMake K-3717)") {
+    // "The use clause has no effect on the current value of the library list", so an instance
+    // whose rule has only parameters is searched for in the list it inherits (33.4.1.5).
+    auto lib1 = std::make_unique<SourceLibrary>("lib1", 1);
+    auto lib2 = std::make_unique<SourceLibrary>("lib2", 2);
+
+    auto check = [&](std::string_view config, std::string_view top,
+                     std::initializer_list<std::tuple<std::string_view, const SourceLibrary*, int>>
+                         expected) {
+        CAPTURE(config);
+
+        auto& sm = SyntaxTree::getDefaultSourceManager();
+        auto tree1 = SyntaxTree::fromText(R"(
+module m #(parameter int P = 1);
+endmodule
+
+module only1 #(parameter int P = 1);
+endmodule
+
+module mid #(parameter int P = 1);
+    m q();
+endmodule
+)",
+                                          sm, "source", "", {}, lib1.get());
+        auto tree2 = SyntaxTree::fromText(R"(
+module m #(parameter int P = 1);
+endmodule
+)",
+                                          sm, "source", "", {}, lib2.get());
+
+        // The default library holds another m.
+        auto tree3 = SyntaxTree::fromText(R"(
+module m #(parameter int P = 1);
+endmodule
+)");
+        auto tree4 = SyntaxTree::fromText(top);
+        auto tree5 = SyntaxTree::fromText(config);
+
+        CompilationOptions options;
+        options.topModules.emplace("cfg");
+
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree1);
+        compilation.addSyntaxTree(tree2);
+        compilation.addSyntaxTree(tree3);
+        compilation.addSyntaxTree(tree4);
+        compilation.addSyntaxTree(tree5);
+        NO_COMPILATION_ERRORS;
+
+        for (auto& [path, lib, value] : expected) {
+            CAPTURE(path);
+            auto& inst = compilation.getRoot().lookupName<InstanceSymbol>(path);
+            auto& def = inst.getDefinition();
+            if (lib)
+                CHECK(&def.sourceLibrary == lib);
+            else
+                CHECK(def.sourceLibrary.isDefault);
+
+            auto& param = inst.body.find<ParameterSymbol>("P");
+            CHECK(param.getValue().integer() == value);
+        }
+    };
+
+    auto l1 = lib1.get();
+    auto l2 = lib2.get();
+
+    auto two = "module top; m y(), z(); endmodule"sv;
+    auto nested = "module top; mid a(); endmodule"sv;
+
+    // A cell found only in the list: this was an unknown module.
+    SECTION("a cell only in the list") {
+        check("config cfg; design top; default liblist lib1; instance top.y use #(); endconfig",
+              "module top; only1 #(5) y(); endmodule", {{"top.y", l1, 1}});
+    }
+
+    // A cell the parent's library has too: this bound the parent library's m.
+    SECTION("a cell the parent's library has too") {
+        check("config cfg; design top; default liblist lib1 lib2; instance top.y use #(); "
+              "endconfig",
+              two, {{"top.y", l1, 1}, {"top.z", l1, 1}});
+        check("config cfg; design top; default liblist lib1 lib2; instance top.y use #(.P(7)); "
+              "endconfig",
+              two, {{"top.y", l1, 7}, {"top.z", l1, 1}});
+    }
+
+    // Instance arrays.
+    SECTION("instance arrays") {
+        check("config cfg; design top; default liblist lib2 lib1; instance top.v use #(.P(7)); "
+              "endconfig",
+              "module top; m v[1:0](); endmodule", {{"top.v[0]", l2, 7}, {"top.v[1]", l2, 7}});
+    }
+
+    // The list comes from an ancestor's liblist clause, not from the default clause.
+    SECTION("an ancestor's liblist clause") {
+        check("config cfg; design top; default liblist lib1; instance top.a liblist lib2 lib1; "
+              "instance top.a.q use #(.P(7)); endconfig",
+              nested, {{"top.a", l1, 1}, {"top.a.q", l2, 7}});
+    }
+
+    // The instance passes the inherited list on to its own children.
+    SECTION("the instance's children") {
+        check("config cfg; design top; default liblist lib2 lib1; instance top.a use #(.P(7)); "
+              "endconfig",
+              nested, {{"top.a", l1, 7}, {"top.a.q", l2, 1}});
+    }
+
+    // A nested configuration's own list applies below it.
+    SECTION("a nested configuration") {
+        check("config sub; design lib1.mid; default liblist lib2 lib1; "
+              "instance mid.q use #(.P(7)); endconfig\n"
+              "config cfg; design top; default liblist lib1; instance top.a use sub:config; "
+              "endconfig",
+              nested, {{"top.a", l1, 1}, {"top.a.q", l2, 7}});
+    }
+
+    // The rule's own liblist still wins, in either order.
+    SECTION("the rule's own liblist clause") {
+        check("config cfg; design top; default liblist lib1; instance top.y use #(.P(7)); "
+              "instance top.y liblist lib2; endconfig",
+              two, {{"top.y", l2, 7}, {"top.z", l1, 1}});
+        check("config cfg; design top; default liblist lib1; instance top.y liblist lib2; "
+              "instance top.y use #(.P(7)); endconfig",
+              two, {{"top.y", l2, 7}, {"top.z", l1, 1}});
+    }
+
+    // An instance rule is taken over a cell rule for the same parameters.
+    SECTION("an instance rule and a cell rule") {
+        check("config cfg; design top; default liblist lib1; cell m use #(.P(3)); "
+              "instance top.y use #(.P(7)); endconfig",
+              two, {{"top.y", l1, 7}, {"top.z", l1, 3}});
+    }
+
+    // An empty list, selected or inherited, is the parent's library (33.4.1.5).
+    SECTION("an empty list") {
+        check("config cfg; design top; default liblist lib1; instance top.y liblist; "
+              "instance top.y use #(.P(7)); endconfig",
+              two, {{"top.y", nullptr, 7}, {"top.z", l1, 1}});
+        check("config cfg; design top; instance top.y use #(.P(7)); endconfig", two,
+              {{"top.y", nullptr, 7}, {"top.z", nullptr, 1}});
+    }
+}
+
 TEST_CASE("Config cell overrides with param assignments") {
     auto tree = SyntaxTree::fromText(R"(
 config cfg1;

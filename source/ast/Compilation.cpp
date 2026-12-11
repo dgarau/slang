@@ -799,11 +799,20 @@ Compilation::DefinitionLookupResult Compilation::getDefinition(std::string_view 
                                                                const ConfigRule& configRule,
                                                                SourceRange sourceRange,
                                                                DiagCode code) const {
+    // The configuration the instance is bound under supplies the library list
+    // that applies when the rule itself has none.
+    const ResolvedConfig* resolvedConfig = nullptr;
+    if (auto inst = scope.getContainingInstance(); inst && inst->parentInstance)
+        resolvedConfig = inst->parentInstance->resolvedConfig;
+
     std::pair<DefinitionLookupResult, bool> result;
-    if (auto it = definitionMap.find({lookupName, root.get()}); it != definitionMap.end())
-        result = resolveConfigRules(lookupName, scope, nullptr, &configRule, it->second.first);
-    else
-        result = resolveConfigRules(lookupName, scope, nullptr, &configRule, {});
+    if (auto it = definitionMap.find({lookupName, root.get()}); it != definitionMap.end()) {
+        result = resolveConfigRules(lookupName, scope, resolvedConfig, &configRule,
+                                    it->second.first);
+    }
+    else {
+        result = resolveConfigRules(lookupName, scope, resolvedConfig, &configRule, {});
+    }
 
     if (!result.first.definition && !result.second) {
         // No definition found and no error issued, so issue one ourselves.
@@ -2893,14 +2902,17 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
     const ConfigBlockSymbol::CellOverride* cellOverride = nullptr;
     std::span<const SourceLibrary* const> liblist;
     if (parentConfig) {
-        SLANG_ASSERT(!rule);
+        // A use clause has no effect on the library list (33.4.1.6), so an instance
+        // rule with no liblist of its own still searches the inherited one.
         liblist = parentConfig->liblist;
 
-        auto& conf = parentConfig->useConfig;
-        auto& overrides = conf.getCellOverrides();
-        if (auto overrideIt = overrides.find(lookupName); overrideIt != overrides.end()) {
-            cellOverride = &overrideIt->second;
-            rule = cellOverride->defaultRule;
+        // Cell rules are only considered if no instance rule was given.
+        if (!rule) {
+            auto& overrides = parentConfig->useConfig.getCellOverrides();
+            if (auto overrideIt = overrides.find(lookupName); overrideIt != overrides.end()) {
+                cellOverride = &overrideIt->second;
+                rule = cellOverride->defaultRule;
+            }
         }
     }
 
