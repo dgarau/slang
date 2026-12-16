@@ -125,8 +125,17 @@ private:
         inst->setAttributes(*context.scope, attributes);
 
         if (resolvedConfig) {
-            if (newConfigRoot)
-                inst->resolvedConfig = comp.emplace<ResolvedConfig>(*newConfigRoot, *inst);
+            if (newConfigRoot) {
+                // The rule of the nested configuration's own top gives the library list, as
+                // for the design's top in createDefault (33.4.1.5, 33.4.2; SVMake K-3784).
+                auto rc = comp.emplace<ResolvedConfig>(*newConfigRoot, *inst);
+                auto topCells = newConfigRoot->getTopCells();
+                auto topRule = topCells.size() == 1 ? topCells[0].rule : nullptr;
+                rc->configRule = topRule;
+                if (topRule && topRule->liblist)
+                    rc->liblist = *topRule->liblist;
+                inst->resolvedConfig = rc;
+            }
             else
                 inst->resolvedConfig = resolvedConfig;
         }
