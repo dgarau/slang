@@ -187,8 +187,10 @@ protected:
             // that may be buffering lvalue writes. Restore it on guard exit.
             auto guard = ScopeGuard(
                 [this, savedLVal = isLValue,
+                 savedTarget = std::exchange(isOverrideTarget, false),
                  savedFrame = std::exchange(sequenceChecker.currFrame, nullptr)] {
                     isLValue = savedLVal;
+                    isOverrideTarget = savedTarget;
                     sequenceChecker.currFrame = savedFrame;
                 });
             isLValue = false;
@@ -277,16 +279,18 @@ protected:
 
     void handle(const ProceduralAssignStatement& stmt) {
         // Procedural force statements don't act as drivers
-        // of their lvalue target.
+        // of their lvalue target, and don't read it either.
         if (stmt.isForce && stmt.assignment.kind == ExpressionKind::Assignment) {
             auto& assign = stmt.assignment.as<AssignmentExpression>();
-            this->visit(assign.left());
+            visitOverrideTarget(assign.left());
             this->visit(assign.right());
         }
         else {
             this->visitStmt(stmt);
         }
     }
+
+    void handle(const ProceduralDeassignStatement& stmt) { visitOverrideTarget(stmt.lvalue); }
 
     void handle(const AssignmentExpression& expr) {
         if (expr.isLValueArg()) {
@@ -598,6 +602,9 @@ private:
     // Set to true while visiting an lvalue expression.
     bool isLValue = false;
 
+    // Set to true while visiting the target of a force, release or deassign statement.
+    bool isOverrideTarget = false;
+
     // Set to true while visiting immediate assertion action blocks.
     bool inAssertionActionBlock = false;
 
@@ -627,6 +634,13 @@ private:
         isLValue = true;
         this->visit(expr);
         isLValue = false;
+    }
+
+    void visitOverrideTarget(const Expression& expr) {
+        SLANG_ASSERT(!isLValue);
+        isOverrideTarget = true;
+        this->visit(expr);
+        isOverrideTarget = false;
     }
 
     template<bool SecondIsLVal = false>
@@ -783,6 +797,12 @@ void DataFlowAnalysis<TDerived, TState>::noteReference(const ValuePath& initialP
         lspMap.insert(bounds, path.lsp, lspMapAllocator);
     }
     else if (!inAssertionActionBlock && !inTimingControlExpr) {
+        // 9.4.2.2, 9.2.2.2.1: naming a target reads nothing (SVMake K-3857, K-3858).
+        if (isOverrideTarget) {
+            overrideTargets[&symbol].unionWith(bounds, {}, bitMapAllocator);
+            return;
+        }
+
         if (!inAssertionCondition || !ignoreAssertionConditionReads)
             rvalues[&symbol].unionWith(bounds, {}, bitMapAllocator);
         for (auto region : activeImplicitRegions)

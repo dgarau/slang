@@ -916,3 +916,152 @@ endmodule
     CHECK(sensit.reads[0].bitRange.first == 4);
     CHECK(sensit.reads[0].bitRange.second == 7);
 }
+
+// What every procedure of a module answers, copied while it is analyzed: the pointers that
+// SensitivityHarness keeps do not outlive the analysis of a scope with many procedures.
+struct AllProcedures {
+    struct Proc {
+        SensitivityList list;
+        std::vector<ReadRange> reads;
+        size_t drivers;
+    };
+    Compilation compilation;
+    AnalysisManager analysisManager;
+    std::vector<Proc> procs;
+
+    AllProcedures(std::string_view code) {
+        analysisManager.addListener([this](const AnalyzedProcedure& proc) {
+            if (proc.analyzedSymbol->kind == SymbolKind::Subroutine)
+                return;
+            auto reads = proc.getReadSet();
+            procs.push_back({proc.getSensitivityList(),
+                             {reads.begin(), reads.end()},
+                             proc.getDrivers().size()});
+        });
+        // An inferred latch is no concern here.
+        auto diags = analyze(std::string(code), compilation, analysisManager);
+        for (auto& diag : diags)
+            CHECK(!diag.isError());
+    }
+
+    const SensitivityList& sensitivity(size_t idx) const {
+        REQUIRE(procs.size() > idx);
+        return procs[idx].list;
+    }
+};
+
+// The procedures' listed names, in order of the blocks (SVMake K-3857, K-3858).
+static void checkAllSensitivity(const AllProcedures& h,
+                                std::initializer_list<std::initializer_list<std::string_view>> expected) {
+    REQUIRE(h.procs.size() == expected.size());
+    size_t index = 0;
+    for (auto& names : expected) {
+        INFO("procedure " << index);
+        checkSensitivityNames(h.sensitivity(index++), names);
+    }
+}
+
+TEST_CASE("Sensitivity list - force, release and deassign targets are not listed (SVMake K-3857, K-3858)") {
+    AllProcedures h(R"(
+module m;
+    logic g, d;
+    logic q0, q1, q2, q3, q4, q5, q6, qa, qb;
+    wire [3:0] w;
+    wire n;
+    assign w = {4{d}};
+    assign n = d;
+    always @* if (g) force q0 = d;
+    always @* if (g) release q1;
+    always @* if (g) deassign q2;
+    always_comb if (g) force q3 = d;
+    always_comb if (g) release q4;
+    always_latch if (g) deassign q5;
+    always_comb if (g) force {qa, qb} = {d, d};
+    always_comb if (g) release w[2];
+    always @* if (g) force n = 1'b1;
+    always @* release q6;
+endmodule
+)");
+    // The two continuous assignments come first.
+    checkAllSensitivity(h, {{"d"}, {"d"}, {"g", "d"}, {"g"}, {"g"}, {"g", "d"}, {"g"}, {"g"},
+                            {"g", "d"}, {"g"}, {"g"}, {}});
+    CHECK(h.sensitivity(11).kind == SLK::None);
+
+    // The target is in the read set, flagged.
+    for (size_t i = 2; i < h.procs.size(); i++) {
+        size_t targets = 0;
+        for (auto& rr : h.procs[i].reads)
+            targets += rr.isOverrideTarget;
+        CHECK(targets == (i == 8 ? 2 : 1));
+    }
+}
+
+TEST_CASE("Sensitivity list - an override target that is also read is listed (SVMake K-3857, K-3858)") {
+    AllProcedures h(R"(
+module m;
+    logic g;
+    logic [3:0] q0, q1, q2;
+    logic y0, y1, y2, y3;
+    wire [3:0] w;
+    assign w = {4{g}};
+    always @* begin if (g) release q0; y0 = q0[0]; end
+    always_comb begin if (g) deassign q1; y1 = q1[2]; end
+    always_comb begin if (g) force q2 = {3'b0, ~y3}; y2 = q2[1]; end
+    always_comb begin if (g) release w[3]; y3 = w[0]; end
+endmodule
+)");
+    checkAllSensitivity(h, {{"g"}, {"g", "q0"}, {"g", "q1"}, {"g", "q2", "y3"}, {"g", "w"}});
+
+    // In an always_comb only the bits that are read.
+    auto rangeOf = [&](size_t index, std::string_view name) {
+        std::pair<uint64_t, uint64_t> result{99, 99};
+        size_t count = 0;
+        for (auto& rr : h.sensitivity(index).reads) {
+            if (rr.symbol->name == name) {
+                result = rr.bitRange;
+                count++;
+            }
+        }
+        CHECK(count == 1);
+        return result;
+    };
+    CHECK(rangeOf(2, "q1") == std::pair<uint64_t, uint64_t>{2, 2});
+    CHECK(rangeOf(3, "q2") == std::pair<uint64_t, uint64_t>{1, 1});
+    CHECK(rangeOf(4, "w") == std::pair<uint64_t, uint64_t>{0, 0});
+}
+
+TEST_CASE("Sensitivity list - override targets in a called function (SVMake K-3857, K-3858)") {
+    AllProcedures h(R"(
+module m;
+    logic g, q, r, y;
+    function void f(); if (g) release q; endfunction
+    function void k(); if (g) force r = 1'b1; y = r; endfunction
+    always_comb f();
+    always_comb k();
+endmodule
+)");
+    checkAllSensitivity(h, {{"g"}, {"g", "r"}});
+}
+
+TEST_CASE("Clock inference - a force, release or deassign target is an appearance of the clock "
+          "(SVMake K-3857)") {
+    // 16.14.6: no term of the event expression may appear anywhere else in the body.
+    for (auto stmt : {"release clk;", "deassign clk;", "force clk = 1'b0;"}) {
+        auto code = R"(
+module m;
+    logic clk, a, b;
+    always @(posedge clk) begin
+        if (b) )" + std::string(stmt) +
+                    R"(
+        assert property (a);
+    end
+endmodule
+)";
+        Compilation compilation;
+        AnalysisManager analysisManager;
+        auto diags = analyze(code, compilation, analysisManager);
+        INFO(stmt);
+        REQUIRE(diags.size() == 1);
+        CHECK(diags[0].code == diag::AssertionNoClock);
+    }
+}

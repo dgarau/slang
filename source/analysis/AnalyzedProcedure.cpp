@@ -267,6 +267,10 @@ AnalyzedProcedure::AnalyzedProcedure(AnalysisContext& context, const Symbol& ana
         for (auto it = bitMap.begin(); it != bitMap.end(); ++it)
             readSet.push_back({sym, it.bounds()});
     }
+    for (auto& [sym, bitMap] : dfa.getOverrideTargets()) {
+        for (auto it = bitMap.begin(); it != bitMap.end(); ++it)
+            readSet.push_back({sym, it.bounds(), /* isOverrideTarget */ true});
+    }
 
     // Collect read sets for each @* region.
     for (auto& [stmt, symMap] : dfa.getImplicitEventRValues()) {
@@ -320,14 +324,16 @@ void AnalyzedProcedure::buildSensitivityList(AnalysisContext& context, DFAResult
         return false;
     };
 
-    // Adds a read set to the sensitivity list. Local variables are excluded.
+    // Adds a read set to the sensitivity list. Local variables and the targets of
+    // force, release and deassign statements are excluded.
     // If forceFullRange is set, variables will assume to be fully read,
     // rather than relying on the provided bit ranges.
     auto addReads = [&](std::span<const ReadRange> reads, bool forceFullRange) {
         if (forceFullRange) {
             SmallSet<const ValueSymbol*, 4> seen;
             for (auto& rr : reads) {
-                if (!isLocal(*rr.symbol) && seen.insert(rr.symbol).second) {
+                if (!rr.isOverrideTarget && !isLocal(*rr.symbol) &&
+                    seen.insert(rr.symbol).second) {
                     auto w = rr.symbol->getType().getSelectableWidth();
                     sensitivityList.reads.push_back({rr.symbol, {0, w > 0 ? w - 1 : 0}});
                 }
@@ -335,7 +341,7 @@ void AnalyzedProcedure::buildSensitivityList(AnalysisContext& context, DFAResult
         }
         else {
             for (auto& rr : reads) {
-                if (!isLocal(*rr.symbol))
+                if (!rr.isOverrideTarget && !isLocal(*rr.symbol))
                     sensitivityList.reads.push_back(rr);
             }
         }
@@ -411,7 +417,7 @@ void AnalyzedProcedure::buildSensitivityList(AnalysisContext& context, DFAResult
         };
 
         for (auto& rr : readSet) {
-            if (isLocal(*rr.symbol))
+            if (rr.isOverrideTarget || isLocal(*rr.symbol))
                 continue;
 
             // If this symbol has function-derived drivers, use the combined

@@ -38,6 +38,10 @@ struct ReadRange {
 
     /// The bit range of the symbol being read.
     std::pair<uint64_t, uint64_t> bitRange;
+
+    /// True if the range is not read but named as the target of a force, release or
+    /// deassign statement (SVMake K-3857, K-3858). Such a range is in no sensitivity list.
+    bool isOverrideTarget = false;
 };
 
 /// Describes the effective sensitivity list for a SystemVerilog procedure.
@@ -127,7 +131,8 @@ public:
         SmallVector<ReadRange> reads;
     };
 
-    /// Gets all symbols (and bit ranges) read anywhere in the procedure.
+    /// Gets all symbols (and bit ranges) read anywhere in the procedure, and (flagged)
+    /// the ones named as the target of a force, release or deassign statement.
     /// For procedures that can have an inferred clock (always, always_ff,
     /// and initial) this doesn't include reads that occur only within
     /// immediate assertion conditions [16.14.6].
