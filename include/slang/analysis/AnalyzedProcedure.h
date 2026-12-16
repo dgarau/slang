@@ -138,6 +138,13 @@ public:
     /// immediate assertion conditions [16.14.6].
     std::span<const ReadRange> getReadSet() const { return readSet; }
 
+    /// Gets all symbols (and bit ranges) written anywhere in the procedure by anything other
+    /// than a procedural continuous `assign`, and only writes that can run
+    /// (ValueDriver::canRun). For an always_comb or always_latch that includes the functions
+    /// it calls, as in the read set: it is what 9.2.2.2.1 leaves out of the sensitivity list
+    /// as "also written". Ranges of different functions may overlap.
+    std::span<const ReadRange> getWriteSet() const { return writeSet; }
+
     /// Gets the per-region read sets for each @* timing control in the procedure.
     std::span<const ImplicitEventReadSet> getImplicitEventReadSets() const {
         return implicitEventReadSets;
@@ -151,8 +158,7 @@ public:
 
 private:
     void buildSensitivityList(AnalysisContext& context, DFAResults& analysis,
-                              ast::EvalContext& evalContext,
-                              std::span<const ValueDriver* const> funcDrivers);
+                              ast::EvalContext& evalContext);
 
     const ast::TimingControl* inferredClock = nullptr;
     SmallVector<const ValueDriver*, 2> drivers;
@@ -160,6 +166,7 @@ private:
     SmallVector<const ast::CallExpression*, 2> callExpressions;
     SmallVector<const ast::Statement*, 2> timingControls;
     SmallVector<ReadRange, 2> readSet;
+    SmallVector<ReadRange, 2> writeSet;
     SmallVector<ImplicitEventReadSet, 2> implicitEventReadSets;
 };
 

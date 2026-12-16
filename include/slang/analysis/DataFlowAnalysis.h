@@ -286,7 +286,9 @@ protected:
             this->visit(assign.right());
         }
         else {
+            proceduralAssign = &stmt.assignment;
             this->visitStmt(stmt);
+            proceduralAssign = nullptr;
         }
     }
 
@@ -319,7 +321,9 @@ protected:
         // The write to the lhs is sequenced after evaluation of both
         // the lhs and the rhs.
         LValueFrame lvalFrame(sequenceChecker, expr.isCompound());
+        inProceduralAssignTarget = &expr == proceduralAssign;
         visitLValue(expr.left());
+        inProceduralAssignTarget = false;
 
         RValueFrame rvalFrame(sequenceChecker);
         this->visit(expr.right());
@@ -605,6 +609,11 @@ private:
     // Set to true while visiting the target of a force, release or deassign statement.
     bool isOverrideTarget = false;
 
+    // The assignment of the procedural continuous `assign` statement being visited, and
+    // whether its target is being visited now (its right-hand side may write too).
+    const Expression* proceduralAssign = nullptr;
+    bool inProceduralAssignTarget = false;
+
     // Set to true while visiting immediate assertion action blocks.
     bool inAssertionActionBlock = false;
 
@@ -722,12 +731,13 @@ private:
             auto cloned = path.clone(context.alloc, this->getEvalContext());
             if (!cloned.lsp)
                 return;
-            unreachableLValues.push_back({symbol, cloned.lsp, cause});
+            unreachableLValues.push_back({symbol, cloned.lsp, cause, inProceduralAssignTarget});
         }
         else if (path.fullExpr) {
             // The whole lvalue, evaluated again where the driver is made: a loop variable of a
             // zero-trip loop is no constant there, so `x[i]` drives all of `x` (SVMake K-3000 L8).
-            unreachableLValues.push_back({symbol, path.fullExpr, cause});
+            unreachableLValues.push_back(
+                {symbol, path.fullExpr, cause, inProceduralAssignTarget});
         }
     }
 };
@@ -764,6 +774,9 @@ void DataFlowAnalysis<TDerived, TState>::noteReference(const ValuePath& initialP
     auto& symbol = *path.rootSymbol();
     auto bounds = path.lspBounds;
     if (isLValue) {
+        if (!inProceduralAssignTarget)
+            ordinaryWrites[&symbol].unionWith(bounds, {}, bitMapAllocator);
+
         auto [it, inserted] = symbolToSlot.try_emplace(&symbol, (uint32_t)lvalues.size());
         if (inserted) {
             lvalues.emplace_back(symbol);
