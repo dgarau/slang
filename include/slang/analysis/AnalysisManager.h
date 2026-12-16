@@ -240,7 +240,8 @@ private:
     void getFunctionValUses(const ast::CallExpression& expr, const ast::Symbol& containingSymbol,
                             function_ref<bool(const ast::SubroutineSymbol&)> visitPredicate,
                             SmallVectorBase<const ValueDriver*>& drivers,
-                            SmallVectorBase<ReadRange>* reads);
+                            SmallVectorBase<ReadRange>* reads,
+                            SmallVectorBase<ReadRange>* writes);
 
     void getTaskTimingControls(const ast::CallExpression& expr,
                                SmallSet<const ast::SubroutineSymbol*, 2>& visited,
