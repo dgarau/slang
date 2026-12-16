@@ -40,6 +40,11 @@ bool DFAResults::isReferenced(const ValuePath& path) const {
         if (it != rvalues.end() && it->second.find(path.lspBounds) != it->second.end())
             return true;
     }
+    {
+        auto it = overrideTargets.find(symbol);
+        if (it != overrideTargets.end() && it->second.find(path.lspBounds) != it->second.end())
+            return true;
+    }
 
     return false;
 }

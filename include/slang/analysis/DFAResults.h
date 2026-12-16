@@ -81,7 +81,8 @@ public:
     /// Determines whether the given symbol is referenced anywhere in
     /// the procedure, either as an lvalue or an rvalue.
     bool isReferenced(const ast::ValueSymbol& symbol) const {
-        return symbolToSlot.contains(&symbol) || rvalues.contains(&symbol);
+        return symbolToSlot.contains(&symbol) || rvalues.contains(&symbol) ||
+               overrideTargets.contains(&symbol);
     }
 
     /// Determines whether the given subset of the symbol (via the provided
@@ -146,6 +147,10 @@ public:
     /// along with their accessed bit ranges.
     const ReadSet& getRValues() const { return rvalues; }
 
+    /// Gets all of the nets and variables that were named as the target of a force,
+    /// release or deassign statement. They are neither read nor driven there.
+    const ReadSet& getOverrideTargets() const { return overrideTargets; }
+
     /// Gets the per-region read sets for all @* timing controls in the procedure.
     const std::map<const ast::Statement*, ReadSet>& getImplicitEventRValues() const {
         return implicitEventRVals;
@@ -175,6 +180,9 @@ protected:
 
     /// All of the nets and variables that have been read in the procedure.
     ReadSet rvalues;
+
+    /// The targets of force, release and deassign statements (SVMake K-3857, K-3858).
+    ReadSet overrideTargets;
 
     /// For locally declared static variables only, the assigned ranges at
     /// end of their declaring scope.
