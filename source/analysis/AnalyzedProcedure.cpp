@@ -221,6 +221,9 @@ AnalyzedProcedure::AnalyzedProcedure(AnalysisContext& context, const Symbol& ana
             continue;
 
         auto bounds = path.lspBounds;
+        if (!entry.isProceduralAssign && entry.cause == UnreachableCause::CaseCoverage4)
+            writeSet.push_back({&symbol, bounds});
+
         auto covers = [&](const ValueDriver* d) {
             return &d->getSymbol() == &symbol && d->getBounds().first <= bounds.first &&
                    d->getBounds().second >= bounds.second &&
@@ -244,7 +247,6 @@ AnalyzedProcedure::AnalyzedProcedure(AnalysisContext& context, const Symbol& ana
     // For continuous assignments the inlining is controlled by
     // AnalysisFlags::InlineContAssignFunctionReads because the LRM does not
     // specify the behavior; different simulators choose differently.
-    const auto funcDriversStart = drivers.size();
     if (analyzedSymbol.kind != SymbolKind::Subroutine) {
         const bool needsReads = (analyzedSymbol.kind == SymbolKind::ContinuousAssign &&
                                  manager.hasFlag(AnalysisFlags::InlineContAssignFunctionReads)) ||
@@ -258,7 +260,8 @@ AnalyzedProcedure::AnalyzedProcedure(AnalysisContext& context, const Symbol& ana
 
         for (auto call : dfaCalls) {
             manager.getFunctionValUses(*call, analyzedSymbol, visitPred, drivers,
-                                       needsReads ? &readSet : nullptr);
+                                       needsReads ? &readSet : nullptr,
+                                       needsReads ? &writeSet : nullptr);
         }
     }
 
@@ -272,6 +275,14 @@ AnalyzedProcedure::AnalyzedProcedure(AnalysisContext& context, const Symbol& ana
             readSet.push_back({sym, it.bounds(), /* isOverrideTarget */ true});
     }
 
+    // Collect what a procedural continuous `assign` did not write: 9.2.2.2.1 leaves an
+    // expression "also written within the block" out of the sensitivity list, and such an
+    // assign is not counted as a write there, as a force is not (SVMake K-3859).
+    for (auto& [sym, bitMap] : dfa.getOrdinaryWrites()) {
+        for (auto it = bitMap.begin(); it != bitMap.end(); ++it)
+            writeSet.push_back({sym, it.bounds()});
+    }
+
     // Collect read sets for each @* region.
     for (auto& [stmt, symMap] : dfa.getImplicitEventRValues()) {
         ImplicitEventReadSet eventReads{stmt, {}};
@@ -282,13 +293,11 @@ AnalyzedProcedure::AnalyzedProcedure(AnalysisContext& context, const Symbol& ana
         implicitEventReadSets.push_back(std::move(eventReads));
     }
 
-    buildSensitivityList(context, dfa, evalContext,
-                         {drivers.data() + funcDriversStart, drivers.size() - funcDriversStart});
+    buildSensitivityList(context, dfa, evalContext);
 }
 
 void AnalyzedProcedure::buildSensitivityList(AnalysisContext& context, DFAResults& dfa,
-                                             EvalContext& evalContext,
-                                             std::span<const ValueDriver* const> funcDrivers) {
+                                             EvalContext& evalContext) {
     // Returns true if a symbol is declared within the procedure and
     // should therefore be excluded from the sensitivity list.
     auto isLocal = [&](const ValueSymbol& sym) {
@@ -353,41 +362,16 @@ void AnalyzedProcedure::buildSensitivityList(AnalysisContext& context, DFAResult
     const auto procKind = proc.procedureKind;
     if (procKind == ProceduralBlockKind::AlwaysComb ||
         procKind == ProceduralBlockKind::AlwaysLatch) {
-        // Build a map of bit ranges driven by called functions so that
-        // function-driven bits can be excluded from the sensitivity list
-        // just like locally-driven bits. dfa.getLValue() only tracks
-        // lvalues driven directly in the procedure body.
-        //
-        // It's a little inefficient to be rebuilding this map again
-        // after we linearized it, but function calls in always_**
-        // blocks should be rare anyway.
+        // Build a map of the bit ranges that are written in the block or in a called
+        // function, so that they can be excluded from the sensitivity list. It is not the
+        // drivers' ranges: a procedural continuous `assign` is a driver and no write here.
         //
         // SVMake K-3000: one rule for both sides. A write excludes its bits when it can run
         // (ValueDriver::canRun: reachable, or dead only by two-state coverage of a four-state
         // selector), whether it is in the block or in a called function.
-        SmallMap<const ValueSymbol*, SymbolBitMap, 2> funcDrivenMap;
-        for (auto driver : funcDrivers) {
-            if (!driver->canRun())
-                continue;
-            auto& map = funcDrivenMap[&driver->getSymbol()];
-            map.unionWith(driver->getBounds(), {}, dfa.getBitMapAllocator());
-        }
-        for (auto driver : drivers) {
-            if (driver->flags.has(DriverFlags::Unreachable) && driver->canRun() &&
-                driver->containingSymbol == analyzedSymbol) {
-                auto& map = funcDrivenMap[&driver->getSymbol()];
-                map.unionWith(driver->getBounds(), {}, dfa.getBitMapAllocator());
-            }
-        }
-
-        // Merge in the local DFA ranges for each symbol that also has
-        // function drivers, so funcDrivenMap provides the full picture.
-        for (auto& [sym, bitMap] : funcDrivenMap) {
-            if (auto lvalue = dfa.getLValue(*sym)) {
-                for (auto oit = lvalue->assigned.begin(); oit.valid(); ++oit)
-                    bitMap.unionWith(oit.bounds(), {}, dfa.getBitMapAllocator());
-            }
-        }
+        SmallMap<const ValueSymbol*, SymbolBitMap, 2> writtenMap;
+        for (auto& range : writeSet)
+            writtenMap[range.symbol].unionWith(range.bitRange, {}, dfa.getBitMapAllocator());
 
         // Emit only the bits in rr.bitRange not covered by drivenMap.
         auto addReadGaps = [&](auto& drivenMap, const ReadRange& rr) {
@@ -412,21 +396,10 @@ void AnalyzedProcedure::buildSensitivityList(AnalysisContext& context, DFAResult
             if (rr.isOverrideTarget || isLocal(*rr.symbol))
                 continue;
 
-            // If this symbol has function-derived drivers, use the combined
-            // map (which already incorporates the local DFA ranges).
-            if (auto funcIt = funcDrivenMap.find(rr.symbol); funcIt != funcDrivenMap.end()) {
-                addReadGaps(funcIt->second, rr);
-                continue;
-            }
-
-            auto lvalue = dfa.getLValue(*rr.symbol);
-            if (!lvalue) {
-                // Symbol is not driven at all; include the full read range.
+            if (auto it = writtenMap.find(rr.symbol); it != writtenMap.end())
+                addReadGaps(it->second, rr);
+            else
                 sensitivityList.reads.push_back(rr);
-                continue;
-            }
-
-            addReadGaps(lvalue->assigned, rr);
         }
 
         sensitivityList.kind = SensitivityList::Kind::Implicit;
@@ -513,6 +486,7 @@ size_t AnalyzedProcedure::getMemoryUsage() const {
     size += sizeof(void*) * callExpressions.capacity();
     size += sizeof(void*) * timingControls.capacity();
     size += sizeof(ReadRange) * readSet.capacity();
+    size += sizeof(ReadRange) * writeSet.capacity();
     size += sizeof(ReadRange) * sensitivityList.reads.capacity();
     size += sizeof(ImplicitEventReadSet) * implicitEventReadSets.capacity();
     for (auto& set : implicitEventReadSets)

@@ -1034,3 +1034,44 @@ endmodule
         CHECK(diags[0].code == diag::AssertionNoClock);
     }
 }
+
+TEST_CASE("Sensitivity list - a procedural assign is no write of an always_comb (SVMake K-3859)") {
+    AllProcedures h(R"(
+module m;
+    logic g, d, e;
+    logic [3:0] q0, q1, q2, q3, q4, q5, q6, q7;
+    logic y0, y1, y2, y3, y4, y5, y6, y7;
+    always_comb begin if (g) assign q0 = {4{d}}; y0 = q0[1]; end
+    always_latch begin if (g) assign q1 = {4{d}}; y1 = q1[1]; end
+    always_comb begin if (g) q2 = {4{d}}; y2 = q2[1]; end
+    always_comb begin if (g) assign q3 = {4{d}}; else q3 = {4{e}}; y3 = q3[1]; end
+    always_comb begin if (g) assign q4 = {4{d}}; else q4[1:0] = {2{e}}; y4 = q4[3] & q4[0]; end
+    always_comb begin if (g) assign q5 = {4{d}}; q6[0] = e; y5 = q5[0] & q6[0]; end
+    function void f(); if (g) assign q7 = {4{d}}; endfunction
+    always_comb begin f(); y6 = q7[2]; end
+endmodule
+)");
+    checkAllSensitivity(h, {{"g", "d", "q0"}, {"g", "d", "q1"}, {"g", "d"}, {"g", "d", "e"},
+                            {"g", "d", "e", "q4"}, {"g", "d", "e", "q5"}, {"g", "d", "q7"}});
+    for (auto& rr : h.sensitivity(4).reads) {
+        if (rr.symbol->name == "q4")
+            CHECK(rr.bitRange == std::pair<uint64_t, uint64_t>{3, 3});
+    }
+
+    // It is a driver as before.
+    CHECK(h.procs[0].drivers == 2);
+    CHECK(h.procs[6].drivers == 2);
+}
+
+TEST_CASE("Sensitivity list - an ordinary write in a called function (SVMake K-3859)") {
+    AllProcedures h(R"(
+module m;
+    logic g, d, q, r, y, z;
+    function void f(); q = d; endfunction
+    function void k(); if (g) assign r = d; r = d; endfunction
+    always_comb begin f(); if (g) assign q = d; y = q; end
+    always_comb begin k(); z = r; end
+endmodule
+)");
+    checkAllSensitivity(h, {{"d", "g"}, {"g", "d"}});
+}

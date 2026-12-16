@@ -171,7 +171,8 @@ void AnalysisManager::analyzeCheckerInstance(const CheckerInstanceSymbol& inst,
 void AnalysisManager::getFunctionValUses(const CallExpression& expr, const Symbol& containingSymbol,
                                          function_ref<bool(const SubroutineSymbol&)> visitPredicate,
                                          SmallVectorBase<const ValueDriver*>& drivers,
-                                         SmallVectorBase<ReadRange>* reads) {
+                                         SmallVectorBase<ReadRange>* reads,
+                                         SmallVectorBase<ReadRange>* writes) {
     if (expr.isSystemCall() || expr.thisClass() ||
         expr.getSubroutineKind() != SubroutineKind::Function) {
         return;
@@ -240,9 +241,17 @@ void AnalysisManager::getFunctionValUses(const CallExpression& expr, const Symbo
         }
     }
 
+    // And what it writes other than by a procedural continuous assign.
+    if (writes) {
+        for (auto& write : analysis.getWriteSet()) {
+            if (!isLocal(*write.symbol))
+                writes->push_back(write);
+        }
+    }
+
     // Recurse into functions called by this function.
     for (auto call : analysis.getCallExpressions())
-        getFunctionValUses(*call, containingSymbol, visitPredicate, drivers, reads);
+        getFunctionValUses(*call, containingSymbol, visitPredicate, drivers, reads, writes);
 }
 
 void AnalysisManager::getTaskTimingControls(const CallExpression& expr,
@@ -542,7 +551,7 @@ void AnalysisManager::NonProceduralExprVisitor::visitCall(const CallExpression& 
     manager.getFunctionValUses(
         expr, containingSymbol,
         [&](const SubroutineSymbol& sub) { return manager.visitedNonProcCalls.insert(&sub); },
-        drivers, nullptr);
+        drivers, nullptr, nullptr);
 
     if (!drivers.empty())
         manager.driverTracker.add(state.context, state.driverAlloc, drivers);

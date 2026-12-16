@@ -132,6 +132,9 @@ public:
         not_null<const ast::ValueSymbol*> symbol;
         not_null<const ast::Expression*> expr;
         UnreachableCause cause;
+
+        /// True if the write is a procedural continuous `assign`.
+        bool isProceduralAssign = false;
     };
 
     /// Gets the lvalues written in code the analysis treats as unreachable. They take no part in
@@ -150,6 +153,10 @@ public:
     /// Gets all of the nets and variables that were named as the target of a force,
     /// release or deassign statement. They are neither read nor driven there.
     const ReadSet& getOverrideTargets() const { return overrideTargets; }
+
+    /// Gets all of the nets and variables that were written in the procedure by anything
+    /// other than a procedural continuous `assign`, along with the written bit ranges.
+    const ReadSet& getOrdinaryWrites() const { return ordinaryWrites; }
 
     /// Gets the per-region read sets for all @* timing controls in the procedure.
     const std::map<const ast::Statement*, ReadSet>& getImplicitEventRValues() const {
@@ -183,6 +190,9 @@ protected:
 
     /// The targets of force, release and deassign statements (SVMake K-3857, K-3858).
     ReadSet overrideTargets;
+
+    /// Everything written other than by a procedural continuous `assign` (SVMake K-3859).
+    ReadSet ordinaryWrites;
 
     /// For locally declared static variables only, the assigned ranges at
     /// end of their declaring scope.
