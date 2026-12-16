@@ -1003,17 +1003,31 @@ void ConfigBlockSymbol::resolve() const {
 
     for (auto& topCell : topCellsBuf) {
         if (auto it = cellOverrides.find(topCell.definition.name); it != cellOverrides.end()) {
-            auto cellRule = it->second.defaultRule;
+            const ConfigRule* cellRule = it->second.defaultRule;
             auto& specificLibRules = it->second.specificLibRules;
             if (auto specificIt = specificLibRules.find(&topCell.definition.sourceLibrary);
                 specificIt != specificLibRules.end()) {
-                cellRule = specificIt->second;
+                // Both cell clauses are in effect, as for an ordinary instance: the one with
+                // the library name gives the parameters, the other one the library list
+                // (SVMake K-3746, K-3784).
+                auto specific = specificIt->second;
+                checkTopOverride(*specific);
+                if (cellRule && specific->useCell.name.empty()) {
+                    checkTopOverride(*cellRule);
+                    cellRule = &combineRules(*specific, *cellRule,
+                                             /* takeParams */ !specific->paramOverrides);
+                }
+                else {
+                    cellRule = specific;
+                }
+            }
+            else if (cellRule) {
+                checkTopOverride(*cellRule);
             }
 
             if (cellRule) {
                 // An instance rule for this cell leaves the cell rule in effect
                 // for what it does not state (SVMake K-3746).
-                checkTopOverride(*cellRule);
                 topCell.rule = topCell.rule ? &combineRules(*topCell.rule, *cellRule) : cellRule;
             }
         }
