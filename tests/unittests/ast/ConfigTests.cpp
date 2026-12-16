@@ -1416,6 +1416,98 @@ TEST_CASE("A nested configuration's rule on its own top is evaluated in it (SVMa
           5, 3);
 }
 
+TEST_CASE("The library list on a nested configuration's own top is inherited (SVMake K-3784)") {
+    // 33.4.1.3, 33.4.1.5, 33.4.2: the list selected for a configuration's top cell is the one
+    // the instances below it are searched with, whether the configuration is the design's or a
+    // nested one.
+    auto work = std::make_unique<SourceLibrary>("wk", 1);
+    auto la = std::make_unique<SourceLibrary>("la", 2);
+    auto lb = std::make_unique<SourceLibrary>("lb", 3);
+
+    struct Found {
+        std::string z, y;
+        int p = 0;
+        std::vector<DiagCode> codes;
+    };
+    auto run = [&](std::string_view cfg, std::string_view configs, std::string_view path) {
+        auto leaves = "module m; l i(); endmodule\nmodule l; endmodule\n"s;
+        CompilationOptions options;
+        options.topModules.emplace(cfg);
+        Compilation compilation(options);
+        auto add = [&](const std::string& text, const SourceLibrary* lib) {
+            compilation.addSyntaxTree(SyntaxTree::fromText(
+                text, SyntaxTree::getDefaultSourceManager(), "source", "", {}, lib));
+        };
+        add("module top; zw z(); zw a[1:0](); endmodule\n"
+            "module zw #(parameter int P = 1); m x(); yw y(); endmodule\n"
+            "module yw; m x(); endmodule\n" +
+                leaves,
+            work.get());
+        add(leaves, la.get());
+        add(leaves, lb.get());
+        compilation.addSyntaxTree(SyntaxTree::fromText(std::string(configs)));
+
+        Found found;
+        for (auto& diag : compilation.getAllDiagnostics())
+            if (diag.code != diag::UnusedConfigCell)
+                found.codes.push_back(diag.code);
+        auto lib = [&](const std::string& p) {
+            auto& leaf = compilation.getRoot().lookupName<InstanceSymbol>(p);
+            return std::string(leaf.getDefinition().sourceLibrary.name);
+        };
+        found.z = lib(std::string(path) + ".x.i");
+        found.y = lib(std::string(path) + ".y.x.i");
+        found.p = compilation.getRoot()
+                      .lookupName<InstanceSymbol>(path)
+                      .body.find<ParameterSymbol>("P")
+                      .getValue()
+                      .integer()
+                      .as<int>()
+                      .value();
+        return found;
+    };
+    auto check = [&](std::string_view outer, std::string_view sub, std::string_view path,
+                     std::string_view z, std::string_view y, int p = 1) {
+        CAPTURE(outer, sub, path);
+        auto configs = "config cfg; design wk.top; default liblist wk; " + std::string(outer) +
+                       " endconfig\nconfig sub; design wk.zw; default liblist wk; " +
+                       std::string(sub) + " endconfig\n" +
+                       "config in1; design wk.yw; default liblist wk; instance yw liblist lb wk; "
+                       "endconfig\nconfig in2; design wk.yw; default liblist la wk; endconfig\n";
+        auto found = run("cfg", configs, path);
+        CHECK(found.codes.empty());
+        CHECK(found.z == z);
+        CHECK(found.y == y);
+        CHECK(found.p == p);
+    };
+
+    auto nested = "instance top.z use work.sub:config;";
+    check(nested, "", "top.z", "wk", "wk");
+    check(nested, "instance zw liblist lb wk;", "top.z", "lb", "lb");
+    check(nested, "cell zw liblist lb wk;", "top.z", "lb", "lb");
+    // Both clauses: the instance clause's list (K-3746); an inner instance's own list wins.
+    check(nested, "cell zw liblist la wk; instance zw liblist lb wk;", "top.z", "lb", "lb");
+    check(nested, "instance zw liblist lb wk; instance zw.y liblist la wk;", "top.z", "lb", "la");
+    // The list from one clause, the parameters from another.
+    check(nested, "instance zw use #(.P(5)); cell zw liblist lb wk;", "top.z", "lb", "lb", 5);
+    check(nested, "cell wk.zw use #(.P(7)); cell zw liblist lb wk;", "top.z", "lb", "lb", 7);
+    // Reached by a cell clause, and in every element of an array.
+    check("cell zw use work.sub:config;", "instance zw liblist lb wk;", "top.z", "lb", "lb");
+    check("cell zw use work.sub:config;", "instance zw liblist lb wk;", "top.a[1]", "lb", "lb");
+    // Two levels deep: each configuration's own list, else its own default.
+    check(nested, "instance zw liblist la wk; instance zw.y use work.in1:config;", "top.z", "la", "lb");
+    check(nested, "instance zw liblist lb wk; instance zw.y use work.in2:config;", "top.z", "lb", "la");
+
+    // The design's own top combines its cell clauses in the same way.
+    auto found = run("own",
+                     "config own; design wk.zw; default liblist wk; cell wk.zw use #(.P(7)); "
+                     "cell zw liblist lb wk; endconfig\n",
+                     "zw");
+    CHECK(found.codes.empty());
+    CHECK(found.z == "lb");
+    CHECK(found.p == 7);
+}
+
 TEST_CASE("Config cell overrides with param assignments") {
     auto tree = SyntaxTree::fromText(R"(
 config cfg1;
