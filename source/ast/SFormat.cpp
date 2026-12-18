@@ -434,6 +434,13 @@ struct TypeVisitor {
             formatPatternReal(text, arg.real());
             buffer.append(text);
         }
+        else if (arg.isShortReal()) {
+            // SVMake SIL-13 (K-591, round 83): a shortreal is printed as it would be unformatted, %g at six digits (David 2026-12-18);
+            // the run-time renderer spells the same rule. Without this the leaf fell to toString (the shortest float).
+            std::string text;
+            formatFloat(text, double(arg.shortReal()), 'g', FormatOptions{.precision = 6});
+            buffer.append(text);
+        }
         else {
             buffer.append(arg.toString());
         }
