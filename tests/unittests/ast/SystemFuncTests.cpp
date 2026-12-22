@@ -3588,6 +3588,55 @@ endmodule
           TimeScaleValue(TimeUnit::Femtoseconds, TimeScaleMagnitude::One));
 }
 
+TEST_CASE("$timeunit of $unit under a directive, and in a let") {
+    auto options = optionsFor(LanguageVersion::v1800_2023);
+    auto tree = SyntaxTree::fromText(R"(
+`timescale 1ns / 1ps
+let lu = $timeunit;
+let lp = $timeprecision;
+let nested = lu;
+let self(x) = x + $timeunit;
+`timescale 10ps / 1ps
+module m;
+    localparam int a = $timeunit($unit);
+    localparam int b = $timeprecision($unit);
+    localparam int c = lu;
+    localparam int d = lp;
+    localparam int e = nested;
+    localparam int f = self($timeunit);
+    if (1) begin : g
+        localparam int h = lu;
+    end
+endmodule
+`timescale 1us / 1ns
+module n;
+    localparam int c = lu;
+    localparam int d = lp;
+    localparam int e = nested;
+endmodule
+)",
+                                     "source"sv);
+
+    Compilation compilation(options);
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& root = compilation.getRoot();
+    auto get = [&](std::string_view name) {
+        return *root.lookupName<ParameterSymbol>(name).getValue().integer().as<int32_t>();
+    };
+    CHECK(get("m.a") == -9);
+    CHECK(get("m.b") == -12);
+    CHECK(get("m.c") == -11);
+    CHECK(get("m.d") == -12);
+    CHECK(get("m.e") == -11);
+    CHECK(get("m.f") == -22);
+    CHECK(get("m.g.h") == -11);
+    CHECK(get("n.c") == -6);
+    CHECK(get("n.d") == -9);
+    CHECK(get("n.e") == -6);
+}
+
 TEST_CASE("Simulation time unit ignores scopes that don't use a time scale") {
     auto run = [](std::vector<std::string_view> texts,
                   std::optional<TimeScale> defaultTimeScale = {}) {
