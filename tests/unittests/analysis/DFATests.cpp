@@ -2255,6 +2255,93 @@ endmodule
     }
 }
 
+TEST_CASE("SVMake K-3049: a for loop whose first test can't be evaluated may run") {
+    // 12.7.1: whether the body runs is decided by the condition at run time. `n` is a variable,
+    // so the loop is neither dead nor certain to run.
+    auto design = [](std::string_view header) {
+        return fmt::format(R"(
+module t;
+  localparam int Z = 0;
+  int n = 4, st = 1; int q[$];
+  logic [3:0] x; logic y;
+  always_comb for ({}) y = x[i];
+endmodule
+)",
+                           header);
+    };
+
+    struct Case {
+        const char* name;
+        const char* header;
+        bool dead;  // the write is a driver in code that never runs
+        bool latch; // y is not assigned when the loop does not iterate
+    };
+    const Case cases[] = {
+        {"a variable bound", "int i = 0; i < n; i++", false, true},
+        {"a queue's size", "int i = 0; i < q.size(); i++", false, true},
+        {"a variable in a conjunct", "int i = 0; i < 4 && i < n; i++", false, true},
+        // The first test is true, so the body runs at least once: assigned on every path.
+        {"a later test can't be evaluated", "int i = 0; i < 2 || i < n; i++", false, false},
+        {"the step can't be evaluated", "int i = 0; i < 4; i += st", false, false},
+        // The first test is known and not true: the body never runs.
+        {"a false first test", "int i = 0; i < Z; i++", true, false},
+        {"a false first test, a variable not reached", "int i = 0; i < Z && i < n; i++", true,
+         false},
+        {"an unknown first test", "int i = 0; i < 4'bx; i++", true, false},
+        // The control: unrolled.
+        {"a constant bound", "int i = 0; i < 4; i++", false, false},
+    };
+    for (auto& c : cases) {
+        INFO(c.name);
+        auto run = deadRun(design(c.header), "t.y");
+        CHECK(hasCode(run, "InferredLatch") == c.latch);
+        CHECK(!run.drivers.empty());
+        for (auto& d : run.drivers) {
+            CHECK(d.unreachable == c.dead);
+            CHECK(d.cause == (c.dead ? UnreachableCause::ZeroTrip : UnreachableCause::None));
+        }
+    }
+}
+
+TEST_CASE("SVMake K-3049: the reads of a loop with a variable bound are in the sensitivity list") {
+    // 9.2.2.2.1, 9.4.2.2: the body's reads count, in the block and in a called function alike.
+    auto sens = [](std::string_view proc) {
+        Compilation compilation;
+        AnalysisManager analysisManager;
+        std::vector<std::string> names;
+        analysisManager.addListener([&](const AnalyzedProcedure& proc) {
+            if (proc.analyzedSymbol->kind == SymbolKind::ProceduralBlock) {
+                for (auto& rr : proc.getSensitivityList().reads)
+                    names.emplace_back(rr.symbol->name);
+            }
+        });
+        analyze(fmt::format(R"(
+module t;
+  int n, m; int q[$];
+  logic [3:0] x, v; logic [3:0][3:0] xx, vv;
+  function automatic void f(); for (int i = 0; i < n; i++) v[i] = x[i]; endfunction
+  {}
+endmodule
+)",
+                            proc),
+                compilation, analysisManager);
+        std::ranges::sort(names);
+        auto dups = std::ranges::unique(names);
+        names.erase(dups.begin(), dups.end());
+        return names;
+    };
+    using Names = std::vector<std::string>;
+    CHECK(sens("always_comb for (int i = 0; i < n; i++) v[i] = x[i];") == Names{"n", "x"});
+    CHECK(sens("always @* for (int i = 0; i < n; i++) v[i] = x[i];") == Names{"n", "x"});
+    CHECK(sens("always_comb f();") == Names{"n", "x"});
+    CHECK(sens("always_comb for (int i = 0; i < q.size(); i++) v[i] = x[i];") == Names{"q", "x"});
+    CHECK(sens("always_comb for (int i = 0; i < n; i++) for (int j = 0; j < m; j++) "
+               "vv[i][j] = xx[i][j];") == Names{"m", "n", "xx"});
+    CHECK(sens("always_comb for (int i = 0; i < 4; i++) for (int j = 0; j < m; j++) "
+               "vv[i][j] = xx[i][j];") == Names{"m", "xx"});
+    CHECK(sens("always_comb for (int i = 0; i < 0; i++) v[i] = x[i];") == Names{});
+}
+
 TEST_CASE("SVMake K-3000: a coverage-dead write excludes its bits from the sensitivity list") {
     // 9.2.2.2.1 b): variables written within the block are excluded; the default arm of a
     // four-state selector runs on x, so its write counts, in the block and in a function alike.

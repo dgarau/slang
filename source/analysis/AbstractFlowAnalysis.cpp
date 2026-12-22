@@ -167,14 +167,20 @@ FlowAnalysisBase::WillExecute FlowAnalysisBase::tryGetLoopIterValues(
     // so that nested loops count more heavily against our limit.
     const uint32_t increment = std::max(forLoopSteps, 1u);
 
-    WillExecute willExec = WillExecute::No;
+    // The body is known never to run only if the first test evaluates and is not true, and
+    // known to run once a test has evaluated true. A first test that can't be evaluated (a
+    // bound held in a variable) says nothing about the body (SVMake K-3049).
+    WillExecute willExec = WillExecute::Maybe;
     while (true) {
         auto cv = stmt.stopExpr->eval(evalContext);
         if (!cv)
             return willExec;
 
-        if (!cv.isTrue())
+        if (!cv.isTrue()) {
+            if (willExec == WillExecute::Maybe)
+                willExec = WillExecute::No;
             break;
+        }
 
         willExec = WillExecute::Yes;
 
