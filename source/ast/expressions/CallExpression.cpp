@@ -213,6 +213,13 @@ static bool checkOutputArgs(const ASTContext& context, bool hasOutputArgs, Sourc
     }
 
     if (context.flags.has(ASTFlags::EventExpression) && hasOutputArgs) {
+        // In a wait condition this is an error that can be turned off, so the call stays
+        // good: the tools accept it there (SVMake decision 954).
+        if (context.flags.has(ASTFlags::WaitCondition)) {
+            context.addDiag(diag::WaitFuncArg, range);
+            return true;
+        }
+
         context.addDiag(diag::EventExpressionFuncArg, range);
         return false;
     }
@@ -392,7 +399,13 @@ Expression& CallExpression::fromArgs(Compilation& comp, const Subroutine& subrou
         return badExpr(comp, result);
 
     // Only non-virtual methods can be called from event expressions [9.4.2].
+    // For a wait condition this too can be turned off.
     if (context.flags.has(ASTFlags::EventExpression) && symbol.isVirtual()) {
+        if (context.flags.has(ASTFlags::WaitCondition)) {
+            context.addDiag(diag::WaitVirtualCall, range) << symbol.name;
+            return *result;
+        }
+
         context.addDiag(diag::EventExpressionVirtualCall, range) << symbol.name;
         return badExpr(comp, result);
     }

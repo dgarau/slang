@@ -2663,6 +2663,34 @@ interface class configuration;
 endclass
 ```
 
+-Wwait-func-arg
+The condition of a wait statement calls a function with output, inout or ref arguments. A wait
+is a form of event control, and the LRM doesn't allow such a call in an event expression, but
+other tools accept it.
+```
+module m;
+    int count;
+    function automatic bit check(ref int c); return c > 3; endfunction
+    initial wait (check(count));
+endmodule
+```
+
+-Wwait-virtual-call
+The condition of a wait statement calls a virtual method. A wait is a form of event control,
+and the LRM allows only non-virtual methods in event control expressions, but other tools
+accept it.
+```
+class C;
+    bit done;
+    virtual function bit is_done(); return done; endfunction
+endclass
+
+module m;
+    C c = new;
+    initial wait (c.is_done());
+endmodule
+```
+
 -Wnonstandard-null-edge
 Using 'null' as the expression of an edge event is non-standard, since edge expressions must
 be integral. Some tools accept it and treat it as a constant that never triggers.

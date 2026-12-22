@@ -13,6 +13,8 @@
 #include "slang/ast/symbols/ParameterSymbols.h"
 #include "slang/ast/symbols/VariableSymbols.h"
 #include "slang/ast/types/Type.h"
+#include "slang/diagnostics/DiagnosticEngine.h"
+#include "slang/driver/CompatSettings.h"
 
 TEST_CASE("For loop statements") {
     auto tree = SyntaxTree::fromText(R"(
@@ -2724,8 +2726,64 @@ endmodule
     REQUIRE(diags.size() == 4);
     CHECK(diags[0].code == diag::EventExpressionVirtualCall);
     CHECK(diags[1].code == diag::EventExpressionVirtualCall);
-    CHECK(diags[2].code == diag::EventExpressionVirtualCall);
-    CHECK(diags[3].code == diag::EventExpressionFuncArg);
+    CHECK(diags[2].code == diag::WaitVirtualCall);
+    CHECK(diags[3].code == diag::WaitFuncArg);
+}
+
+TEST_CASE("SVMake: calls in a wait condition are errors that can be turned off") {
+    auto& source = R"(
+class A;
+    virtual function bit vf(); return 1; endfunction
+endclass
+module m;
+    A a = new;
+    int x;
+    function automatic bit rf(ref int r); return r > 0; endfunction
+    initial wait (rf(x)) $display;
+    initial wait (a.vf()) $display;
+    initial @(rf(x)) $display;
+    initial @(a.vf()) $display;
+endmodule
+)";
+
+    auto run = [&](std::vector<std::string> warnings) {
+        auto tree = SyntaxTree::fromText(source);
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+
+        DiagnosticEngine engine(*compilation.getSourceManager());
+        slang::driver::CompatSettings compat;
+        compat.configureDiagnostics(engine);
+        engine.setWarningOptions(warnings);
+
+        std::vector<DiagCode> errors;
+        for (auto& diag : compilation.getAllDiagnostics()) {
+            if (engine.getSeverity(diag.code, diag.location) >= DiagnosticSeverity::Error)
+                errors.push_back(diag.code);
+        }
+
+        // The wait statements themselves stay good, for when the option is given.
+        size_t waits = 0;
+        auto& body = compilation.getRoot().topInstances[0]->body;
+        for (auto& block : body.membersOfType<ProceduralBlockSymbol>()) {
+            if (block.getBody().kind == StatementKind::Wait)
+                waits++;
+        }
+        CHECK(waits == 2);
+        return errors;
+    };
+
+    using V = std::vector<DiagCode>;
+    CHECK(run({}) == V{diag::WaitFuncArg, diag::WaitVirtualCall, diag::EventExpressionFuncArg,
+                       diag::EventExpressionVirtualCall});
+    CHECK(run({"no-wait-func-arg"}) == V{diag::WaitVirtualCall, diag::EventExpressionFuncArg,
+                                         diag::EventExpressionVirtualCall});
+    CHECK(run({"no-wait-virtual-call"}) == V{diag::WaitFuncArg, diag::EventExpressionFuncArg,
+                                             diag::EventExpressionVirtualCall});
+
+    // The options are for wait only; an event control keeps both errors.
+    CHECK(run({"no-wait-func-arg", "no-wait-virtual-call"}) ==
+          V{diag::EventExpressionFuncArg, diag::EventExpressionVirtualCall});
 }
 
 TEST_CASE("Pattern variable lookup from nested initializers") {

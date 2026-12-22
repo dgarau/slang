@@ -226,10 +226,15 @@ enum class SLANG_EXPORT ASTFlags : uint64_t {
     /// behave as inputs that shall not be modified [16.14.6.1].
     AssertActionBlockInputs = 1ull << 50,
 
+    /// AST binding is for the condition of a wait statement. Set together with
+    /// EventExpression, to tell a wait from an event control (SVMake). The bits
+    /// below are taken by the VAMS branch.
+    WaitCondition = 1ull << 55,
+
     /// AST binding is for the condition of an immediate or deferred assertion.
     ImmediateAssertionCond = 1ull << 51,
 };
-SLANG_BITMASK(ASTFlags, ImmediateAssertionCond)
+SLANG_BITMASK(ASTFlags, WaitCondition)
 
 /// Various flags that can be applied to a constant expression evaluation.
 enum class SLANG_EXPORT EvalFlags : uint8_t {

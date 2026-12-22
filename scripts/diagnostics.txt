@@ -775,6 +775,8 @@ error TaskFromFinal "cannot invoke a task from within a final block"
 error NonProceduralFuncArg "cannot call a function with output, inout, or ref arguments outside of a procedural context"
 error EventExpressionFuncArg "cannot call a function with output, inout, or ref arguments from an event or wait control"
 error EventExpressionVirtualCall "virtual method '{}' cannot be called from an event or wait control"
+warning wait-func-arg WaitFuncArg "cannot call a function with output, inout, or ref arguments from a wait condition"
+warning wait-virtual-call WaitVirtualCall "virtual method '{}' cannot be called from a wait condition"
 error AssertionFuncArg "cannot call a function with output, inout, or ref arguments from a concurrent assertion expression"
 error CHandleInAssertion "cannot reference variable of type 'chandle' in concurrent assertion expressions"
 error ClassMemberInAssertion "cannot reference non-static class members in concurrent assertion expressions"
@@ -1449,7 +1451,7 @@ group default = { union-struct-member-default deferred-event-call invalid-clocki
                   randomize-override-visibility bind-type-not-found format-type
                   format-unspecified-type format-no-arg nonrand-struct-member nonstandard-config-select
                   nonstandard-null-edge nonstandard-stream-size-cast plusargs-format virtual-iface-hier-ref
-                  iface-method-default-not-const nonstandard-empty-assoc-pattern }
+                  iface-method-default-not-const nonstandard-empty-assoc-pattern wait-func-arg wait-virtual-call }
 
 group extra = { empty-member empty-stmt dup-import pointless-void-cast case-gen-none case-gen-dup
                 unused-result format-real ignored-slice task-ignored width-trunc dup-attr event-const
@@ -1518,7 +1520,7 @@ compat Default error = { duplicate-definition bad-procedural-force unknown-sys-n
                          edge-path-no-data-source timescale-repeat-adds udp-row-conflict
                          udp-init-val-form virtual-iface-hier-ref iface-method-default-not-const
                          nonstandard-empty-assoc-pattern union-struct-member-default
-                         deferred-event-call }
+                         deferred-event-call wait-func-arg wait-virtual-call }
 
 compat Vcs error = { duplicate-definition bad-procedural-force unknown-sys-name nonstandard-hierarchical-cross
                      nonstandard-string-concat nonstandard-inside mixed-var-assigns multiple-cont-assigns
@@ -1526,7 +1528,7 @@ compat Vcs error = { duplicate-definition bad-procedural-force unknown-sys-name 
                      string-int-concat nonstandard-instance-array-query missing-global-clocking
                      nonprocedural-assign nonstandard-pattern-context nonrand-struct-member
                      nonstandard-null-edge timescale-repeat-adds iface-method-default-not-const
-                     union-struct-member-default deferred-event-call }
+                     union-struct-member-default deferred-event-call wait-func-arg wait-virtual-call }
 
 compat Vcs ignored = { explicit-static implicit-conv finish-num nonstandard-sys-func nonstandard-foreach
                        foreach-call-expr nonstandard-dist nested-comment automatic-class-property }
