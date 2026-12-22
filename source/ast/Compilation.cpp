@@ -1787,6 +1787,21 @@ void Compilation::noteHierarchicalAssignment(const HierarchicalReference& ref) {
     hierarchicalAssignments.push_back(&ref);
 }
 
+void Compilation::noteMethodCall(const Scope& scope, const SubroutineSymbol& method) {
+    SLANG_ASSERT(!isFrozen());
+    auto parent = method.getParentScope();
+    if (!parent || parent->asSymbol().kind != SymbolKind::ClassType)
+        return;
+
+    // Classes in packages and compilation units have no instance.
+    auto target = parent->getContainingInstance();
+    if (!target || target == scope.getContainingInstance() || scope.isUninstantiated())
+        return;
+
+    if (methodCallTargets.empty() || methodCallTargets.back() != target)
+        methodCallTargets.push_back(target);
+}
+
 const InstanceSymbol& Compilation::getOrAddVirtualIface(const InstanceSymbol& symbol) {
     bool valid = true;
     SmallSet<const InstanceSymbol*, 2> visited;

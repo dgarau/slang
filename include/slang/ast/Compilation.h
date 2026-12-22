@@ -766,6 +766,11 @@ public:
     /// Notes the existence of an assignment to a hierarchical reference.
     void noteHierarchicalAssignment(const HierarchicalReference& ref);
 
+    /// Notes a call from the given scope to a class method. If the class is declared in
+    /// another instance, the body of that instance has to be elaborated on its own, because
+    /// analysis descends into the method to find what it assigns.
+    void noteMethodCall(const Scope& scope, const SubroutineSymbol& method);
+
     /// Notes that the given enum has been declared in its scope.
     void noteEnumDeclaration(const EnumDeclaration& declaration);
 
@@ -1242,6 +1247,9 @@ private:
 
     // A list of assignments via hierarchical reference.
     std::vector<const HierarchicalReference*> hierarchicalAssignments;
+
+    // Instance bodies that declare a class with a method called from another instance.
+    std::vector<const InstanceBodySymbol*> methodCallTargets;
 
     // A map from class name + decl name + scope to out-of-block declarations. These get
     // registered when we find the initial declaration and later get used when we see

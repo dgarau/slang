@@ -437,6 +437,9 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
         // SVMake K-2473 (plan review HIGH-1): a class specialization first bound here can mark a
         // body uncacheable after another instance already reused it, so those instances are
         // visited on their own and everything below runs again until nothing changes.
+        //
+        // The loop also runs again for hierarchical assignments and method calls found late,
+        // for example in a generic class's methods (SVMake K-4501).
         SmallSet<const Type*, 8> visitedSpecs;
         SmallSet<const GenericClassDefSymbol*, 8> visitedInvalid;
         do {
@@ -455,16 +458,32 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
                             // Additionally we will unset the canonical pointer so that
                             // we don't try to cache it again in the future.
                             auto& inst = sym->as<InstanceSymbol>();
-                            if (inst.getCanonicalBody() != nullptr) {
-                                inst.setCanonicalBody(nullptr);
-
-                                // Only this instance must skip the cache; instances below it
-                                // that are not on the path can still share a cached body.
-                                forceVisit = &inst;
-                                inst.visit(*this);
-                                forceVisit = nullptr;
-                            }
+                            if (inst.getCanonicalBody() != nullptr)
+                                visitOnItsOwn(inst);
                         }
+                    }
+                }
+            }
+
+            // The same goes for an instance that declares a class whose method is called from
+            // another instance: the path to the object need not name the instance as a target,
+            // and analysis looks into the method for what it assigns (SVMake K-4501).
+            while (!compilation.methodCallTargets.empty()) {
+                auto targets = std::move(compilation.methodCallTargets);
+                compilation.methodCallTargets.clear();
+
+                for (auto body : targets) {
+                    SmallVector<const InstanceSymbol*> instances;
+                    while (body && body->parentInstance) {
+                        instances.push_back(body->parentInstance);
+                        auto scope = body->parentInstance->getParentScope();
+                        body = scope ? scope->getContainingInstance() : nullptr;
+                    }
+
+                    // The bodies of interfaces have been visited in any case.
+                    for (auto inst : std::views::reverse(instances)) {
+                        if (inst->getCanonicalBody() && !inst->isInterface())
+                            visitOnItsOwn(*inst);
                     }
                 }
             }
@@ -518,7 +537,8 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
                     }
                 }
             } while (didSomething);
-        } while (revisitUncacheable());
+        } while (revisitUncacheable() || !compilation.hierarchicalAssignments.empty() ||
+                 !compilation.methodCallTargets.empty());
 
         // Visit all attributes and force their values to resolve.
         // Map is copied in case binding the expression causes map mutation
@@ -531,6 +551,15 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
         // Everything has been created by now, so we can see which interface
         // instances assigned to virtual interfaces have config rules inside them.
         compilation.checkConfiguredVirtualIfaceAssignments();
+    }
+
+    // Takes the canonical body away from the given instance and visits its own. Only this
+    // instance must skip the cache; instances below it can still share a cached body.
+    void visitOnItsOwn(const InstanceSymbol& inst) {
+        inst.setCanonicalBody(nullptr);
+        forceVisit = &inst;
+        inst.visit(*this);
+        forceVisit = nullptr;
     }
 
     static bool isWithinInterface(const InstanceSymbol& symbol) {

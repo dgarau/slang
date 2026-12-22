@@ -791,6 +791,79 @@ endmodule
         CHECK(d.code == diag::MultipleAlwaysAssigns);
 }
 
+TEST_CASE("SVMake K-4501: methods of a class in an instance that shared another's body") {
+    // The second instance of each module has no body of its own at first. Analysis looks
+    // into the called method, so its body has to be there before the design is frozen.
+    auto& code = R"(
+module sub(input int id);
+    int mv;
+    logic d;
+    class K;
+        function void show; mv = id; d = 1; endfunction
+        static function void sshow; mv = id; endfunction
+    endclass
+    K h;
+    initial h = new;
+    always_comb d = id[0];
+endmodule
+
+module wrap;
+    sub s();
+endmodule
+
+module other(input int id);
+    int mv;
+    function void show; mv = id; endfunction
+    class C;
+        function new; mv = id; endfunction
+    endclass
+    C h;
+endmodule
+
+module top;
+    sub s1(1);
+    sub s2(2);
+    wrap w1();
+    wrap w2();
+    other o1(1);
+    other o2(2);
+    other o3(3);
+
+    class G #(int N = 1);
+        function void f; o3.show(); endfunction
+    endclass
+    G #(3) g;
+
+    initial begin
+        s2.h.show();
+        s2.h.sshow();
+        w2.s.h.show();
+        o2.h = new;
+        g = new;
+        g.f();
+    end
+endmodule
+)";
+
+    Compilation compilation;
+    AnalysisManager analysisManager;
+
+    // The write from top reaches the s2 and w2.s variables that an always_comb drives there.
+    auto diags = analyze(code, compilation, analysisManager);
+    // Both are at one place in the source, so they come out as one diagnostic.
+    REQUIRE(diags.size() == 1);
+    CHECK(diags[0].code == diag::MultipleAlwaysAssigns);
+    CHECK(report(diags).find("in 2 instances") != std::string::npos);
+
+    compilation.unfreeze();
+    auto& root = compilation.getRoot();
+    CHECK(root.lookupName<InstanceSymbol>("top.s2").getCanonicalBody() == nullptr);
+    CHECK(root.lookupName<InstanceSymbol>("top.w2").getCanonicalBody() == nullptr);
+    CHECK(root.lookupName<InstanceSymbol>("top.w2.s").getCanonicalBody() == nullptr);
+    CHECK(root.lookupName<InstanceSymbol>("top.o2").getCanonicalBody() == nullptr);
+    CHECK(root.lookupName<InstanceSymbol>("top.o3").getCanonicalBody() == nullptr);
+}
+
 TEST_CASE("Function arg defaults with multi-driver checking") {
     auto& code = R"(
 int baz, bar, biz;

@@ -368,6 +368,7 @@ Expression& CallExpression::fromArgs(Compilation& comp, const Subroutine& subrou
                                      const ASTContext& context) {
     const SubroutineSymbol& symbol = *std::get<0>(subroutine);
     comp.noteReference(symbol);
+    comp.noteMethodCall(*context.scope, symbol);
 
     SmallVector<const Expression*> boundArgs;
     bool bad = !bindArgs(argSyntax, symbol.getArguments(), symbol.name, range, context, boundArgs);
