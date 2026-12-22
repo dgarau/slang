@@ -548,13 +548,33 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
         return false;
     }
 
+    // Returns true if the body of the given instance is visited even when the instance has
+    // a canonical body. This is the case for an interface or an instance instantiated within
+    // an interface, because we're very likely going to be connected to a module port and need
+    // all types resolved before we freeze the compilation and move on to the multithreaded
+    // analysis phase.
+    bool alwaysVisitBody(const InstanceSymbol& symbol) const {
+        auto defKind = symbol.getDefinition().definitionKind;
+        return compilation.hasFlag(CompilationFlags::DisableInstanceCaching) ||
+               defKind == DefinitionKind::Interface ||
+               (defKind == DefinitionKind::Program && isWithinInterface(symbol));
+    }
+
     bool tryApplyFromCache(const InstanceSymbol& symbol) {
         if (disableCache || &symbol == forceVisit)
             return false;
 
+        // An instance that already has a canonical body can be reached again only if its
+        // body is visited anyway: finalize() visits an enclosing instance a second time when
+        // something assigns to it by a hierarchical name. The decision made the first time
+        // still holds, so keep it and go on into the body (SVMake K-4500).
+        if (symbol.getCanonicalBody()) {
+            SLANG_ASSERT(alwaysVisitBody(symbol));
+            return false;
+        }
+
         // We can use a cached version of this instance's body if we have already
         // visited an identical body elsewhere, with some caveats explained below.
-        SLANG_ASSERT(symbol.getCanonicalBody() == nullptr);
 
         // Instances that are targeted by defparams, bind directives, or configuration rules,
         // or that are themselves created by a bind directive, cannot participate in caching.
@@ -613,17 +633,8 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
         symbol.setCanonicalBody(entry.canonicalBody);
         reusingInstances.push_back(&symbol);
 
-        // If this is an interface or an instance instantiated within an interface
-        // we want to return false so that we continue visiting the body. This is
-        // because we're very likely going to be connected to a module port and need
-        // all types resolved before we freeze the compilation and move on to the
-        // multithreaded analysis phase.
-        auto defKind = symbol.getDefinition().definitionKind;
-        if (compilation.hasFlag(CompilationFlags::DisableInstanceCaching) ||
-            defKind == DefinitionKind::Interface ||
-            (defKind == DefinitionKind::Program && isWithinInterface(symbol))) {
+        if (alwaysVisitBody(symbol))
             return false;
-        }
 
         // Diagnostics in the canonical body apply to this instance as well.
         entry.canonicalBody->noteCachedReuse();

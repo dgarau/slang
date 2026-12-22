@@ -3320,6 +3320,42 @@ endmodule
     CHECK(root.lookupName<InstanceSymbol>("top.m2.l2").getCanonicalBody() != nullptr);
 }
 
+TEST_CASE("SVMake K-4500: hierarchical assignment into an interface that holds an interface") {
+    // The second outer interface has a canonical body and is visited again because of the
+    // assignment; the interface instances in it already have theirs.
+    auto tree = SyntaxTree::fromText(R"(
+interface inner;
+    logic x;
+endinterface
+
+interface outer;
+    inner i1();
+    inner i2();
+endinterface
+
+module top;
+    outer o1();
+    outer o2();
+    assign o2.i1.x = 1;
+endmodule
+)");
+
+    for (bool disableCaching : {false, true}) {
+        CompilationOptions options;
+        if (disableCaching)
+            options.flags |= CompilationFlags::DisableInstanceCaching;
+
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+        NO_COMPILATION_ERRORS;
+
+        auto& root = compilation.getRoot();
+        CHECK(root.lookupName<InstanceSymbol>("top.o2").getCanonicalBody() == nullptr);
+        CHECK(root.lookupName<InstanceSymbol>("top.o2.i1").getCanonicalBody() == nullptr);
+        CHECK(root.lookupName<InstanceSymbol>("top.o2.i2").getCanonicalBody() != nullptr);
+    }
+}
+
 TEST_CASE("%m in constant evaluation prevents instance caching") {
     auto tree = SyntaxTree::fromText(R"(
 module leaf;
