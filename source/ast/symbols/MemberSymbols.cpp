@@ -90,6 +90,8 @@ static const PackageSymbol* findPackage(std::string_view packageName, const Scop
 
             currScope = sym.getParentScope();
         } while (currScope);
+
+        comp.checkPackageReference(*package, lookupScope, errorLoc);
     }
 
     return package;

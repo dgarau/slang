@@ -563,6 +563,11 @@ public:
     /// the one from the highest priority library.
     const PackageSymbol* getPackage(std::string_view name, const Scope& lookupScope) const;
 
+    /// Warns about a reference to the given package, as found by getPackage from the given
+    /// scope, if the scope's own library has no such package while several others have one.
+    void checkPackageReference(const PackageSymbol& package, const Scope& lookupScope,
+                               SourceLocation loc) const;
+
     /// SVMake VAMS P0.1: Verilog-AMS natures and disciplines are compilation-wide description
     /// items (VAMS-2023 3.6). They live here, not in any scope's name map. A declaration whose
     /// tokens equal an earlier one of the same name (the same standard include read by two

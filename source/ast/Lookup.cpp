@@ -898,6 +898,8 @@ bool resolveColonNames(SmallVectorBase<NamePlusLoc>& nameParts, int colonParts,
             }
             return false;
         }
+        context.getCompilation().checkPackageReference(symbol->as<PackageSymbol>(), *context.scope,
+                                                       name.range.start());
         result.path.emplace_back(*symbol);
     }
 

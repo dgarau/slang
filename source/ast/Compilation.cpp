@@ -1261,6 +1261,22 @@ const PackageSymbol* Compilation::getPackage(std::string_view lookupName,
     return pkgs.front();
 }
 
+void Compilation::checkPackageReference(const PackageSymbol& package, const Scope& lookupScope,
+                                        SourceLocation loc) const {
+    auto it = packageMap.find(package.name);
+    if (it == packageMap.end() || it->second.size() < 2)
+        return;
+
+    auto lib = package.getSourceLibrary();
+    if (!lib || lib == lookupScope.asSymbol().getSourceLibrary())
+        return;
+
+    auto& diag = lookupScope.addDiag(diag::AmbiguousPackage, loc);
+    diag << package.name << lib->name;
+    for (auto pkg : it->second)
+        diag.addNote(diag::NoteDeclarationHere, pkg->location);
+}
+
 // SVMake VAMS P0.1: Verilog-AMS natures and disciplines.
 static void collectTokens(const SyntaxNode& node, SmallVectorBase<Token>& out) {
     for (size_t i = 0, count = node.getChildCount(); i < count; i++) {
