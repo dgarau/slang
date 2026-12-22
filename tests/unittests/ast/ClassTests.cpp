@@ -7156,3 +7156,59 @@ endmodule
     compilation.addSyntaxTree(tree);
     NO_COMPILATION_ERRORS;
 }
+
+TEST_CASE("Class specializations over a scalar and over a [0:0] vector are two classes") {
+    auto tree = SyntaxTree::fromText(R"(
+class D #(type T = int);
+endclass
+class C #(type T = int);
+endclass
+
+typedef bit sc;
+typedef bit qs[$];
+typedef bit[0:0] qv[$];
+typedef int as[logic];
+typedef int av[logic[0:0]];
+
+module top;
+    C#(bit) a1;
+    C#(bit[0:0]) a2;
+    C#(sc) a3;
+    C#(logic) b1;
+    C#(logic[0:0]) b2;
+    C#(reg) b3;
+    C#(qs) c1;
+    C#(qv) c2;
+    C#(as) d1;
+    C#(av) d2;
+    C#(D#(bit)) e1;
+    C#(D#(bit[0:0])) e2;
+    C#(D#(sc)) e3;
+    C#(int unsigned) f1;
+    C#(bit[31:0]) f2;
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& root = compilation.getRoot();
+    auto same = [&](std::string_view l, std::string_view r) {
+        auto type = [&](std::string_view name) {
+            return &root.lookupName<VariableSymbol>("top." + std::string(name))
+                        .getType()
+                        .getCanonicalType();
+        };
+        return type(l) == type(r);
+    };
+    CHECK(!same("a1", "a2"));
+    CHECK(same("a1", "a3"));
+    CHECK(!same("b1", "b2"));
+    CHECK(same("b1", "b3"));
+    CHECK(!same("c1", "c2"));
+    CHECK(!same("d1", "d2"));
+    CHECK(!same("e1", "e2"));
+    CHECK(same("e1", "e3"));
+    CHECK(same("f1", "f2"));
+}
