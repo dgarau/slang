@@ -2691,6 +2691,23 @@ module m;
 endmodule
 ```
 
+-Wambiguous-package
+A package reference names a package that several libraries declare, from code in a library that
+has none of its own. The package of the first library in priority order is taken. The mere
+presence of a second package of the same name in another library is not reported.
+```
+// lib1.sv, in library lib1
+package p; localparam int X = 1; endpackage
+
+// lib2.sv, in library lib2
+package p; localparam int X = 2; endpackage
+
+// top.sv, in library work
+module top;
+    import p::*;
+endmodule
+```
+
 -Wassertion-clocking-skew
 A concurrent assertion reads a clocking block input whose skew isn't #1step. The LRM requires that
 the sampled value of a clocking block input used by an assertion be sampled with #1step.

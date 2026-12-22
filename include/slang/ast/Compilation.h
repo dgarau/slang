@@ -560,6 +560,11 @@ public:
     /// the one from the highest priority library.
     const PackageSymbol* getPackage(std::string_view name, const Scope& lookupScope) const;
 
+    /// Warns about a reference to the given package, as found by getPackage from the given
+    /// scope, if the scope's own library has no such package while several others have one.
+    void checkPackageReference(const PackageSymbol& package, const Scope& lookupScope,
+                               SourceLocation loc) const;
+
     /// Gets the built-in 'std' package.
     const PackageSymbol& getStdPackage() const { return *stdPkg; }
 

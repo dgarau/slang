@@ -2607,10 +2607,13 @@ endmodule
     compilation.addSyntaxTree(tree3);
     compilation.addSyntaxTree(tree4);
 
-    // Only the duplicate within lib2 is an error.
+    // Only the duplicate within lib2 is an error. The reference in top, whose library has
+    // no such package, could mean either of the two, so it gets a warning that names both.
     auto& diags = compilation.getAllDiagnostics();
-    REQUIRE(diags.size() == 1);
+    REQUIRE(diags.size() == 2);
     CHECK(diags[0].code == diag::DuplicateDefinition);
+    CHECK(diags[1].code == diag::AmbiguousPackage);
+    CHECK(diags[1].notes.size() == 2);
 
     // Each module sees the package from its own library, and the last definition
     // within a library wins. Others get the one from the highest priority library.

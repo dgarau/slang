@@ -208,6 +208,9 @@ static const PackageSymbol* findPackageForExport(std::string_view packageName,
         lookupScope.addDiag(diag::PackageExportSelf, errorLoc);
         return nullptr;
     }
+    else {
+        comp.checkPackageReference(*package, lookupScope, errorLoc);
+    }
 
     return package;
 }
