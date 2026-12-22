@@ -553,7 +553,10 @@ public:
                     ts = sym.as<InstanceSymbol>().body.getTimeScale().value_or(TimeScale());
                     break;
                 case SymbolKind::CompilationUnit:
-                    ts = sym.as<CompilationUnitSymbol>().timeScale.value_or(TimeScale());
+                    // The unit's own scale is the first of its timeunit declarations and
+                    // `timescale directives, as every other reader of it has it [3.14.2.3].
+                    ts = comp.getUnitTimeScale(sym.as<CompilationUnitSymbol>())
+                             .value_or(TimeScale());
                     break;
                 case SymbolKind::Root:
                     // Both functions return the simulation time unit, which is the

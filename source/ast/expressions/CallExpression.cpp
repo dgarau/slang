@@ -571,7 +571,19 @@ Expression& CallExpression::createSystemCall(
     const ArrayOrRandomizeMethodExpressionSyntax* withClause, SourceRange range,
     const ASTContext& context, const Scope* randomizeScope) {
 
-    SystemCallInfo callInfo{&subroutine, context.scope, {}};
+    // A let body is expanded where the let is used [11.12], so $timeunit and $timeprecision
+    // there give the time scale of the scope of the use, not of the let's declaration [20.4.1].
+    const Scope* callScope = context.scope;
+    if (subroutine.knownNameId == parsing::KnownSystemName::TimeUnit ||
+        subroutine.knownNameId == parsing::KnownSystemName::TimePrecision) {
+        for (auto inst = context.assertionInstance;
+             inst && inst->symbol && inst->symbol->kind == SymbolKind::LetDecl && inst->prevContext;
+             inst = inst->prevContext->assertionInstance) {
+            callScope = inst->prevContext->scope;
+        }
+    }
+
+    SystemCallInfo callInfo{&subroutine, callScope, {}};
     SmallVector<const Expression*> buffer;
     if (firstArg)
         buffer.push_back(firstArg);
