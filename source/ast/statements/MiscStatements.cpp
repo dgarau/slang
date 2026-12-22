@@ -390,8 +390,11 @@ Statement& ConcurrentAssertionStatement::fromSyntax(
     ASTContext ctx = context;
     ctx.clearSymbolCtx();
 
+    ASTContext propCtx = ctx;
+    propCtx.flags |= ASTFlags::ConcurrentAssertion;
+
     auto& prop = AssertionExpr::bind(
-        *syntax.propertySpec, ctx,
+        *syntax.propertySpec, propCtx,
         assertKind == AssertionKind::CoverSequence
             ? AssertionExpr::NondegeneracyRequirement::CoverSequence
             : AssertionExpr::NondegeneracyRequirement::Default);

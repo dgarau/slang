@@ -5,6 +5,7 @@
 #include <fmt/format.h>
 
 #include "slang/ast/ASTVisitor.h"
+#include "slang/diagnostics/DiagnosticEngine.h"
 #include "slang/diagnostics/StatementsDiags.h"
 
 TEST_CASE("Named sequences") {
@@ -2467,8 +2468,8 @@ endmodule
 }
 
 TEST_CASE("Clocking block inputs in concurrent assertions require #1step sampling") {
-    // The sampled value of a clocking block input, used by concurrent assertions and sampled
-    // value functions, requires #1step sampling; any other sampling is an error [16.5.1].
+    // The sampled value of a clocking block input, used by concurrent assertions, requires
+    // #1step sampling; any other sampling is an error [16.5.1].
     auto tree = SyntaxTree::fromText(R"(
 module top;
     logic clk, x, y, z;
@@ -2489,7 +2490,7 @@ module top;
     b4: assert property (@(posedge clk) cb4.x);
     b5: assert property (@(posedge clk) $rose(cb3.x));
 
-    // Sampled value functions in procedural code use the sampled value too.
+    // Sampled value functions in procedural code aren't reported (SVMake).
     always @(posedge clk) if ($fell(cb4.x)) begin end
 
     // Plain procedural references aren't restricted.
@@ -2501,7 +2502,7 @@ endmodule
     compilation.addSyntaxTree(tree);
 
     auto& diags = compilation.getAllDiagnostics();
-    REQUIRE(diags.size() == 6);
+    REQUIRE(diags.size() == 5);
     for (auto& d : diags)
         CHECK(d.code == diag::ClockVarSkewInAssertion);
 }
@@ -2851,4 +2852,111 @@ endmodule
     CHECK(diags[0].code == diag::MatchItemNonConstSelect);
     CHECK(diags[1].code == diag::MatchItemNonConstSelect);
     CHECK(diags[2].code == diag::MatchItemNonConstSelect);
+}
+
+TEST_CASE("SVMake: which reads of a skewed clocking block input an assertion reports") {
+    auto& source = R"(
+checker c1(bit v, logic c); assert property (@(posedge c) v); endchecker
+checker c2(bit v, logic c); bit q; always_ff @(posedge c) q <= v; endchecker
+
+module m;
+    bit clk, a, g;
+    int n, r;
+    clocking k @(posedge clk); input #2 x = a; input #2 n; endclocking
+    clocking io @(posedge clk); default input #2; inout a; endclocking
+    function automatic bit f(bit v); return v; endfunction
+    let l(v) = v;
+    let lb = k.x;
+    property pf(bit v); @(posedge clk) v; endproperty
+    property pu(v); @(posedge clk) v; endproperty
+    property pd(v); @(posedge clk) disable iff (v) a; endproperty
+    property pdt(bit v); @(posedge clk) disable iff (v) a; endproperty
+    property pl(local input bit v); @(posedge clk) v; endproperty
+    property pi; int v = k.n; @(posedge clk) v == 1; endproperty
+    property pm; int v; @(posedge clk) (1, v = k.n) ##1 v == 1; endproperty
+    property pb; @(posedge clk) k.x; endproperty
+    sequence s; @(posedge clk) k.x; endsequence
+    sequence sa(sequence q); @(posedge clk) q; endsequence
+
+`ifdef BAD
+    b1: assert property (@(posedge clk) k.x);
+    b2: assert property (@(posedge clk) io.a);
+    b3: assert property (@(posedge clk) $past(k.x));
+    b4: assert property (@(posedge clk) reject_on(k.x) 1);
+    b5: assert property (@(posedge clk) case (k.x) 1: a; default: 1; endcase);
+    b6: assert property (@(posedge clk) f(k.x));
+    b7: assert property (@(posedge clk) $onehot(k.n));
+    b8: cover property (@(posedge clk) k.x);
+    b9: assume property (pf(k.x));
+    b10: assert property (pu(k.x));
+    b11: assert property (pl(k.x));
+    b12: assert property (pi);
+    b13: assert property (pm);
+    b14: assert property (@(posedge clk) l(k.x));
+    b15: assert property (@(posedge clk) lb);
+    b16: assert property (sa(k.x ##1 a));
+    initial expect (@(posedge clk) k.x);
+    always @(posedge clk) assert property (k.x);
+    c1 c(k.x, clk);
+`else
+    // A condition of disable iff is not sampled [16.12].
+    g1: assert property (@(posedge clk) disable iff (k.x) a);
+    g2: assert property (@(posedge clk) disable iff ($sampled(k.x)) a);
+    g3: assert property (@(posedge clk) disable iff ($past(k.x, 1, 1, @(posedge clk))) a);
+    g4: assert property (pd(k.x));
+    g5: assert property (pdt(k.x));
+
+    // Neither are a clocking event and an action block.
+    g6: assert property (@(posedge clk iff k.x) a);
+    g7: assert property (@(posedge clk) $past(a, 1, 1, @(posedge clk iff k.x)));
+    g8: assert property (@(posedge clk) a) else $display(k.x, $sampled(k.x));
+
+    // Not concurrent assertions.
+    always @(posedge clk) begin
+        assert (k.x);
+        assert #0 (k.x);
+        g = k.x;
+        g = $past(k.x);
+        g = $sampled(k.x);
+        g = l(k.x);
+    end
+    initial @(s) r = 1;
+    initial wait (s.triggered) r = 2;
+    covergroup cg @(posedge clk); coverpoint k.x; endgroup
+    c2 c(k.x, clk);
+`endif
+endmodule
+)";
+
+    auto count = [&](bool bad, bool off) {
+        PreprocessorOptions ppOptions;
+        if (bad)
+            ppOptions.predefines.push_back("BAD");
+        Bag options;
+        options.set(ppOptions);
+
+        auto tree = SyntaxTree::fromText(source, SyntaxTree::getDefaultSourceManager(), "source"sv,
+                                         "", options);
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+
+        DiagnosticEngine engine(tree->sourceManager());
+        engine.setSeverity(diag::ClockVarSkewInAssertion, DiagnosticSeverity::Error);
+        if (off)
+            CHECK(engine.setWarningOptions(std::vector<std::string>{"no-assertion-clocking-skew"})
+                      .empty());
+
+        size_t result = 0;
+        for (auto& d : compilation.getAllDiagnostics()) {
+            if (d.code == diag::ClockVarSkewInAssertion)
+                result += engine.getSeverity(d.code, d.location) == DiagnosticSeverity::Error;
+            else
+                CHECK(!d.isError());
+        }
+        return result;
+    };
+
+    CHECK(count(true, false) == 19);
+    CHECK(count(true, true) == 0);
+    CHECK(count(false, false) == 0);
 }
