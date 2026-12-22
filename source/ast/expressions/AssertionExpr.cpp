@@ -1862,7 +1862,11 @@ AssertionExpr& DisableIffAssertionExpr::fromSyntax(const DisableIffSyntax& synta
                                                    const AssertionExpr& expr,
                                                    const ASTContext& context) {
     auto& comp = context.getCompilation();
-    auto& cond = bindExpr(*syntax.expr, context);
+
+    // The condition is read at its current value, not sampled [16.12].
+    ASTContext condCtx = context;
+    condCtx.flags &= ~ASTFlags::ConcurrentAssertion;
+    auto& cond = bindExpr(*syntax.expr, condCtx);
 
     // The disable condition isn't part of a sequence or property expression, so global
     // clocking future sampled value functions can't be used in it [16.9.4].

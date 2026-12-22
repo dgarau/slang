@@ -258,9 +258,10 @@ Expression& ValueExpressionBase::fromSymbol(const ASTContext& context, const Sym
         return badExpr(comp, nullptr);
     }
 
-    // The sampled value of a clocking block input, as used by concurrent assertions and
-    // sampled value functions, requires that it be sampled with #1step [16.5.1].
-    if (flags.has(ASTFlags::AssertionExpr) && symbol.kind == SymbolKind::ClockVar) {
+    // The sampled value of a clocking block input, as used by concurrent assertions,
+    // requires that it be sampled with #1step [16.5.1]. Clocking events aren't sampled.
+    if (flags.has(ASTFlags::ConcurrentAssertion) && !flags.has(ASTFlags::EventExpression) &&
+        symbol.kind == SymbolKind::ClockVar) {
         auto& block = symbol.getParentScope()->asSymbol().as<ClockingBlockSymbol>();
         auto skew = symbol.as<ClockVarSymbol>().inputSkew;
         if (!skew.hasValue())
@@ -796,7 +797,11 @@ bool AssertionInstanceExpression::checkAssertionArg(const PropertyExprSyntax& pr
                                                     bool isRecursiveProp) {
     auto [seqExpr, regExpr] = decomposePropExpr(propExpr);
 
+    // Whether an argument is sampled depends on where it is used, so clocking block
+    // inputs are checked when it is expanded. A local variable formal is never expanded.
     ASTContext ctx = context;
+    if (!formal.isLocalVar())
+        ctx.flags &= ~ASTFlags::ConcurrentAssertion;
     if (isRecursiveProp && !formal.isLocalVar()) {
         // For every recursive instance of property q in the declaration of property p,
         // each actual argument expression e of the instance must satisfy at least one
@@ -1221,6 +1226,8 @@ Expression& AssertionInstanceExpression::fromLookup(const Symbol& symbol,
         bodyContext.flags |= ASTFlags::PropertyTimeAdvance;
     if (context.flags.has(ASTFlags::PropertyNegation))
         bodyContext.flags |= ASTFlags::PropertyNegation;
+    if (context.flags.has(ASTFlags::ConcurrentAssertion))
+        bodyContext.flags |= ASTFlags::ConcurrentAssertion;
 
     // Let declarations expand directly to an expression.
     if (symbol.kind == SymbolKind::LetDecl) {
@@ -1539,6 +1546,7 @@ Expression& AssertionInstanceExpression::bindPort(const Symbol& symbol, SourceRa
     auto [seqExpr, regExpr] = decomposePropExpr(*propExpr);
 
     // Inherit any AST flags that are specific to this argument's instantiation.
+    argCtx.flags &= ~ASTFlags::ConcurrentAssertion;
     argCtx.flags |= instanceCtx.flags;
 
     AssertionInstanceDetails details;

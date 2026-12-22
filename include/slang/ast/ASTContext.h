@@ -231,10 +231,16 @@ enum class SLANG_EXPORT ASTFlags : uint64_t {
     /// below are taken by the VAMS branch.
     WaitCondition = 1ull << 55,
 
+    /// AST creation is for the property of a concurrent assertion (or expect), the bodies of
+    /// the named sequences, properties and lets it uses included (SVMake). Unlike
+    /// AssertionExpr it is not set by a sampled value function outside of an assertion, and
+    /// it is cleared for the condition of disable iff.
+    ConcurrentAssertion = 1ull << 56,
+
     /// AST binding is for the condition of an immediate or deferred assertion.
     ImmediateAssertionCond = 1ull << 51,
 };
-SLANG_BITMASK(ASTFlags, WaitCondition)
+SLANG_BITMASK(ASTFlags, ConcurrentAssertion)
 
 /// Various flags that can be applied to a constant expression evaluation.
 enum class SLANG_EXPORT EvalFlags : uint8_t {

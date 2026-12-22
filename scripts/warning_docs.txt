@@ -2691,6 +2691,18 @@ module m;
 endmodule
 ```
 
+-Wassertion-clocking-skew
+A concurrent assertion reads a clocking block input whose skew isn't #1step. The LRM requires that
+the sampled value of a clocking block input used by an assertion be sampled with #1step.
+```
+module m(input clk, input a);
+    clocking cb @(posedge clk);
+        input #2 a;
+    endclocking
+    assert property (@(posedge clk) cb.a);
+endmodule
+```
+
 -Wnonstandard-null-edge
 Using 'null' as the expression of an edge event is non-standard, since edge expressions must
 be integral. Some tools accept it and treat it as a constant that never triggers.

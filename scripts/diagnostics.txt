@@ -780,7 +780,7 @@ warning wait-virtual-call WaitVirtualCall "virtual method '{}' cannot be called 
 error AssertionFuncArg "cannot call a function with output, inout, or ref arguments from a concurrent assertion expression"
 error CHandleInAssertion "cannot reference variable of type 'chandle' in concurrent assertion expressions"
 error ClassMemberInAssertion "cannot reference non-static class members in concurrent assertion expressions"
-error ClockVarSkewInAssertion "cannot use the sampled value of clocking block input '{}' because it is not sampled with #1step skew"
+warning assertion-clocking-skew ClockVarSkewInAssertion "cannot use the sampled value of clocking block input '{}' because it is not sampled with #1step skew"
 error InvalidArgumentExpr "sequence and property expressions are not valid in this context"
 error UnexpectedClockingExpr "unexpected expression after clocking event"
 error ClockVarAssignConcat "clocking signal '{}' cannot be part of a concatenation or assignment pattern lvalue"
@@ -1451,7 +1451,8 @@ group default = { union-struct-member-default deferred-event-call invalid-clocki
                   randomize-override-visibility bind-type-not-found format-type
                   format-unspecified-type format-no-arg nonrand-struct-member nonstandard-config-select
                   nonstandard-null-edge nonstandard-stream-size-cast plusargs-format virtual-iface-hier-ref
-                  iface-method-default-not-const nonstandard-empty-assoc-pattern wait-func-arg wait-virtual-call }
+                  iface-method-default-not-const nonstandard-empty-assoc-pattern wait-func-arg wait-virtual-call
+                  assertion-clocking-skew }
 
 group extra = { empty-member empty-stmt dup-import pointless-void-cast case-gen-none case-gen-dup
                 unused-result format-real ignored-slice task-ignored width-trunc dup-attr event-const
