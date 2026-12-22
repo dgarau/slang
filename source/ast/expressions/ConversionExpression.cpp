@@ -413,8 +413,9 @@ Expression& ConversionExpression::fromSyntax(Compilation& comp, const CastExpres
     }
 
     // A string literal cast to an unpacked byte array follows the same rules as
-    // assigning it to one, so it's left justified if the sizes differ [5.9].
-    if (type->isByteArray() && operand->isImplicitString()) {
+    // assigning it to one, so it's left justified if the sizes differ [5.9]. An operand of
+    // type string is no literal: its cast is a bit-stream cast, whose sizes must agree [6.24.3].
+    if (type->isByteArray() && operand->isImplicitString() && !operand->type->isString()) {
         auto& conv = ConversionExpression::makeImplicit(context, *type, ConversionKind::Explicit,
                                                         *operand, nullptr,
                                                         syntax.apostrophe.range());

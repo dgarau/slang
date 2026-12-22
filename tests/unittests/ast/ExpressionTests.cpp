@@ -1860,6 +1860,35 @@ endmodule
     CHECK(get("m.e") == "[8'sd65,8'sd66,8'sd67]");
 }
 
+TEST_CASE("Cast of a string to an unpacked array of bytes is a bit-stream cast") {
+    auto tree = SyntaxTree::fromText(R"(
+module m;
+    typedef byte ba3_t[3];
+    typedef byte ba5_t[5];
+    typedef byte bd_t[];
+    parameter string s = "abc";
+    localparam ba3_t a = ba3_t'(s);
+    localparam bd_t b = bd_t'(s);
+    localparam ba5_t c = ba5_t'(s);
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    auto& root = compilation.getRoot();
+    auto get = [&](std::string_view name) {
+        return root.lookupName<ParameterSymbol>(name).getValue().toString();
+    };
+    CHECK(get("m.a") == "[8'sd97,8'sd98,8'sd99]");
+    CHECK(get("m.b") == "[8'sd97,8'sd98,8'sd99]");
+
+    // The size of c differs from its operand's.
+    auto& diags = compilation.getAllDiagnostics();
+    REQUIRE(diags.size() == 1);
+    CHECK(diags[0].code == diag::ConstEvalBitstreamCastSize);
+}
+
 auto testBitstream(const std::string& text, DiagCode code = DiagCode()) {
     const auto& fullText = "module Top; " + text + " endmodule";
     auto tree = SyntaxTree::fromText(fullText);
