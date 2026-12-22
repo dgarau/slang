@@ -57,6 +57,11 @@ struct SLANG_EXPORT TypePrintingOptions {
     /// Print the constant range of integral types for packed non-array objects
     bool printIntegralRange = false;
 
+    /// Print the `class` keyword before the name of a class type, as $typename does:
+    /// `class t.Cls` (SVMake K-558/K-724). The clause (20.6.1) shows no class; Questa and
+    /// VCS both print the keyword.
+    bool typenameClassNames = false;
+
     /// Selects a style for anonymous types, either the system ID name
     /// or a more human-friendly name.
     enum AnonymousTypeStyle { SystemName, FriendlyName } anonymousTypeStyle = SystemName;

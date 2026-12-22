@@ -3492,9 +3492,9 @@ endmodule
     auto get = [&](std::string_view name) {
         return root.lookupName<ParameterSymbol>(name).getValue().str();
     };
-    CHECK(get("top.s1") == "P::C");
-    CHECK(get("top.s2") == "top.MC");
-    CHECK(get("top.s3") == "P::D#(3)");
+    CHECK(get("top.s1") == "class P::C");
+    CHECK(get("top.s2") == "class top.MC");
+    CHECK(get("top.s3") == "class P::D#(3)");
 }
 
 TEST_CASE("Type matching distinguishes signed packed arrays from arrays of signed elements") {
