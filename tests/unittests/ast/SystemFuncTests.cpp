@@ -4,6 +4,7 @@
 #include "Test.h"
 
 #include "slang/ast/Expression.h"
+#include "slang/ast/ScriptSession.h"
 #include "slang/ast/Statement.h"
 #include "slang/ast/statements/LoopStatements.h"
 #include "slang/ast/statements/MiscStatements.h"
@@ -89,7 +90,8 @@ endmodule
     compilation.addSyntaxTree(tree);
 
     auto& diags = compilation.getAllDiagnostics();
-    REQUIRE(diags.size() == 21);
+    // `%3m` is accepted (SVMake K-3798); the one width error left is on `%0c`.
+    REQUIRE(diags.size() == 20);
     CHECK(diags[0].code == diag::FormatEmptyArg);
     CHECK(diags[1].code == diag::FormatMismatchedType);
     CHECK(diags[2].code == diag::FormatUnspecifiedType);
@@ -100,17 +102,56 @@ endmodule
     CHECK(diags[7].code == diag::MissingFormatSpecifier);
     CHECK(diags[8].code == diag::FormatSpecifierNotFloat);
     CHECK(diags[9].code == diag::FormatSpecifierWidthNotAllowed);
-    CHECK(diags[10].code == diag::FormatSpecifierWidthNotAllowed);
-    CHECK(diags[11].code == diag::UnknownFormatSpecifier);
+    CHECK(std::get<std::string>(diags[9].args[0]) == "c");
+    CHECK(diags[10].code == diag::UnknownFormatSpecifier);
+    CHECK(diags[11].code == diag::FormatMismatchedType);
     CHECK(diags[12].code == diag::FormatMismatchedType);
     CHECK(diags[13].code == diag::FormatMismatchedType);
-    CHECK(diags[14].code == diag::FormatMismatchedType);
+    CHECK(diags[14].code == diag::FormatNoArgument);
     CHECK(diags[15].code == diag::FormatNoArgument);
-    CHECK(diags[16].code == diag::FormatNoArgument);
-    CHECK(diags[17].code == diag::FormatSpecifierInvalidWidth);
-    CHECK(diags[18].code == diag::FormatNoArgument);
-    CHECK(diags[19].code == diag::FormatTooManyArgs);
-    CHECK(diags[20].code == diag::FormatRealInt);
+    CHECK(diags[16].code == diag::FormatSpecifierInvalidWidth);
+    CHECK(diags[17].code == diag::FormatNoArgument);
+    CHECK(diags[18].code == diag::FormatTooManyArgs);
+    CHECK(diags[19].code == diag::FormatRealInt);
+}
+
+TEST_CASE("SVMake K-3798: a width on %m is accepted and ignored") {
+    // Four of four simulators print the bare name for %0m and %0M, three of four for %8m
+    // (SVMake probe round probes_ext_01); %08m follows from those.
+    auto errorsFor = [](const std::string& format) {
+        auto tree = SyntaxTree::fromText("module m;\n    string s;\n    initial begin\n"
+                                         "        $display(\"" +
+                                         format + "\", 1);\n        s = $sformatf(\"" + format +
+                                         "\", 1);\n    end\nendmodule\n");
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+        std::string result;
+        for (auto& diag : compilation.getAllDiagnostics()) {
+            if (diag.code == diag::FormatSpecifierWidthNotAllowed)
+                result += 'W';
+            else if (diag.code == diag::FormatSpecifierNotFloat)
+                result += 'P';
+        }
+        return result;
+    };
+
+    for (std::string format : {"%m", "%0m", "%0M", "%8m", "%08m"}) {
+        INFO(format);
+        CHECK(errorsFor(format) == "");
+
+        ScriptSession session;
+        session.eval("function string func; return $sformatf(\"<" + format +
+                     ">%0d\", 7); endfunction");
+        CHECK(session.eval("func()").str() == "<func>7");
+        NO_SESSION_ERRORS;
+    }
+
+    // %m still refuses '-' and a precision, and the others that take no width still refuse one.
+    for (std::string format : {"%-m", "%-8m", "%3c", "%0c", "%0l", "%8l", "%3v", "%3u"}) {
+        INFO(format);
+        CHECK(errorsFor(format) == "WW");
+    }
+    CHECK(errorsFor("%.3m") == "PP");
 }
 
 TEST_CASE("Raw format specifiers on unpacked unions use the first member") {

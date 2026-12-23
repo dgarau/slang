@@ -131,7 +131,13 @@ bool parse(std::string_view str, function_ref<void(std::string_view)> onText,
             case 'v':
             case 'p':
             case 'l':
+                break;
             case 'm':
+                // The LRM doesn't say what a width means here. Other tools accept one and
+                // print the name without padding, so drop it. A '-' or a precision is
+                // still diagnosed below.
+                if (!options.leftJustify && !options.precision)
+                    options = {};
                 break;
             default:
                 err(diag::UnknownFormatSpecifier, start, c);
