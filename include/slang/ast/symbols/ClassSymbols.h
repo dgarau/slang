@@ -177,6 +177,24 @@ public:
     /// of this alias. Any inconsistencies will issue diagnostics.
     void checkForwardDecls() const;
 
+    /// SVMake K-1635: true if something that is part of the design asked for this specialization of
+    /// a generic class. All specializations are members of the generic class whoever asked for
+    /// them, so a design element that is excluded from the design (see
+    /// PackageSymbol::isExcludedFromDesign) leaves its specializations behind; this tells them apart.
+    ///
+    /// Every asker is remembered, not just the first one: the innermost enclosing specialization
+    /// (a ClassType), else the enclosing package (a PackageSymbol), else the design itself, which
+    /// is always live. @a isLive is called for each asking specialization and package until it
+    /// returns true. Requests from uninstantiated scopes are not remembered.
+    ///
+    /// A specialization with no known asker counts as requested.
+    bool isRequestedBy(function_ref<bool(const Symbol& asker)> isLive) const;
+
+    /// SVMake K-1635: excludes this specialization from the elaborated design. Nothing in slang
+    /// acts on this, and visitors still reach the class; it is a mark for the tool that set it.
+    void excludeFromDesign() const { excludedFromDesign = true; }
+    bool isExcludedFromDesign() const { return excludedFromDesign; }
+
     ConstantValue getDefaultValueImpl() const;
 
     void serializeTo(ASTSerializer& serializer) const;
@@ -215,6 +233,21 @@ private:
     // Chains of these detect specializations of mutually recursive generic classes that never
     // reach a fixed point (SVMake FRONT, D-063).
     mutable const ClassType* specializationRequester = nullptr;
+
+    // One scope that asked for this specialization (SVMake K-1635). Allocated in the compilation.
+    struct Request {
+        const Symbol* asker;
+        const Request* next;
+    };
+    void noteRequest(const Scope& scope) const;
+
+    mutable const Request* requests = nullptr;
+    mutable bool requestedByDesign = false;
+    mutable bool excludedFromDesign = false;
+
+    // The specialization that is listed for this one's parameters: this one, or the one that was
+    // already there when this one was made only to find that out. Null if it was given up.
+    const ClassType* listedAs = nullptr;
     SymbolIndex headerIndex;
 };
 
@@ -323,6 +356,8 @@ public:
     static bool isKind(SymbolKind kind) { return kind == SymbolKind::GenericClassDef; }
 
 private:
+    friend class ClassType;
+
     const Type* getSpecializationImpl(const ASTContext& context, SourceLocation instanceLoc,
                                       bool forceInvalidParams,
                                       const syntax::ParameterValueAssignmentSyntax* syntax) const;
@@ -335,6 +370,7 @@ private:
     mutable SmallVector<const Type*, 4> specOrder;
     mutable SpecMap uninstantiatedSpecMap;
     mutable std::optional<const Type*> defaultSpecialization;
+    mutable flat_hash_set<std::pair<const ClassType*, const Symbol*>> knownRequests;
     mutable const ForwardingTypedefSymbol* firstForward = nullptr;
     mutable uint32_t recursionDepth = 0;
     SpecializeFunc specializeFunc;
