@@ -919,7 +919,7 @@ TEST_CASE("Type matching") {
     CHECK(!matching("aa2", "aa1"));
     CHECK(!matching("aa1", "aa3"));
     CHECK(matching("aa1", "aa4"));
-    CHECK(!matching("q1", "q2"));
+    CHECK(matching("q1", "q2"));
     CHECK(matching("q1", "q3"));
     CHECK(matching("q2", "q4"));
     CHECK(!matching("q1", "da1"));
@@ -4285,7 +4285,9 @@ endmodule
     CHECK(!u1.isIdenticalStructUnion(u2));
 }
 
-TEST_CASE("Bounded queues with different bounds are not matching types") {
+// Queue bounds don't take part in matching (SVMake probe round 102, two tools of three),
+// though each bound still makes its own instance body.
+TEST_CASE("Bounded queues with different bounds are matching types") {
     auto tree = SyntaxTree::fromText(R"(
 class box #(type T = int);
     typedef enum { empty, full } state_t;
@@ -4343,14 +4345,11 @@ endmodule
     Compilation compilation;
     compilation.addSyntaxTree(tree);
 
-    auto& diags = compilation.getAllDiagnostics();
-    REQUIRE(diags.size() == 2);
-    CHECK(diags[0].code == diag::VirtualArgTypeMismatch);
-    CHECK(diags[1].code == diag::MethodArgTypeMismatch);
+    NO_COMPILATION_ERRORS;
 
     auto& top = compilation.getRoot().lookupName<InstanceSymbol>("top").body;
-    CHECK(top.find<ParameterSymbol>("a").getValue().integer() == 0);
-    CHECK(top.find<ParameterSymbol>("b").getValue().integer() == 0);
+    CHECK(top.find<ParameterSymbol>("a").getValue().integer() == 1);
+    CHECK(top.find<ParameterSymbol>("b").getValue().integer() == 1);
     CHECK(top.find<ParameterSymbol>("c").getValue().integer() == 1);
 
     auto& m1 = top.find<InstanceSymbol>("m1");
