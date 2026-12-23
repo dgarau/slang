@@ -257,6 +257,11 @@ static const Type* binaryTypeOfEnumBase(Compilation& compilation, const Type*& l
     return OpInfo::binaryType(compilation, lt, rt, forceFourState);
 }
 
+static bool isIncDecOperand(const Compilation& compilation, const Type& type) {
+    return type.isNumeric() &&
+           (!type.isEnum() || compilation.hasFlag(CompilationFlags::RelaxEnumConversions));
+}
+
 Expression& UnaryExpression::fromSyntax(Compilation& compilation,
                                         const PrefixUnaryExpressionSyntax& syntax,
                                         const ASTContext& context) {
@@ -323,7 +328,7 @@ Expression& UnaryExpression::fromSyntax(Compilation& compilation,
             // Supported for both integral and real types. Result is same as input type.
             // The operand must also be an assignable lvalue. An enum operand isn't
             // allowed, since the result would be assigned back without a cast [6.19.4].
-            good = type->isNumeric() && !type->isEnum();
+            good = isIncDecOperand(compilation, *type);
             result->type = type;
             if (!operand.requireLValue(context, syntax.operatorToken.location())) {
                 return badExpr(compilation, result);
@@ -373,7 +378,7 @@ Expression& UnaryExpression::fromSyntax(Compilation& compilation,
             << "increment and decrement"sv;
     }
 
-    if (!type->isNumeric() || type->isEnum()) {
+    if (!isIncDecOperand(compilation, *type)) {
         auto& diag = context.addDiag(diag::BadUnaryExpression, syntax.operatorToken.location());
         diag << *type;
         diag << operand.sourceRange;
