@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 #include "Test.h"
+#include <functional>
+#include <set>
 
 #include "slang/ast/ASTVisitor.h"
 #include "slang/ast/EvalContext.h"
@@ -6895,6 +6897,140 @@ endmodule
     CHECK(order[1] == "p::D,1");
     CHECK(order[2] == "int,7");
     CHECK(order[3] == "p::C,2");
+}
+
+// Who asked for each specialization of a generic class is remembered (SVMake K-1635): `spec_pkg`
+// stands for a package the tool leaves out of the design.
+static std::set<std::string> requestedSpecializations(
+    const Scope& scope, std::string_view generic, function_ref<bool(const Symbol&)> isLive) {
+    std::set<std::string> result;
+    auto sym = scope.find(generic);
+    REQUIRE(sym != nullptr);
+    REQUIRE(sym->kind == SymbolKind::GenericClassDef);
+    for (auto type : sym->as<GenericClassDefSymbol>().specializations()) {
+        auto& cls = type->getCanonicalType().as<ClassType>();
+        CHECK(!cls.isExcludedFromDesign());
+        if (cls.isRequestedBy(isLive)) {
+            auto& param = cls.genericParameters[0]->as<TypeParameterSymbol>();
+            result.insert(param.targetType.getType().getCanonicalType().toString());
+        }
+    }
+    return result;
+}
+
+TEST_CASE("SVMake K-1635: every scope that asks for a specialization is remembered") {
+    const std::string ref = R"(
+package ref_pkg;
+  class H #(type T = int); endclass
+  class G #(type T = int); localparam int W = $bits(T); H#(T) h; endclass
+  class D #(type T = bit); endclass
+  class E #(type T = bit); endclass
+  class P #(type T = int, type Q = H#(T)); Q q; endclass
+endpackage
+)";
+    const std::string spec = R"(
+package spec_pkg;
+  typedef ref_pkg::G#(byte) gb_t;
+  typedef ref_pkg::G#(shortint) gs_t;
+  ref_pkg::D d;
+  ref_pkg::E e;
+  typedef ref_pkg::P#(real) p_t;
+  typedef ref_pkg::G#(time) gt_t;
+endpackage
+package live_pkg;
+  typedef ref_pkg::G#(time) gt_t;
+endpackage
+)";
+    const std::string top = R"(
+module top;
+  ref_pkg::G#(int) gi;
+  ref_pkg::G#(shortint) gs;
+  ref_pkg::D d;
+  ref_pkg::P#(real) p;
+  logic [ref_pkg::G#(longint)::W-1:0] w;
+  if (0) begin : g ref_pkg::G#(byte) dead; ref_pkg::E dead_e; end
+endmodule
+)";
+
+    // Both orders of asking: the package's text is elaborated first, then the module's; and the reverse.
+    for (bool packageFirst : {true, false}) {
+        auto tree = SyntaxTree::fromText(ref + spec + top);
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+
+        auto specPkg = compilation.getPackage("spec_pkg");
+        auto refPkg = compilation.getPackage("ref_pkg");
+        auto livePkg = compilation.getPackage("live_pkg");
+        REQUIRE(specPkg != nullptr);
+        REQUIRE(refPkg != nullptr);
+        REQUIRE(livePkg != nullptr);
+
+        auto elaboratePackage = [&] {
+            for (auto name : {"gb_t", "gs_t", "p_t", "gt_t"})
+                specPkg->find(name)->as<Type>().getCanonicalType();
+            for (auto name : {"d", "e"})
+                specPkg->find(name)->as<VariableSymbol>().getType();
+        };
+        auto elaborateTop = [&] {
+            livePkg->find("gt_t")->as<Type>().getCanonicalType();
+            auto& body = compilation.getRoot().topInstances[0]->body;
+            for (auto name : {"gi", "gs", "d", "p", "w"})
+                body.find(name)->as<VariableSymbol>().getType();
+            auto& dead = body.find("g")->as<GenerateBlockSymbol>();
+            for (auto name : {"dead", "dead_e"})
+                dead.find(name)->as<VariableSymbol>().getType();
+        };
+        if (packageFirst) {
+            elaboratePackage();
+            elaborateTop();
+            auto& g = refPkg->find("G")->as<GenericClassDefSymbol>();
+            auto first = g.specializations()[0]->as<ClassType>().genericParameters[0];
+            CHECK(first->as<TypeParameterSymbol>().targetType.getType().toString() == "byte");
+        }
+        else {
+            elaborateTop();
+            elaboratePackage();
+        }
+        NO_COMPILATION_ERRORS;
+
+        // A specialization is live when it is itself asked for by something live.
+        std::function<bool(const Symbol&)> live = [&](const Symbol& asker) {
+            if (asker.kind == SymbolKind::ClassType)
+                return asker.as<ClassType>().isRequestedBy(live);
+            return &asker != specPkg;
+        };
+        using Names = std::set<std::string>;
+        CHECK(requestedSpecializations(*refPkg, "G", live) ==
+              Names{"int", "shortint", "longint", "time"});
+        CHECK(requestedSpecializations(*refPkg, "H", live) ==
+              Names{"int", "shortint", "longint", "time", "real"});
+        CHECK(requestedSpecializations(*refPkg, "D", live) == Names{"bit"});
+        CHECK(requestedSpecializations(*refPkg, "E", live) == Names{});
+        CHECK(requestedSpecializations(*refPkg, "P", live) == Names{"real"});
+
+        auto all = [](const Symbol&) { return true; };
+        CHECK(requestedSpecializations(*refPkg, "G", all) ==
+              Names{"int", "shortint", "longint", "time", "byte"});
+
+        // Nothing is live: only what the design itself asked for is left. Every asker named is one
+        // that the generic class lists, not a copy made to look a specialization up.
+        auto none = [](const Symbol& asker) {
+            if (asker.kind == SymbolKind::ClassType) {
+                auto listed = asker.as<ClassType>().genericClass->specializations();
+                CHECK(std::ranges::find(listed, &asker.as<Type>()) != listed.end());
+            }
+            return false;
+        };
+        CHECK(requestedSpecializations(*refPkg, "G", none) ==
+              Names{"int", "shortint", "longint"});
+        CHECK(requestedSpecializations(*refPkg, "H", none) == Names{});
+    }
+}
+
+TEST_CASE("SVMake K-1635: a specialization nobody is known to have asked for counts as requested") {
+    Compilation compilation;
+    ClassType cls(compilation, "c", SourceLocation::NoLocation);
+    CHECK(cls.isRequestedBy([](const Symbol&) { return false; }));
 }
 
 TEST_CASE("Randomize with () restricts every name to the caller's scope (18.7)") {

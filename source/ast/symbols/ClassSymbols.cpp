@@ -1052,6 +1052,55 @@ void ClassType::computeCycles() const {
     cachedHasCycles = false;
 }
 
+void ClassType::noteRequest(const Scope& scope) const {
+    if (requestedByDesign || scope.isUninstantiated())
+        return;
+
+    const Symbol* asker = nullptr;
+    for (const Scope* s = &scope; s && !asker;) {
+        auto& sym = s->asSymbol();
+        if (sym.kind == SymbolKind::Package ||
+            (sym.kind == SymbolKind::ClassType && sym.as<ClassType>().genericClass)) {
+            asker = &sym;
+        }
+        s = sym.getParentScope();
+    }
+
+    // Most requests repeat the last one.
+    if (asker && requests && requests->asker == asker)
+        return;
+
+    auto& comp = scope.getCompilation();
+    if (!asker) {
+        SLANG_ASSERT(!comp.isFrozen());
+        requestedByDesign = true;
+    }
+    else if (!genericClass->knownRequests.contains({this, asker})) {
+        SLANG_ASSERT(!comp.isFrozen());
+        genericClass->knownRequests.emplace(this, asker);
+        requests = comp.emplace<Request>(asker, requests);
+    }
+}
+
+bool ClassType::isRequestedBy(function_ref<bool(const Symbol& asker)> isLive) const {
+    if (requestedByDesign || !requests)
+        return true;
+
+    for (auto request = requests; request; request = request->next) {
+        auto asker = request->asker;
+        if (asker->kind == SymbolKind::ClassType) {
+            // A specialization can ask for others while its parameters are being worked out,
+            // before it is known whether it already exists.
+            asker = asker->as<ClassType>().listedAs;
+            if (!asker)
+                return true;
+        }
+        if (isLive(*asker))
+            return true;
+    }
+    return false;
+}
+
 void ClassType::serializeTo(ASTSerializer& serializer) const {
     serializer.write("isAbstract", isAbstract);
     serializer.write("isInterface", isInterface);
@@ -1089,8 +1138,11 @@ const Symbol& GenericClassDefSymbol::fromSyntax(const Scope& scope,
 }
 
 const Type* GenericClassDefSymbol::getDefaultSpecialization(const Scope& scope) const {
-    if (defaultSpecialization)
+    if (defaultSpecialization) {
+        if (auto type = *defaultSpecialization; type && type->kind == SymbolKind::ClassType)
+            type->as<ClassType>().noteRequest(scope);
         return *defaultSpecialization;
+    }
 
     auto result = getSpecializationImpl(ASTContext(scope, LookupLocation::max), location,
                                         /* forceInvalidParams */ false, nullptr);
@@ -1278,6 +1330,8 @@ const Type* GenericClassDefSymbol::getSpecializationImpl(
     }
     else {
         auto [it, inserted] = specMap.emplace(key, classType);
+        classType->listedAs = &it->second->as<ClassType>();
+        classType->listedAs->noteRequest(*context.scope);
         if (!inserted)
             return it->second;
         specOrder.push_back(classType);
