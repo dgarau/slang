@@ -716,8 +716,11 @@ public:
             }
         }
         else {
-            // No argument means we should empty the array.
-            lval.store(args[0]->type->getDefaultValue());
+            // No argument means we should empty the array. Only the elements go away;
+            // a user-specified default stays in effect [7.9.2] [7.9.11].
+            auto target = lval.resolve();
+            if (target && target->isMap())
+                target->map()->clear();
         }
         return NullConstant;
     }
