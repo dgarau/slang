@@ -1710,6 +1710,16 @@ void Scope::handleDataDeclaration(
 
 namespace {
 
+// Elaborates the generate blocks that are taken, so that the instances in them are counted.
+void elaborateTakenBlocks(const Scope& scope) {
+    for (auto& member : scope.members()) {
+        if (auto block = member.as_if<GenerateBlockSymbol>(); block && !block->isUninstantiated)
+            elaborateTakenBlocks(*block);
+        else if (auto array = member.as_if<GenerateBlockArraySymbol>())
+            elaborateTakenBlocks(*array);
+    }
+}
+
 // Looks for explicit instantiations of a given (nested) module name.
 struct NestedInstantiationFinder : public SyntaxVisitor<NestedInstantiationFinder> {
     std::string_view name;
@@ -1759,16 +1769,23 @@ void Scope::handleNestedDefinition(const ModuleDeclarationSyntax& syntax) const 
     }
 
     // The definition may also be explicitly instantiated somewhere that hasn't been
-    // elaborated yet, such as in a generate block or in a sibling nested module,
-    // so look through the syntax of the enclosing module to find out [23.4].
+    // elaborated yet [23.4]. In a generate block that counts only when the block is
+    // taken (SVMake probe round 102): one that isn't creates no instance.
+    elaborateTakenBlocks(*this);
+    if (def->getInstanceCount() > 0)
+        return;
+
+    // For a sibling nested module look through the syntax of the enclosing module.
     for (auto parent = syntax.parent; parent; parent = parent->parent) {
         if (parent->kind == SyntaxKind::ModuleDeclaration ||
             parent->kind == SyntaxKind::InterfaceDeclaration ||
             parent->kind == SyntaxKind::ProgramDeclaration) {
             NestedInstantiationFinder finder(def->name);
             for (auto member : parent->as<ModuleDeclarationSyntax>().members) {
-                if (member != &syntax)
+                if (member != &syntax && (member->kind == SyntaxKind::ModuleDeclaration ||
+                                          member->kind == SyntaxKind::HierarchyInstantiation)) {
                     member->visit(finder);
+                }
             }
 
             if (finder.found)

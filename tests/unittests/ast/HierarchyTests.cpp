@@ -4030,6 +4030,18 @@ module top2;
     module other; inner2 i(); endmodule
     module solo; int y; endmodule
 endmodule
+
+module top3;
+    module n1; int x; endmodule
+    module n2; int x; endmodule
+    module n3; int x; endmodule
+    module n4; int x; endmodule
+    if (0) begin : g1 n1 i(); end else begin : g2 n2 i(); end
+    for (genvar k = 0; k < 2; k++) begin : l
+        if (k == 1) begin : t n3 i(); end
+    end
+    for (genvar k = 0; k < 0; k++) begin : z n4 i(); end
+endmodule
 )");
 
     Compilation compilation;
@@ -4042,6 +4054,11 @@ endmodule
     CHECK(root.lookupName("top2.other.i.x"));
     CHECK(root.lookupName("top2.solo.y"));
     CHECK(!root.lookupName("top2.inner2"));
+    CHECK(root.lookupName("top3.n1.x"));
+    CHECK(!root.lookupName("top3.n2"));
+    CHECK(!root.lookupName("top3.n3"));
+    CHECK(root.lookupName("top3.l[1].t.i.x"));
+    CHECK(root.lookupName("top3.n4.x"));
 }
 
 TEST_CASE("Nested definitions with a parameter port list are implicitly instantiated") {
