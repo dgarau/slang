@@ -292,9 +292,15 @@ ConstantValue* LValue::resolveInternal(std::optional<ConstantRange>& range) {
                 }
                 else if constexpr (std::is_same_v<T, ArrayLookup>) {
                     auto& map = *target->map();
-                    auto [it, inserted] = map.try_emplace(std::move(arg.index),
-                                                          std::move(arg.defaultValue));
-
+                    auto it = map.find(arg.index);
+                    if (it == map.end()) {
+                        // A new entry starts as the map's own default if it has one, and
+                        // otherwise as the element type's default [7.8.7]. The path can be
+                        // resolved more than once, so copy instead of moving out of it.
+                        it = map.emplace(arg.index,
+                                         map.defaultValue ? map.defaultValue : arg.defaultValue)
+                                 .first;
+                    }
                     target = &it->second;
                 }
                 else {

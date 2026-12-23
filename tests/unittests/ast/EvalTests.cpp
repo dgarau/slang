@@ -959,6 +959,86 @@ endfunction
     NO_SESSION_ERRORS;
 }
 
+TEST_CASE("SVMake K-1723: a write inside a missing associative entry starts from the array's default") {
+    // IEEE 1800-2023 7.8.7: the entry is allocated "with its default or user-specified initial
+    // value before any reference to that element". Every value is derived by hand from that.
+    ScriptSession session;
+    session.eval("typedef struct { int k = 5; int j = 7; } s_t;");
+    session.eval("typedef int q_t[$];");
+    session.eval("typedef int m_t[int];");
+
+    int count = 0;
+    auto check = [&](const std::string& body, int expected) {
+        INFO(body);
+        auto name = "f" + std::to_string(count++);
+        session.eval("function automatic int " + name + "(); " + body + " endfunction");
+        CHECK(session.eval(name + "()").integer() == expected);
+    };
+
+    // A member, a part select, two keys, a queue method, an inner array.
+    check("s_t b[int] = '{default:'{k:1, j:1}}; b[2].j = 8; return b[2].k * 10 + b[2].j;", 18);
+    check("int b[int] = '{default:32'h11223344}; b[2][7:0] = 8'haa; return b[2];", 0x112233aa);
+    check("s_t b[int] = '{default:'{k:1, j:1}}; b[2].j = 8; b[3].j = 9; "
+          "return b[2].k * 10 + b[3].k;",
+          11);
+    check("q_t b[int] = '{default:'{7, 8}}; b[2].push_back(9); return b[2].size() * 10 + b[2][0];",
+          37);
+    check("m_t b[int] = '{default:'{default:3}}; b[2][5] = 8; return b[2][6];", 3);
+
+    // Explicit keys beside a default, a copied array, a compound assignment.
+    check("s_t b[int] = '{3:'{k:9, j:9}, default:'{k:1, j:1}}; b[2].j = 8; "
+          "return b.size() * 100 + b[2].k * 10 + b[3].k;",
+          219);
+    check("s_t b[int], c[int]; b = '{default:'{k:1, j:1}}; c = b; c[1].j = 3; "
+          "return c[1].k * 10 + b.size();",
+          10);
+    check("s_t b[int] = '{default:'{k:1, j:1}}; b[2].j += 4; return b[2].j * 10 + b[2].k;", 51);
+    check("int b[int] = '{default:1}; b[1]++; return b[1];", 2);
+
+    // The default itself is not changed and a read allocates nothing.
+    check("s_t b[int] = '{default:'{k:1, j:1}}; b[2].k = 8; return b[99].k;", 1);
+    check("int b[int] = '{default:4}; int x = b[7]; return b.size() * 10 + b.exists(7) + x;", 4);
+
+    // An array without a default still gives the struct's member defaults.
+    check("s_t b[int]; b[2].j = 8; return b[2].k;", 5);
+
+    // delete removes elements, not the default (7.9.2, 7.9.11).
+    check("int b[int] = '{default:4}; b[1] = 2; b.delete(1); return b[1] * 10 + b.size();", 40);
+    check("int b[int] = '{default:4}; b[1] = 2; b.delete(); return b[1] * 10 + b.size();", 40);
+    NO_SESSION_ERRORS;
+}
+
+TEST_CASE("SVMake K-1723: an associative lvalue that is resolved twice keeps its key") {
+    // A tagged union member is resolved for the tag check and again for the store. The first
+    // resolve allocates the entry; the second must find it under the same key, also when the
+    // key owns memory (a string).
+    auto tree = SyntaxTree::fromText(R"(
+module m;
+    typedef union tagged { int a; int b; } u_t;
+    localparam u_t D = tagged a 1;
+    function automatic int f();
+        u_t b[string] = '{default: D};
+        b["a key that is too long for a small string"].a = 6;
+        return b.size() * 100 + b["a key that is too long for a small string"].a;
+    endfunction
+    function automatic int g();
+        u_t b[int] = '{default: D};
+        b[4].a = 6;
+        return b.size() * 100 + b[4].a;
+    endfunction
+    localparam int F = f();
+    localparam int G = g();
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& root = compilation.getRoot();
+    CHECK(root.lookupName<ParameterSymbol>("m.F").getValue().integer() == 106);
+    CHECK(root.lookupName<ParameterSymbol>("m.G").getValue().integer() == 106);
+}
+
 TEST_CASE("Associative array default value is converted to the element type") {
     ScriptSession session;
     session.eval("byte a[int] = '{default: 8'd200};");
