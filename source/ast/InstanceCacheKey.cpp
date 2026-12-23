@@ -139,7 +139,9 @@ bool InstanceCacheKey::operator==(const InstanceCacheKey& other) const {
         else {
             auto& lt = lp->symbol.as<TypeParameterSymbol>().targetType.getType();
             auto& rt = rp->symbol.as<TypeParameterSymbol>().targetType.getType();
-            if (!typesMatch(lt, rt))
+            // Two virtual interfaces that differ only in a scalar against [0:0] keep a body
+            // each, so that a class specialized on them can tell them apart.
+            if (!typesMatch(lt, rt) || (strict && lt.differsInScalar(rt)))
                 return false;
         }
     }
