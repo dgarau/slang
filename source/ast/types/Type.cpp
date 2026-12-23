@@ -861,6 +861,47 @@ bool Type::implements(const Type& ifaceClass) const {
     return false;
 }
 
+bool Type::differsInScalar(const Type& rhs) const {
+    auto& l = getCanonicalType();
+    auto& r = rhs.getCanonicalType();
+    if (&l == &r)
+        return false;
+
+    if (l.isScalar() || r.isScalar())
+        return l.isScalar() != r.isScalar();
+
+    if (l.isArray() && r.isArray()) {
+        auto li = l.getAssociativeIndexType();
+        auto ri = r.getAssociativeIndexType();
+        return (li && ri && li->differsInScalar(*ri)) ||
+               l.getArrayElementType()->differsInScalar(*r.getArrayElementType());
+    }
+
+    auto paramDiffers = [](const Symbol& lp, const Symbol& rp) {
+        return lp.kind == SymbolKind::TypeParameter && rp.kind == SymbolKind::TypeParameter &&
+               lp.as<TypeParameterSymbol>().targetType.getType().differsInScalar(
+                   rp.as<TypeParameterSymbol>().targetType.getType());
+    };
+
+    if (l.isClass() && r.isClass()) {
+        auto lp = l.as<ClassType>().genericParameters;
+        auto rp = r.as<ClassType>().genericParameters;
+        for (size_t i = 0; i < std::min(lp.size(), rp.size()); i++) {
+            if (paramDiffers(*lp[i], *rp[i]))
+                return true;
+        }
+    }
+    else if (l.isVirtualInterface() && r.isVirtualInterface()) {
+        auto lp = l.as<VirtualInterfaceType>().iface.body.getParameters();
+        auto rp = r.as<VirtualInterfaceType>().iface.body.getParameters();
+        for (size_t i = 0; i < std::min(lp.size(), rp.size()); i++) {
+            if (paramDiffers(lp[i]->symbol, rp[i]->symbol))
+                return true;
+        }
+    }
+    return false;
+}
+
 bool Type::isMatchingAcrossElaborations(const Type& rhs) const {
     return isMatchingAcrossElaborations(rhs, ElaborationRoots{});
 }

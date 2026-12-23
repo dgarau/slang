@@ -296,6 +296,13 @@ public:
     /// same names and types in the same order.
     bool isIdenticalStructUnion(const Type& rhs) const;
 
+    /// Determines whether this type and one that matches it differ in a scalar against
+    /// a vector with the range [0:0], at any depth of element types and type arguments.
+    /// The standard doesn't say whether those two match: 6.22.1 (e) speaks of predefined
+    /// widths only. isMatching lets them match, but the tools make two classes of C#(bit)
+    /// and C#(bit[0:0]), each with its own static members, and so do we.
+    bool differsInScalar(const Type& rhs) const;
+
     /// Determines whether the given type matches this one, also allowing for the
     /// two types to be copies of the same declaration made by different elaborations
     /// of the same parent: specializations of the same generic class, or bodies of

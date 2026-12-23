@@ -7163,6 +7163,8 @@ class D #(type T = int);
 endclass
 class C #(type T = int);
 endclass
+interface I #(type T = int);
+endinterface
 
 typedef bit sc;
 typedef bit qs[$];
@@ -7186,6 +7188,11 @@ module top;
     C#(D#(sc)) e3;
     C#(int unsigned) f1;
     C#(bit[31:0]) f2;
+    C#(virtual I#(bit)) g1;
+    C#(virtual I#(bit[0:0])) g2;
+    C#(virtual I#(sc)) g3;
+    C#(virtual I#(int unsigned)) h1;
+    C#(virtual I#(bit[31:0])) h2;
 endmodule
 )");
 
@@ -7211,4 +7218,7 @@ endmodule
     CHECK(!same("e1", "e2"));
     CHECK(same("e1", "e3"));
     CHECK(same("f1", "f2"));
+    CHECK(!same("g1", "g2"));
+    CHECK(same("g1", "g3"));
+    CHECK(same("h1", "h2"));
 }

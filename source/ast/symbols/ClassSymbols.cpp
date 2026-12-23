@@ -1333,41 +1333,6 @@ void GenericClassDefSymbol::serializeTo(ASTSerializer& serializer) const {
 
 namespace detail {
 
-// The standard doesn't say whether a scalar matches a vector with the range [0:0]: 6.22.1 (e)
-// speaks of predefined widths only. Type::isMatching lets them match, but the tools make two
-// classes of C#(bit) and C#(bit[0:0]), each with its own static members, and so do we, at any
-// depth of the type argument. The two types must already be known to match.
-static bool differInScalar(const Type& left, const Type& right) {
-    auto& l = left.getCanonicalType();
-    auto& r = right.getCanonicalType();
-    if (&l == &r)
-        return false;
-
-    if (l.isScalar() || r.isScalar())
-        return l.isScalar() != r.isScalar();
-
-    if (l.isArray() && r.isArray()) {
-        auto li = l.getAssociativeIndexType();
-        auto ri = r.getAssociativeIndexType();
-        return (li && ri && differInScalar(*li, *ri)) ||
-               differInScalar(*l.getArrayElementType(), *r.getArrayElementType());
-    }
-
-    if (l.isClass() && r.isClass()) {
-        auto lp = l.as<ClassType>().genericParameters;
-        auto rp = r.as<ClassType>().genericParameters;
-        for (size_t i = 0; i < std::min(lp.size(), rp.size()); i++) {
-            if (lp[i]->kind == SymbolKind::TypeParameter &&
-                rp[i]->kind == SymbolKind::TypeParameter &&
-                differInScalar(lp[i]->as<TypeParameterSymbol>().targetType.getType(),
-                               rp[i]->as<TypeParameterSymbol>().targetType.getType())) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 ClassSpecializationKey::ClassSpecializationKey(std::span<const ConstantValue* const> paramValues,
                                                std::span<const TypeParam> paramTypes,
                                                std::span<const TypeParam> typeParams) :
@@ -1433,7 +1398,7 @@ bool ClassSpecializationKey::operator==(const ClassSpecializationKey& other) con
         const Type* l = lit->type;
         const Type* r = rit->type;
         if (l && r) {
-            if (!l->isMatching(*r) || differInScalar(*l, *r))
+            if (!l->isMatching(*r) || l->differsInScalar(*r))
                 return false;
         }
         else {
