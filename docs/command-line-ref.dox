@@ -614,6 +614,7 @@ but some tools allow it anyway so this flag can be used for compatibility purpos
 
 Allow all integral types to convert implicitly to and from enum types in assignments. SystemVerilog doesn't
 permit this, but some tools allow it anyway so this flag can be used for compatibility purposes.
+The increment and decrement operators are allowed on enum operands as well.
 
 `--relax-string-conversions`
 

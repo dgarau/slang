@@ -345,7 +345,8 @@ void Driver::addStandardArgs() {
     addCompFlag(CompilationFlags::AllowUseBeforeDeclare, "--allow-use-before-declare",
                 "Don't issue an error for use of names before their declarations");
     addCompFlag(CompilationFlags::RelaxEnumConversions, "--relax-enum-conversions",
-                "Allow all integral types to convert implicitly to enum types");
+                "Allow all integral types to convert implicitly to enum types, and "
+                "increment and decrement operators on enums");
     addCompFlag(CompilationFlags::RelaxStringConversions, "--relax-string-conversions",
                 "Allow string types to convert implicitly to integral types");
     addCompFlag(CompilationFlags::AllowHierarchicalConst, "--allow-hierarchical-const",

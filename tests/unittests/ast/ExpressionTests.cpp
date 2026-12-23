@@ -5989,3 +5989,89 @@ endmodule
     CHECK(diags[6].code == diag::BadSetMembershipType);
     CHECK(diags[7].code == diag::BadSetMembershipType);
 }
+
+TEST_CASE("Increment and decrement of enums with relaxed enum conversions") {
+    auto tree = SyntaxTree::fromText(R"(
+module m;
+    typedef enum bit [1:0] {A, B, C} two_t;
+    typedef enum logic [2:0] {X = 3, Y = 7} four_t;
+
+    function automatic int f(int mode);
+        two_t x = C;
+        four_t y = Y;
+        case (mode)
+            0: begin ++x; return int'(x); end
+            1: begin x++; x++; return int'(x); end
+            2: begin y++; y--; --y; return int'(y); end
+            3: return int'(x++) * 10 + int'(x);
+            default: return int'(--x) * 10 + int'(x);
+        endcase
+    endfunction
+    localparam int P0 = f(0);
+    localparam int P1 = f(1);
+    localparam int P2 = f(2);
+    localparam int P3 = f(3);
+    localparam int P4 = f(4);
+
+    two_t v;
+    initial begin
+        for (v = A; v != C; v++) begin end
+        v += 1;
+    end
+endmodule
+)");
+
+    {
+        CompilationOptions options;
+        options.flags |= CompilationFlags::RelaxEnumConversions;
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+        NO_COMPILATION_ERRORS;
+
+        auto value = [&](std::string_view name) {
+            return compilation.getRoot()
+                .lookupName<ParameterSymbol>("m." + std::string(name))
+                .getValue()
+                .integer();
+        };
+        CHECK(value("P0") == 3);
+        CHECK(value("P1") == 0);
+        CHECK(value("P2") == 6);
+        CHECK(value("P3") == 23);
+        CHECK(value("P4") == 11);
+    }
+    {
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+
+        size_t bad = 0;
+        for (auto& diag : compilation.getAllDiagnostics())
+            bad += diag.code == diag::BadUnaryExpression;
+        CHECK(bad == 9);
+    }
+}
+
+TEST_CASE("Relaxed enum conversions don't allow increments of other types") {
+    auto tree = SyntaxTree::fromText(R"(
+module m;
+    string s;
+    struct { int a; } u;
+    chandle h;
+    initial begin
+        s++;
+        --u;
+        h--;
+    end
+endmodule
+)");
+
+    CompilationOptions options;
+    options.flags |= CompilationFlags::RelaxEnumConversions;
+    Compilation compilation(options);
+    compilation.addSyntaxTree(tree);
+
+    auto& diags = compilation.getAllDiagnostics();
+    REQUIRE(diags.size() == 3);
+    for (auto& diag : diags)
+        CHECK(diag.code == diag::BadUnaryExpression);
+}
