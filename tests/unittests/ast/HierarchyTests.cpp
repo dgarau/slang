@@ -4591,3 +4591,72 @@ endmodule
     CHECK(value("top.w[1].Q") == 0);
     CHECK(root.lookupName("top.v.c"));
 }
+
+TEST_CASE("SVMake K-4400: a defparam or bind below an instance with a bare parameter value") {
+    auto tree = SyntaxTree::fromText(R"(
+primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable endprimitive
+module s; parameter P = 0; endmodule
+module chk; endmodule
+
+module viaDefparam #(parameter Q = 0)(); s sub(); defparam sub.P = 3; endmodule
+module viaBind #(parameter Q = 0)(); s sub(); bind sub chk c(); endmodule
+
+// The defparam is in a module that instantiates itself; it ends at Q = 0.
+module rec #(parameter Q = 0)();
+    if (Q > 0) begin : g
+        rec #(Q - 1) d();
+    end
+    s sub();
+    defparam sub.P = Q + 10;
+endmodule
+
+module top;
+    wire a, b, c;
+    and #1 (a, b, c);
+    inv #1 z(a, b);
+    viaDefparam #1 u();
+    if (1) begin : gen
+        viaBind #1 v();
+    end
+    rec #2 r1(), r2();
+endmodule
+)");
+    CompilationOptions options;
+    options.flags |= CompilationFlags::AllowBareValParamAssignment;
+    Compilation compilation(options);
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& root = compilation.getRoot();
+    auto value = [&](std::string_view name) {
+        INFO(name);
+        REQUIRE(root.lookupName(name));
+        return root.lookupName<ParameterSymbol>(name).getValue().integer();
+    };
+    CHECK(value("top.u.Q") == 1);
+    CHECK(value("top.u.sub.P") == 3);
+    CHECK(root.lookupName("top.gen.v.sub.c"));
+    CHECK(value("top.r1.sub.P") == 12);
+    CHECK(value("top.r2.sub.P") == 12);
+    CHECK(value("top.r1.g.d.sub.P") == 11);
+    CHECK(value("top.r1.g.d.g.d.sub.P") == 10);
+}
+
+TEST_CASE("SVMake K-4400: only an instance with a bare value reaches the defparam, one level each") {
+    // Every step from the top is written with a bare value.
+    auto tree = SyntaxTree::fromText(R"(
+module s; parameter P = 0; endmodule
+module inner #(parameter Q = 0)(); s sub(); defparam sub.P = 5; endmodule
+module middle #(parameter Q = 0)(); inner #1 i(); endmodule
+module top;
+    middle #1 m();
+endmodule
+)");
+    CompilationOptions options;
+    options.flags |= CompilationFlags::AllowBareValParamAssignment;
+    Compilation compilation(options);
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+    CHECK(compilation.getRoot().lookupName<ParameterSymbol>("top.m.i.sub.P").getValue().integer() ==
+          5);
+}
