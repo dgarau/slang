@@ -128,6 +128,14 @@ private:
                     info.instanceNames.push_back(name);
                 break;
             }
+            case SyntaxKind::PrimitiveInstantiation: {
+                // `m #1 u();` instantiates the module `m` with AllowBareValParamAssignment.
+                // The name of a gate or a UDP finds no module and adds nothing.
+                auto name = node.as<PrimitiveInstantiationSyntax>().type.valueText();
+                if (!name.empty())
+                    info.instanceNames.push_back(name);
+                break;
+            }
             case SyntaxKind::IfGenerate: {
                 auto& ifGen = node.as<IfGenerateSyntax>();
                 scanMembers(*ifGen.block, info);
