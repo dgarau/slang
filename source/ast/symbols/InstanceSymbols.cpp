@@ -827,7 +827,9 @@ void InstanceSymbol::fromFixupSyntax(Compilation& comp, const DefinitionSymbol& 
         loc = loc + decl->name.rawText().length();
         context.addDiag(diag::InstanceMissingParens, loc) << definition.getKindString();
 
-        auto instName = comp.emplace<InstanceNameSyntax>(decl->name, decl->dimensions);
+        // Assigned after construction so that the shared tree's nodes keep their parent.
+        auto instName = comp.emplace<InstanceNameSyntax>(decl->name, nullptr);
+        instName->dimensions = decl->dimensions;
         auto instance = comp.emplace<HierarchicalInstanceSyntax>(
             instName, missing(TokenKind::OpenParenthesis, loc), nullptr,
             missing(TokenKind::CloseParenthesis, loc));
@@ -2001,7 +2003,7 @@ void PrimitiveInstanceSymbol::fromSyntax(const PrimitiveInstantiationSyntax& syn
                 auto& delayVal = *delaySyntax.delayValue;
 
                 SmallVector<TokenOrSyntax> parameters;
-                parameters.push_back(comp.emplace<OrderedParamAssignmentSyntax>(delayVal));
+                parameters.push_back(comp.emplace<OrderedParamAssignmentSyntax>(*deepClone(delayVal, comp)));
 
                 auto missing = [&](TokenKind tk, SourceLocation loc) {
                     return Token::createMissing(comp, tk, loc);
@@ -2013,22 +2015,23 @@ void PrimitiveInstanceSymbol::fromSyntax(const PrimitiveInstantiationSyntax& syn
                     SeparatedSyntaxList<ParamAssignmentSyntax>(comp, parameters),
                     missing(TokenKind::CloseParenthesis, delayVal.getLastToken().location()));
 
-                // Rebuild the instance list. The const_casts are fine because
-                // we're going to immediately treat them as const again below.
-                SmallVector<TokenOrSyntax> instanceBuf;
+                // The syntax tree can be shared with other compilations, so its nodes must keep
+                // their parents: the lists are assigned after construction, because the
+                // constructor makes every child it is given its own. The instances have to be
+                // the original nodes, since defparams and binds find them by address.
+                auto instantiation = comp.emplace<HierarchyInstantiationSyntax>(
+                    nullptr, syntax.type, pvas, nullptr, syntax.semi);
+                instantiation->attributes = syntax.attributes;
                 if (specificInstance) {
+                    SmallVector<TokenOrSyntax> instanceBuf;
                     instanceBuf.push_back(
                         const_cast<HierarchicalInstanceSyntax*>(specificInstance));
+                    instantiation->instances = SeparatedSyntaxList<HierarchicalInstanceSyntax>(
+                        comp, instanceBuf);
                 }
                 else {
-                    for (auto inst : syntax.instances)
-                        instanceBuf.push_back(const_cast<HierarchicalInstanceSyntax*>(inst));
+                    instantiation->instances = syntax.instances;
                 }
-
-                auto instantiation = comp.emplace<HierarchyInstantiationSyntax>(
-                    syntax.attributes, syntax.type, pvas,
-                    SeparatedSyntaxList<HierarchicalInstanceSyntax>(comp, instanceBuf),
-                    syntax.semi);
                 InstanceSymbol::fromSyntax(comp, *instantiation, context, results, implicitNets);
                 return;
             }
