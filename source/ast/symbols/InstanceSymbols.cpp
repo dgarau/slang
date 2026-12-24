@@ -914,10 +914,7 @@ void InstanceSymbol::resolvePortConnections() const {
     if (connectionMap)
         return;
 
-    auto scope = getParentScope();
-    SLANG_ASSERT(scope);
-
-    auto& comp = scope->getCompilation();
+    auto& comp = body.getCompilation();
     connectionMap = comp.allocPointerMap();
 
     auto syntax = getSyntax();
@@ -927,8 +924,13 @@ void InstanceSymbol::resolvePortConnections() const {
         // to connect them to.
         if (isTopLevel() && comp.hasFlag(CompilationFlags::AllowTopLevelIfacePorts))
             connectDefaultIfacePorts();
+
+        // An instance made by createDefault is in no scope and connects nothing. It is still
+        // asked for connections, for example by an extern interface method in its body.
         return;
     }
+
+    SLANG_ASSERT(getParentScope());
 
     SmallVector<const PortConnection*> conns;
     PortConnection::makeConnections(*this, portList,
