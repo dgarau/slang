@@ -1247,3 +1247,68 @@ endmodule
     DiagnosticEngine engine(sm);
     CHECK(engine.findFromOptionName("deferred-event-call").size() == 1);
 }
+
+// svmake makes an instance of every definition, in no scope, so that its body is elaborated. The
+// extern interface methods in such a body ask it for the connection of an interface port.
+TEST_CASE("SVMake K-4415: an extern interface method in an instance without a scope") {
+    auto check = [](std::string_view text, bool instantiated = false) {
+        INFO(text);
+        std::string source = R"(
+interface I;
+    logic data;
+    extern task t();
+    extern forkjoin task fj();
+    extern function int f(int a);
+    modport m(input data, export task t());
+endinterface
+)";
+        source += text;
+        if (!instantiated)
+            source += "\nmodule top; endmodule\n";
+        auto tree = SyntaxTree::fromText(source);
+
+        // As svmake does: the top is named, so what nothing instantiates is no top by itself.
+        CompilationOptions options;
+        options.topModules.emplace("top");
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+        compilation.getRoot();
+        for (auto symbol : compilation.getDefinitions()) {
+            if (auto def = symbol->as_if<DefinitionSymbol>()) {
+                auto& inst = InstanceSymbol::createDefault(compilation, *def);
+                CHECK(inst.getPortConnections().empty());
+            }
+        }
+
+        if (instantiated) {
+            auto& diags = compilation.getAllDiagnostics();
+            REQUIRE(diags.size() == 1);
+            CHECK(diags[0].code == diag::UnknownMember);
+        }
+        else {
+            // An interface that nothing instantiates is asked for its implementations all the same.
+            for (auto& diag : compilation.getAllDiagnostics().filter(DefaultIgnoreWarnings))
+                CHECK(diag.code == diag::MissingExternImpl);
+        }
+    };
+
+    check("module m(I b); task b.t(); b.data = 1; endtask endmodule");
+    check("module m(I b); function int b.f(int a); return a; endfunction endmodule");
+    check("module m(I.m b); task b.t(); endtask endmodule");
+    check("module m(interface b); task b.t(); endtask endmodule");
+    check("module m(b); I b; task b.t(); endtask endmodule");
+    check("module m(I b[2]); task b.t(); endtask endmodule");
+    check("module m(I b); task b.fj(); endtask endmodule");
+    check("interface J(I b); task b.t(); endtask endinterface");
+    check("program p(I b); task b.t(); endtask endprogram");
+    check("module c(I x); task x.t(); endtask endmodule\nmodule m(I b); c u(.x(b)); endmodule");
+    check("module c(I x); task x.t(); endtask endmodule\nmodule m(I b); c u[2](.x(b)); endmodule");
+
+    // The method is looked up through the port's connection, so a wrong name is reported only where
+    // the module is instantiated, although the type of `b` is known here.
+    check("module m(I b); task b.zz(); endtask endmodule");
+    check("module m(I b); task b.zz(); endtask endmodule\n"
+          "module top; I i(); m u(.b(i)); task i.t(); endtask task i.fj(); endtask "
+          "function int i.f(int a); return a; endfunction endmodule",
+          true);
+}
