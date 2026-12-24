@@ -2337,3 +2337,25 @@ endmodule
     CHECK(resolved[1] == "b[1][2].sub.s");
     CHECK(resolved[2] == "c.x");
 }
+
+// SVMake K-4389: the array of default instances made for a top-level interface-port array has the
+// port's syntax, which the lookup of a bind target below one of its elements goes by.
+TEST_CASE("SVMake K-4389: bind below an element of a top-level interface port array") {
+    auto tree = SyntaxTree::fromText(R"(
+interface leafi; parameter W = 1; endinterface
+interface intf; leafi sub(); endinterface
+module top(intf a[2]);
+    bind a[0].sub leafi x();
+endmodule
+)");
+    CompilationOptions options;
+    options.flags |= CompilationFlags::AllowTopLevelIfacePorts;
+    Compilation compilation(options);
+    compilation.addSyntaxTree(tree);
+    compilation.getAllDiagnostics();
+
+    auto conn = compilation.getRoot().lookupName<InterfacePortSymbol>("top.a").getConnection();
+    REQUIRE(conn.first);
+    CHECK(conn.first->kind == SymbolKind::InstanceArray);
+    CHECK(conn.first->getSyntax() != nullptr);
+}

@@ -1214,6 +1214,8 @@ static Symbol* recurseDefaultIfaceInst(Compilation& comp, const InterfacePortSym
 
     auto result = comp.emplace<InstanceArraySymbol>(comp, port.name, port.location,
                                                     elements.copy(comp), range);
+    if (auto syntax = port.getSyntax())
+        result->setSyntax(*syntax);
     for (auto element : elements)
         result->addMember(*element);
 
