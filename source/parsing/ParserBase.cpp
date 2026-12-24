@@ -41,7 +41,7 @@ Diagnostic& ParserBase::addDiag(DiagCode code, SourceLocation location) {
     if (peek(TokenKind::EndOfFile) && peek().location() == location) {
         Token last = getLastConsumed();
         if (last)
-            location = last.location() + last.rawText().size();
+            location = last.endLocation();
     }
 
     return getDiagnostics().add(code, location);
@@ -109,7 +109,8 @@ Token ParserBase::expect(TokenKind kind) {
             addDiag(diag::TypoKeyword, ident.range()) << identText << kwText;
             skipToken({});
 
-            auto result = Token::createMissing(alloc, kind, ident.location());
+            // The word is kept as skipped text, so the missing token goes after it.
+            auto result = Token::createMissing(alloc, kind, ident.endLocation());
             prependSkippedTokens(result);
             return result;
         }
@@ -217,7 +218,7 @@ Token ParserBase::getLastConsumed() const {
 
 SourceLocation ParserBase::getLastLocation() {
     if (window.lastConsumed)
-        return window.lastConsumed.location() + window.lastConsumed.rawText().length();
+        return window.lastConsumed.endLocation();
 
     return peek().location();
 }

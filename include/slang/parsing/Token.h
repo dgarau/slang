@@ -280,6 +280,11 @@ public:
     /// Gets the original lexeme that led to the creation of this token.
     std::string_view rawText() const;
 
+    /// Gets the location just past the end of the token in the source.
+    /// A missing token has no text there, whatever @a rawText says for its kind,
+    /// so it ends where it starts.
+    SourceLocation endLocation() const;
+
     /// Prints the token (including all of its trivia) to a string.
     std::string toString() const;
 

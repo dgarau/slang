@@ -1599,7 +1599,7 @@ AssertionExpr& ClockingAssertionExpr::fromSyntax(const ClockingPropertyExprSynta
 
     if (!syntax.expr) {
         auto last = syntax.getLastToken();
-        context.addDiag(diag::ExpectedExpression, last.location() + last.rawText().length());
+        context.addDiag(diag::ExpectedExpression, last.endLocation());
         return badExpr(comp, nullptr);
     }
 

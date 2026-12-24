@@ -470,7 +470,11 @@ std::string_view Token::rawText() const {
 }
 
 SourceRange Token::range() const {
-    return SourceRange(location(), location() + rawText().length());
+    return SourceRange(location(), endLocation());
+}
+
+SourceLocation Token::endLocation() const {
+    return missing ? location() : location() + rawText().length();
 }
 
 SourceLocation Token::location() const {
@@ -768,10 +772,8 @@ Token Token::createExpected(BumpAllocator& alloc, Diagnostics& diagnostics, Toke
     SourceLocation location;
     if (!lastConsumed)
         location = actual.location();
-    else {
-        location = lastConsumed.location();
-        location = location + lastConsumed.rawText().length();
-    }
+    else
+        location = lastConsumed.endLocation();
 
     // If there is already a diagnostic issued for this location, don't report this
     // one as well since it will just lead to lots of spam and the first error is
