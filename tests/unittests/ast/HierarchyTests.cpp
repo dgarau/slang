@@ -11,6 +11,7 @@
 #include "slang/ast/symbols/ParameterSymbols.h"
 #include "slang/syntax/AllSyntax.h"
 #include "slang/text/SourceManager.h"
+#include <map>
 
 // Walks up from a generate block to the enclosing if/case/loop-generate node.
 // Needed because if-else and case arms sit under an intermediate
@@ -4202,4 +4203,314 @@ bind w chk c4();
     // module, so every instance of it gets the bind.
     CHECK(root.lookupName("w.c4"));
     CHECK(root.lookupName("top.w1.c4"));
+}
+
+namespace {
+
+// Walks a tree the way a tool does after elaboration, bodies that share another's included, and
+// fails instead of running on when the tree doesn't end.
+struct TreeWalker : public ASTVisitor<TreeWalker, VisitFlags::Symbols> {
+    size_t instances = 0;
+    size_t recursive = 0;
+    size_t unknown = 0;
+    uint32_t depth = 0;
+    std::map<std::string, size_t> byDefinition;
+
+    void count() {
+        if (++instances > 10000)
+            throw std::runtime_error("the instance tree doesn't end");
+    }
+
+    void handle(const InstanceSymbol& symbol) {
+        count();
+        depth = std::max(depth, symbol.instanceDepth);
+        byDefinition[std::string(symbol.getDefinition().name)]++;
+        visitDefault(symbol);
+    }
+    void handle(const CheckerInstanceSymbol& symbol) {
+        count();
+        visitDefault(symbol);
+    }
+    void handle(const UninstantiatedDefSymbol& symbol) {
+        symbol.isRecursive() ? recursive++ : unknown++;
+    }
+};
+
+CompilationOptions hierarchyOptions(bool caching) {
+    CompilationOptions options;
+    options.topModules.emplace("top");
+    if (!caching)
+        options.flags |= CompilationFlags::DisableInstanceCaching;
+    return options;
+}
+
+struct EndlessShape {
+    std::string_view name;
+    std::string_view text;
+    // What ends the elaboration when instance bodies are shared (interfaces never share
+    // theirs); without that it's always the depth limit.
+    DiagCode cached;
+    // slang doesn't find the name of a checker in the invalid one it makes at the limit, which
+    // is one more error.
+    size_t errors = 1;
+};
+
+const EndlessShape EndlessShapes[] = {
+    {"two children", "module mid; mid a(); mid b(); endmodule module top; mid m(); endmodule",
+     diag::InfinitelyRecursiveHierarchy},
+    {"through another module",
+     "module a; b x(); b y(); endmodule module b; a z(); endmodule module top; a u(); endmodule",
+     diag::InfinitelyRecursiveHierarchy},
+    {"instance array", "module mid; mid a[4](); endmodule module top; mid m(); endmodule",
+     diag::InfinitelyRecursiveHierarchy},
+    {"generate loop",
+     "module mid; for (genvar i = 0; i < 3; i++) begin : g mid a(); end endmodule "
+     "module top; mid m(); endmodule",
+     diag::InfinitelyRecursiveHierarchy},
+    {"interface", "interface I; I a(); I b(); endinterface module top; I i(); endmodule",
+     diag::MaxInstanceDepthExceeded},
+    {"top level", "module top; top a(); top b(); endmodule", diag::InfinitelyRecursiveHierarchy},
+    {"growing parameter",
+     "module mid #(parameter N = 1)(); mid #(N + 1) a(); mid #(N + 2) b(); endmodule "
+     "module top; mid m(); endmodule",
+     diag::MaxInstanceDepthExceeded},
+    {"defparam",
+     "module mid; parameter N = 1; mid a(); mid b(); endmodule "
+     "module top; mid m(); defparam m.a.N = 3; endmodule",
+     diag::InfinitelyRecursiveHierarchy},
+    {"checker", "checker c; c a(); c b(); endchecker module top; c i(); endmodule",
+     diag::MaxInstanceDepthExceeded, 2},
+};
+
+} // namespace
+
+TEST_CASE("SVMake K-3536: the tree of an endless hierarchy ends once it has been reported") {
+    for (auto& shape : EndlessShapes) {
+        for (bool caching : {true, false}) {
+            INFO(shape.name << (caching ? ", shared bodies" : ", own bodies"));
+
+            auto tree = SyntaxTree::fromText(shape.text);
+            Compilation compilation(hierarchyOptions(caching));
+            compilation.addSyntaxTree(tree);
+
+            auto& diags = compilation.getAllDiagnostics();
+            REQUIRE(diags.size() == shape.errors);
+            CHECK(diags[0].code == (caching ? shape.cached : diag::MaxInstanceDepthExceeded));
+            CHECK(compilation.hasFatalErrors());
+
+            TreeWalker walker;
+            compilation.getRoot().visit(walker);
+            CHECK(walker.recursive > 0);
+            if (shape.errors == 1)
+                CHECK(walker.unknown == 0);
+
+            // The walk builds nothing below the place the error names.
+            if (diags[0].code == diag::InfinitelyRecursiveHierarchy)
+                CHECK(walker.depth <= 5);
+        }
+    }
+}
+
+TEST_CASE("SVMake K-3536: the tree of an endless hierarchy ends without an elaboration") {
+    for (auto& shape : EndlessShapes) {
+        for (bool caching : {true, false}) {
+            INFO(shape.name << (caching ? ", shared bodies" : ", own bodies"));
+
+            auto tree = SyntaxTree::fromText(shape.text);
+            Compilation compilation(hierarchyOptions(caching));
+            compilation.addSyntaxTree(tree);
+
+            TreeWalker walker;
+            compilation.getRoot().visit(walker);
+            CHECK(walker.recursive > 0);
+            if (shape.errors == 1)
+                CHECK(walker.unknown == 0);
+
+            // The walk itself went to the limit, one level past the instance an elaboration
+            // names, which is another place if the module goes through a second one.
+            size_t depthErrors = 0;
+            for (auto& diag : compilation.getAllDiagnostics())
+                depthErrors += diag.code == diag::MaxInstanceDepthExceeded;
+            CHECK(depthErrors >= 1);
+            CHECK(depthErrors <= 2);
+            CHECK(compilation.hasFatalErrors());
+        }
+    }
+}
+
+// The defparam makes the resolver walk `mid` before anything is elaborated, and it is the resolver
+// that finds the hierarchy endless, in a tree of its own.
+TEST_CASE("SVMake K-3536: an endless hierarchy the defparam resolver reports isn't built") {
+    auto tree = SyntaxTree::fromText(R"(
+module mid; parameter N = 1; mid a(); mid b(); defparam a.N = 3; endmodule
+module top; mid m(); endmodule
+)");
+    for (bool caching : {true, false}) {
+        Compilation compilation(hierarchyOptions(caching));
+        compilation.addSyntaxTree(tree);
+
+        auto& diags = compilation.getAllDiagnostics();
+        REQUIRE(diags.size() == 1);
+        CHECK(diags[0].code == diag::MaxInstanceDepthExceeded);
+
+        // The top and `m`, and nothing beneath it.
+        TreeWalker walker;
+        compilation.getRoot().visit(walker);
+        CHECK(walker.instances == 2);
+        CHECK(walker.recursive == 2);
+    }
+}
+
+TEST_CASE("SVMake K-3536: an elaboration the error limit stopped leaves a tree that ends") {
+    auto tree = SyntaxTree::fromText(R"(
+module bad;
+    assign n1.a = 1;
+    assign n2.a = 1;
+    assign n3.a = 1;
+endmodule
+module mid; mid a(); mid b(); endmodule
+module top; bad x(); mid m(); endmodule
+)");
+    for (bool caching : {true, false}) {
+        auto options = hierarchyOptions(caching);
+        options.errorLimit = 2;
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+        for (auto& diag : compilation.getAllDiagnostics()) {
+            CHECK(diag.code != diag::InfinitelyRecursiveHierarchy);
+            CHECK(diag.code != diag::MaxInstanceDepthExceeded);
+        }
+
+        TreeWalker walker;
+        compilation.getRoot().visit(walker);
+        CHECK(walker.recursive > 0);
+    }
+}
+
+TEST_CASE("SVMake K-3536: recursion that ends is built whole") {
+    struct Legal {
+        std::string_view name;
+        std::string_view text;
+        size_t instances;
+        // slang's key for sharing bodies doesn't cover these (K-4395 to K-4397), so only
+        // the compilation that shares none can be held to them.
+        bool caching = true;
+    };
+    const Legal shapes[] = {
+        // (3^5 - 1) / 2 of them, and the top.
+        {"three children",
+         "module r #(parameter N = 4)(); "
+         "if (N > 0) begin : g r #(N - 1) a(); r #(N - 1) b(); r #(N - 1) c(); end endmodule "
+         "module top; r t(); endmodule",
+         122},
+        // 63 modules, 32 interfaces (one per module that isn't a leaf, and top's), and the top.
+        {"stopped by an interface port",
+         "interface I #(parameter int N = 0); endinterface "
+         "module r(I p); if (p.N > 0) begin : g I #(p.N - 1) q(); r a(q); r b(q); end endmodule "
+         "module top; I #(5) i(); r t(i); endmodule",
+         96},
+        // 2^4 per tree, 4 trees, and the top.
+        {"loop",
+         "module r #(parameter N = 4)(); "
+         "for (genvar i = 0; i < N; i++) begin : g r #(i) a(); end endmodule "
+         "module top; r t(); r t2[3](); endmodule",
+         65},
+        // c1, c2, a `sub` in each, and the top.
+        {"class type parameter",
+         "module sub #(type T = int); initial begin T k; k = new; k.m(); end endmodule "
+         "module cmod; class K; function void m(); endfunction endclass sub #(.T(K)) u(); "
+         "endmodule module top; cmod c1(); cmod c2(); endmodule",
+         5},
+        // Two arrays of two interfaces, two `r`, and the top.
+        {"stopped by an element of an interface array",
+         "interface I #(parameter int W = 0); logic v; endinterface "
+         "module r(I p[2]); if (p[1].W == 5) begin : g I loc[2](); r u(loc); end endmodule "
+         "module top; I arr[2](); defparam arr[1].W = 5; r t(arr); endmodule",
+         7, false},
+        // Two `r` and the top.
+        {"stopped by a type's identity",
+         "package pk; typedef struct packed { logic [3:0] a; } s_t; endpackage "
+         "module r #(parameter type T = pk::s_t)(); "
+         "typedef struct packed { logic [3:0] a; } loc_t; "
+         "if (type(T) == type(pk::s_t)) begin : g r #(loc_t) u(); end endmodule "
+         "module top; r t(); endmodule",
+         3, false},
+        // D = 0 to 3, each with a `w`, an `I` and an `r`, and the top.
+        {"stopped by a name above an interface",
+         "interface I; localparam int W = w.D; logic v; endinterface "
+         "module r(I p); if (p.W < 3) begin : g w #(p.W + 1) u(); end endmodule "
+         "module w #(parameter int D = 0)(); I i(); r t(i); endmodule "
+         "module top; w #(0) t(); endmodule",
+         13, false},
+    };
+
+    for (auto& shape : shapes) {
+        for (bool caching : {true, false}) {
+            if (caching && !shape.caching)
+                continue;
+
+            INFO(shape.name << (caching ? ", shared bodies" : ", own bodies"));
+            auto tree = SyntaxTree::fromText(shape.text);
+            auto options = hierarchyOptions(caching);
+            options.flags |= CompilationFlags::AllowHierarchicalConst;
+            Compilation compilation(options);
+            compilation.addSyntaxTree(tree);
+            NO_COMPILATION_ERRORS;
+
+            TreeWalker walker;
+            compilation.getRoot().visit(walker);
+            CHECK(walker.instances == shape.instances);
+            CHECK(walker.recursive == 0);
+        }
+    }
+}
+
+// Only the definitions that repeat on the path are cut, and only beneath themselves. `wrap` is on the
+// endless path once, and its own recursion under o2 ends; `mid` is still made in o3, once.
+TEST_CASE("SVMake K-3536: a legal tree beside an endless one stays whole") {
+    auto tree = SyntaxTree::fromText(R"(
+module mid; mid a(); mid b(); endmodule
+module wrap #(parameter B = 0, parameter N = 3)();
+    if (B) begin : e mid m(); end
+    else if (N > 0) begin : l wrap #(0, N - 1) a(); wrap #(0, N - 1) b(); end
+endmodule
+module outer #(parameter B = 0)(); wrap #(B) w(); endmodule
+module top; outer #(1) o1(); outer #(0) o2(); outer #(1) o3(); endmodule
+)");
+    for (bool caching : {true, false}) {
+        Compilation compilation(hierarchyOptions(caching));
+        compilation.addSyntaxTree(tree);
+        CHECK(compilation.getAllDiagnostics().size() == 1);
+        CHECK(compilation.hasFatalErrors());
+
+        // 2^4 - 1 under o2, and one each under o1 and o3.
+        TreeWalker walker;
+        compilation.getRoot().visit(walker);
+        CHECK(walker.byDefinition["outer"] == 3);
+        CHECK(walker.byDefinition["wrap"] == 17);
+        CHECK(walker.recursive > 0);
+        CHECK(compilation.getRoot().lookupName("top.o1.w.e.m"));
+
+        auto m = compilation.getRoot().lookupName("top.o3.w.e.m");
+        REQUIRE(m);
+        CHECK(m->kind == SymbolKind::Instance);
+    }
+}
+
+TEST_CASE("SVMake K-3536: a cut instance is told from an unknown module") {
+    auto tree = SyntaxTree::fromText(R"(
+module mid; mid a(); mid b(); nowhere n(); endmodule
+module top; mid m(); nothing u(); endmodule
+)");
+    Compilation compilation(hierarchyOptions(true));
+    compilation.addSyntaxTree(tree);
+    compilation.getAllDiagnostics();
+
+    auto& u = compilation.getRoot().lookupName<UninstantiatedDefSymbol>("top.u");
+    CHECK(!u.isRecursive());
+
+    TreeWalker walker;
+    compilation.getRoot().visit(walker);
+    CHECK(walker.recursive > 0);
+    CHECK(walker.unknown > 1);
 }

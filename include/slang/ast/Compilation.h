@@ -832,6 +832,16 @@ public:
     /// or if it matches an already existing instance returns that one instead.
     const InstanceSymbol& getOrAddVirtualIface(const InstanceSymbol& instance);
 
+    /// Notes that the hierarchy above (and including) the given symbol doesn't end: every
+    /// definition that occurs in it more than once is not instantiated beneath itself
+    /// from here on, so that whoever walks the tree afterwards finds it finite. "Doesn't end"
+    /// includes a hierarchy that is only deeper than the instance depth limit.
+    void noteEndlessHierarchy(const Symbol& symbol);
+
+    /// Returns true if the definition is part of a hierarchy that doesn't end (see
+    /// noteEndlessHierarchy) and the given scope is already beneath an instance of it.
+    bool isEndlessInstantiation(const Symbol& definition, const Scope& scope) const;
+
     /// Notes that a config rule chose the definition or parameters of an instance
     /// being created in the given scope, so that the instances above it can tell
     /// that a config rule changed something inside them.
@@ -1218,6 +1228,10 @@ private:
     // The name map for system methods.
     flat_hash_map<std::tuple<std::string_view, SymbolKind>, std::shared_ptr<SystemSubroutine>>
         methodMap;
+
+    // The syntax of definitions and checkers that were found to instantiate themselves
+    // without end.
+    flat_hash_set<const syntax::SyntaxNode*> endlessDefinitions;
 
     // Map from instance bodies to side effects applied by them.
     flat_hash_map<const Symbol*, std::unique_ptr<InstanceSideEffects>> instanceSideEffectMap;

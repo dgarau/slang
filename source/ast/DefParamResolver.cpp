@@ -721,6 +721,11 @@ void Compilation::resolveDefParamsAndBinds() {
                                        visitor.hierarchyProblem->location);
             diag << visitor.hierarchyProblem->getDefinition().getKindString();
             diag << options.maxInstanceDepth;
+
+            // This is reached for too many blocks as well, which isn't recursion. That's fine:
+            // only definitions that repeat on the path to the problem are noted, elaboration is
+            // over in either case, and the note only stops what would be built after it.
+            noteEndlessHierarchy(*visitor.hierarchyProblem);
             sawFatalError = true;
             return true;
         }

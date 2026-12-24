@@ -485,7 +485,8 @@ void registerSymbols(nb::module_& m) {
         .def_ro("paramExpressions", &UninstantiatedDefSymbol::paramExpressions)
         .def_prop_ro("portConnections", &UninstantiatedDefSymbol::getPortConnections)
         .def_prop_ro("portNames", &UninstantiatedDefSymbol::getPortNames)
-        .def_prop_ro("isChecker", &UninstantiatedDefSymbol::isChecker);
+        .def_prop_ro("isChecker", &UninstantiatedDefSymbol::isChecker)
+        .def_prop_ro("isRecursive", &UninstantiatedDefSymbol::isRecursive);
 
     nb::class_<PrimitiveInstanceSymbol, InstanceSymbolBase>(m, "PrimitiveInstanceSymbol")
         .def_prop_ro("primitiveType",
