@@ -4514,3 +4514,80 @@ module top; mid m(); nothing u(); endmodule
     CHECK(walker.recursive > 0);
     CHECK(walker.unknown > 1);
 }
+
+namespace {
+
+size_t countMovedNodes(const SyntaxNode& node, const SyntaxNode* parent) {
+    size_t moved = node.parent != parent;
+    for (size_t i = 0; i < node.getChildCount(); i++) {
+        if (auto child = node.childNode(i))
+            moved += countMovedNodes(*child, &node);
+    }
+    return moved;
+}
+
+} // namespace
+
+TEST_CASE("SVMake K-3830: a compilation leaves the nodes of a shared syntax tree in place") {
+    auto tree = SyntaxTree::fromText(R"(
+module m #(parameter P = 0)(); endmodule
+module top;
+    (* keep *) m #1 u(), v(), w[2]();
+    m a[2];
+    m b, c[1:0][3];
+endmodule
+)");
+    REQUIRE(countMovedNodes(tree->root(), nullptr) == 0);
+
+    CompilationOptions options;
+    options.flags |= CompilationFlags::AllowBareValParamAssignment;
+    for (int i = 0; i < 2; i++) {
+        auto compilation = std::make_unique<Compilation>(options);
+        compilation->addSyntaxTree(tree);
+        compilation->getAllDiagnostics();
+
+        // From an instance up to the root, the way a tool does it.
+        auto& u = compilation->getRoot().lookupName<InstanceSymbol>("top.u");
+        const SyntaxNode* node = u.getSyntax();
+        REQUIRE(node);
+        CHECK(node->parent->kind == SyntaxKind::PrimitiveInstantiation);
+        while (node->parent)
+            node = node->parent;
+        CHECK(node == &tree->root());
+    }
+    CHECK(countMovedNodes(tree->root(), nullptr) == 0);
+}
+
+TEST_CASE("SVMake K-4391: a bare parameter value goes to every instance of the list") {
+    auto tree = SyntaxTree::fromText(R"(
+module m #(parameter P = 0, parameter Q = 0)(); endmodule
+module chk; endmodule
+module top;
+    m #1 u(), v(), w[2]();
+    defparam u.Q = 7;
+    defparam v.Q = 8;
+    bind v chk c();
+endmodule
+)");
+    CompilationOptions options;
+    options.flags |= CompilationFlags::AllowBareValParamAssignment;
+    Compilation compilation(options);
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& root = compilation.getRoot();
+    auto value = [&](std::string_view name) {
+        return root.lookupName<ParameterSymbol>(name).getValue().integer();
+    };
+    for (auto name : {"top.u.P", "top.v.P", "top.w[0].P", "top.w[1].P"}) {
+        INFO(name);
+        REQUIRE(root.lookupName(name));
+        CHECK(value(name) == 1);
+    }
+
+    // Defparams and binds find an instance by its syntax node.
+    CHECK(value("top.u.Q") == 7);
+    CHECK(value("top.v.Q") == 8);
+    CHECK(value("top.w[1].Q") == 0);
+    CHECK(root.lookupName("top.v.c"));
+}
