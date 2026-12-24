@@ -612,6 +612,14 @@ void InstanceSymbol::fromSyntax(Compilation& comp, const HierarchyInstantiationS
                                             builder.netType);
     };
 
+    // The placeholder for an instance that isn't made because its definition instantiates
+    // itself without end.
+    auto createRecursive = [&](const HierarchicalInstanceSyntax* specificInstance) {
+        const size_t first = results.size();
+        createUninstantiated(specificInstance);
+        UninstantiatedDefSymbol::markRecursive(std::span(results).subspan(first));
+    };
+
     // Creates instance symbols -- if specificInstance is provided then only that
     // instance will be created, otherwise all instances in the original syntax
     // node will be created in one go.
@@ -672,6 +680,17 @@ void InstanceSymbol::fromSyntax(Compilation& comp, const HierarchyInstantiationS
             }
         }
 
+        // Once a path has gone past the depth limit (or was found to repeat without end), the
+        // definitions that repeat on it aren't built beneath themselves again, so that a walk of
+        // the tree ends. A diagnostic was recorded where that happened, but it may not have been
+        // issued: a compilation that is walked without being elaborated issues none, and one in
+        // an instance that shares another's body is dropped. Whoever walks the tree tells such a
+        // placeholder by isRecursive() -- it can stand for an instance of a hierarchy that ends.
+        if (comp.isEndlessInstantiation(definition, *context.scope)) {
+            createRecursive(specificInstance);
+            return;
+        }
+
         // This check breaks infinitely recursive hierarchies. Note that this is deliberately
         // off by one; most of the time this will get hit first in ElabVisitors and we won't
         // even try to create more instances beneath that. In certain cases (or when visiting
@@ -686,7 +705,8 @@ void InstanceSymbol::fromSyntax(Compilation& comp, const HierarchyInstantiationS
             auto& diag = context.addDiag(diag::MaxInstanceDepthExceeded, loc);
             diag << definition.getKindString();
             diag << comp.getOptions().maxInstanceDepth;
-            createUninstantiated(specificInstance);
+            comp.noteEndlessHierarchy(context.scope->asSymbol());
+            createRecursive(specificInstance);
             return;
         }
 
@@ -1769,6 +1789,13 @@ std::span<std::string_view const> UninstantiatedDefSymbol::getPortNames() const 
     if (!ports)
         getPortConnections();
     return portNames;
+}
+
+void UninstantiatedDefSymbol::markRecursive(std::span<const Symbol* const> symbols) {
+    for (auto symbol : symbols) {
+        if (symbol->kind == SymbolKind::UninstantiatedDef)
+            symbol->as<UninstantiatedDefSymbol>().recursive = true;
+    }
 }
 
 bool UninstantiatedDefSymbol::isChecker() const {

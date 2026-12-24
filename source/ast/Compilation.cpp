@@ -1830,6 +1830,43 @@ const InstanceSymbol& Compilation::getOrAddVirtualIface(const InstanceSymbol& sy
     return *it->second;
 }
 
+// The definition or checker that the given body is an instance of, or null.
+static const SyntaxNode* getInstantiatedSyntax(const Symbol& symbol) {
+    if (symbol.kind == SymbolKind::InstanceBody)
+        return symbol.as<InstanceBodySymbol>().getDefinition().getSyntax();
+    if (symbol.kind == SymbolKind::CheckerInstanceBody)
+        return symbol.as<CheckerInstanceBodySymbol>().checker.getSyntax();
+    return nullptr;
+}
+
+void Compilation::noteEndlessHierarchy(const Symbol& symbol) {
+    SLANG_ASSERT(!isFrozen());
+    SmallSet<const SyntaxNode*, 8> seen;
+    auto note = [&](const Symbol& body) {
+        if (auto syntax = getInstantiatedSyntax(body); syntax && !seen.insert(syntax).second)
+            endlessDefinitions.insert(syntax);
+    };
+
+    if (symbol.kind == SymbolKind::Instance)
+        note(symbol.as<InstanceSymbol>().body);
+
+    for (auto scope = symbol.isScope() ? &symbol.as<Scope>() : symbol.getHierarchicalParent();
+         scope; scope = scope->asSymbol().getHierarchicalParent()) {
+        note(scope->asSymbol());
+    }
+}
+
+bool Compilation::isEndlessInstantiation(const Symbol& definition, const Scope& scope) const {
+    if (endlessDefinitions.empty() || !endlessDefinitions.contains(definition.getSyntax()))
+        return false;
+
+    for (auto curr = &scope; curr; curr = curr->asSymbol().getHierarchicalParent()) {
+        if (getInstantiatedSyntax(curr->asSymbol()) == definition.getSyntax())
+            return true;
+    }
+    return false;
+}
+
 void Compilation::noteNestedConfigRule(const Scope& scope, const ConfigRule& rule) {
     // Walk up until we find an instance that already knows about a rule beneath it,
     // since everything above that one will know too.

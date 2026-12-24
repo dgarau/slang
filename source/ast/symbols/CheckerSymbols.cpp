@@ -172,6 +172,14 @@ void createCheckers(const CheckerSymbol& checker, const TSyntax& syntax, const A
                     SmallVectorBase<const Symbol*>& results,
                     SmallVectorBase<const Symbol*>& implicitNets, bool isProcedural,
                     bitmask<InstanceFlags> flags) {
+    if (context.getCompilation().isEndlessInstantiation(checker, *context.scope)) {
+        const size_t first = results.size();
+        UninstantiatedDefSymbol::fromSyntax(context.getCompilation(), syntax, context, results,
+                                            implicitNets);
+        UninstantiatedDefSymbol::markRecursive(std::span(results).subspan(first));
+        return;
+    }
+
     if (syntax.parameters)
         context.addDiag(diag::CheckerParameterAssign, syntax.parameters->sourceRange());
 
@@ -322,6 +330,7 @@ CheckerInstanceSymbol& CheckerInstanceSymbol::fromSyntax(
                 auto& diag = context.addDiag(diag::MaxInstanceDepthExceeded, loc);
                 diag << "checker"sv;
                 diag << comp.getOptions().maxCheckerInstanceDepth;
+                comp.noteEndlessHierarchy(*parentSym);
                 return createInvalid(checker, depth);
             }
 

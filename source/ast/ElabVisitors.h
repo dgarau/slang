@@ -290,6 +290,7 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
             return;
 
         if (symbol.instanceDepth > compilation.getOptions().maxCheckerInstanceDepth) {
+            compilation.noteEndlessHierarchy(symbol);
             hierarchyProblem = true;
             return;
         }
@@ -338,6 +339,7 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
                                                           symbol.location);
             diag << symbol.getDefinition().getKindString();
             diag << compilation.getOptions().maxInstanceDepth;
+            compilation.noteEndlessHierarchy(symbol);
             hierarchyProblem = true;
             return;
         }
@@ -353,6 +355,7 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
             auto name = symbol.name.empty() ? "<unnamed instance>"sv : symbol.name;
             symbol.getParentScope()->addDiag(diag::InfinitelyRecursiveHierarchy, symbol.location)
                 << name;
+            compilation.noteEndlessHierarchy(symbol);
             hierarchyProblem = true;
         }
     }

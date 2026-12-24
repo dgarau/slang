@@ -310,6 +310,13 @@ public:
     /// based on the syntax used to instantiate it.
     bool isChecker() const;
 
+    /// Returns true if the definition does exist, but wasn't instantiated here because
+    /// it instantiates itself without end (or deeper than the instance depth limit).
+    bool isRecursive() const { return recursive; }
+
+    /// Marks the uninstantiated symbols in the given list as recursive (see isRecursive).
+    static void markRecursive(std::span<const Symbol* const> symbols);
+
     static void fromSyntax(Compilation& compilation,
                            const syntax::HierarchyInstantiationSyntax& syntax,
                            const ASTContext& context, SmallVectorBase<const Symbol*>& results,
@@ -342,6 +349,7 @@ private:
     mutable std::optional<std::span<const AssertionExpr* const>> ports;
     mutable std::span<std::string_view const> portNames;
     mutable bool mustBeChecker = false;
+    mutable bool recursive = false;
 };
 
 /// Represents an instance of a built-in or user-defined primitive.
