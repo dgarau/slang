@@ -2960,3 +2960,26 @@ endmodule
     CHECK(count(true, true) == 0);
     CHECK(count(false, false) == 0);
 }
+
+TEST_CASE("SVMake K-4413: a clocking event that is cut short is reported where it ends") {
+    auto check = [](std::string_view event) {
+        INFO(event);
+        std::string text = "module m;\n   logic a; logic [3:0] clk;\n"
+                           "   sequence s(x, y, z); x; endsequence\n   assert property (s(a, ";
+        text += event;
+        const auto end = text.length();
+        text += "   , a));\nendmodule\n";
+
+        Compilation compilation;
+        compilation.addSyntaxTree(SyntaxTree::fromText(text));
+        std::vector<size_t> places;
+        for (auto& diag : compilation.getAllDiagnostics()) {
+            if (diag.code == diag::ExpectedExpression)
+                places.push_back(diag.location.offset());
+        }
+        CHECK(places == std::vector{end});
+    };
+
+    check("@clk[1");
+    check("@( *");
+}

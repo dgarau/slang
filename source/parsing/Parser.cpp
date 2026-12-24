@@ -1560,7 +1560,7 @@ void Parser::errorIfAttributes(AttrList attributes) {
     if (!attributes.empty()) {
         auto last = attributes.back()->getLastToken();
         SourceRange range{attributes.front()->getFirstToken().location(),
-                          last.location() + last.rawText().length()};
+                          last.endLocation()};
         addDiag(diag::AttributesNotAllowed, range);
     }
 }

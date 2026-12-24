@@ -298,7 +298,8 @@ MemberSyntax* Parser::parseMemberImpl(AttrList attributes, SyntaxKind parentKind
                     << identText << LexerFacts::getTokenKindText(bestKw);
                 skipToken({});
 
-                auto newTok = Token::createMissing(alloc, bestKw, token.location());
+                // The word is kept as skipped text, so the missing token goes after it.
+                auto newTok = Token::createMissing(alloc, bestKw, token.endLocation());
                 replaceCurrentToken(newTok);
 
                 return parseMemberImpl(attributes, parentKind, anyLocalModules);
@@ -3482,7 +3483,7 @@ SpecparamDeclaratorSyntax& Parser::parseSpecparamDeclarator(SyntaxKind parentKin
         if (!isPathPulse && expr2) {
             auto last = expr2->getLastToken();
             SourceRange range(expr1.getFirstToken().location(),
-                              last.location() + last.rawText().length());
+                              last.endLocation());
             addDiag(diag::PulseControlPATHPULSE, name.range()) << range;
         }
     }
@@ -3540,7 +3541,7 @@ PathDeclarationSyntax& Parser::parsePathDeclaration() {
             Token first = terminals[1]->getFirstToken();
             Token last = terminals[terminals.size() - 1]->getLastToken();
             addDiag(diag::MultipleParallelTerminals,
-                    SourceRange{first.location(), last.location() + last.rawText().length()});
+                    SourceRange{first.location(), last.endLocation()});
         }
     };
 

@@ -2326,3 +2326,127 @@ library lib2/*right after the name*/"./d.sv"/*after a quoted path*/;
     CHECK(lib2.filePaths[0]->path.valueText() == "\"./d.sv\"");
     CHECK(!lib2.incDirClause);
 }
+
+// A missing token is not in the source. Every place computed from one used to be as long as its
+// keyword's text, which at the end of a file lies past the end of the text.
+TEST_CASE("SVMake K-4413: a missing token has no extent") {
+    struct RangeChecker : public SyntaxVisitor<RangeChecker> {
+        size_t length = 0;
+        size_t badCount = 0;
+
+        void check(SourceRange range) {
+            if (range.start() && range.end() &&
+                (range.start().offset() > length || range.end().offset() > length)) {
+                badCount++;
+            }
+        }
+
+        void visitToken(Token token) {
+            if (!token.isMissing())
+                return;
+            CHECK(token.range().start() == token.range().end());
+            check(token.range());
+        }
+    };
+
+    auto unfinished = {
+        "modul"sv,
+        "module t;\n   clas"sv,
+        "module t;\n   functi"sv,
+        "module t;\n   functi\n"sv,
+        "module t;\n   alway"sv,
+        "module t;\n   logi"sv,
+        "module t;\n   interfac"sv,
+        "initial begin\n"sv,
+        "initial begin"sv,
+        "always @(posedge c) begin\n"sv,
+        "module t;\n   assign a = b"sv,
+        "module t;\n   property p; 1; endpropety"sv,
+        "module t;\n   property p; @(posedge clk"sv,
+        "module t;\n   specify (a => b, c["sv,
+        "module t;\n   specify specparam PATHPULSE$ = (1, (2"sv,
+        "module t;\n   specify specparam p = (1, (2"sv,
+        "module t;\n   initial (* foo"sv,
+        "module t;\n   initial x = (* foo"sv,
+        "module t (input a"sv,
+        "`pragma foo ((a"sv,
+        "`pragma foo ((a, (b"sv,
+        "`pragma foo (("sv,
+        "`pragma protect ((a"sv,
+        "`pragma diagnostic ((a"sv,
+    };
+
+    for (auto text : unfinished) {
+        INFO(text);
+        const auto& unit = parseCompilationUnit(std::string(text));
+        CHECK(!diagnostics.empty());
+
+        RangeChecker checker;
+        checker.length = text.length();
+        unit.visit(checker);
+        checker.check(unit.sourceRange());
+        for (auto& diag : diagnostics) {
+            CHECK(diag.location.offset() <= text.length());
+            for (auto range : diag.ranges)
+                checker.check(range);
+        }
+        CHECK(checker.badCount == 0);
+    }
+}
+
+TEST_CASE("SVMake K-4413: a list that ends in a missing token ends in the text") {
+    auto text = "module t;\n   assign a = (b"sv;
+    auto& module = parseModule(std::string(text));
+    REQUIRE(module.members.size() == 1);
+    REQUIRE(module.getLastToken().isMissing());
+    CHECK(module.members.sourceRange().end().offset() == text.length());
+
+    auto& assign = module.members[0]->as<ContinuousAssignSyntax>();
+    REQUIRE(assign.assignments[0]->getLastToken().isMissing());
+    CHECK(assign.assignments.sourceRange().end().offset() == text.length());
+
+    const SourceLocation loc(assign.assign.location().buffer(), 5);
+    std::array tokens{Token::createMissing(alloc, TokenKind::StaticKeyword, loc)};
+    TokenList list(alloc, tokens);
+    CHECK(list.sourceRange() == SourceRange(loc, loc));
+}
+
+TEST_CASE("SVMake K-4413: what follows a misspelled keyword is reported after the word") {
+    auto check = [](std::string_view text, std::string_view word) {
+        INFO(text);
+        parseCompilationUnit(std::string(text));
+
+        const auto start = text.find(word);
+        REQUIRE(diagnostics.size() >= 2);
+        CHECK(diagnostics[0].code == diag::TypoKeyword);
+        CHECK(diagnostics[0].location.offset() == start);
+        CHECK(diagnostics[1].location.offset() == start + word.length());
+    };
+
+    // The same at the end of the file and in the middle of one.
+    check("modul", "modul");
+    check("modul\nmodule t;\nendmodule\n", "modul");
+    check("module t;\n   functi", "functi");
+    check("module t;\n   functi\n   ;\nendmodule\n", "functi");
+    check("module t;\n   clas\n   ;\nendmodule\n", "clas");
+
+    // The list after the keyword is missing altogether.
+    check("module t;\n   assig\nendmodule\n", "assig");
+
+    // Where the parser expects one given keyword, its missing token stands after the word too.
+    struct MissingFinder : public SyntaxVisitor<MissingFinder> {
+        std::vector<size_t> offsets;
+        void visitToken(Token token) {
+            if (token.isMissing())
+                offsets.push_back(token.location().offset());
+        }
+    };
+
+    auto text = "module t;\n   property p; 1; endpropety\nendmodule\n"sv;
+    MissingFinder finder;
+    parseCompilationUnit(std::string(text)).visit(finder);
+    REQUIRE(diagnostics.size() == 1);
+    CHECK(diagnostics[0].code == diag::TypoKeyword);
+    REQUIRE(finder.offsets.size() == 1);
+    CHECK(finder.offsets[0] == text.find("endpropety") + "endpropety"sv.length());
+}
