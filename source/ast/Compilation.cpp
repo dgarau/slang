@@ -791,19 +791,23 @@ Compilation::DefinitionLookupResult Compilation::tryGetDefinition(std::string_vi
 }
 
 Compilation::DefinitionLookupResult Compilation::lookupDefinition(
-    std::string_view lookupName, const Scope& scope, const ResolvedConfig* resolvedConfig) const {
+    std::string_view lookupName, const Scope& scope, const ResolvedConfig* resolvedConfig,
+    BindLookup* bindLookup) const {
     auto defs = findDefinitions(lookupName, scope);
     if (!defs) {
         // If there's a config it might be able to provide an
         // override for this cell name.
         if (resolvedConfig)
-            return resolveConfigRules(lookupName, scope, resolvedConfig, nullptr, {}).first;
+            return resolveConfigRules(lookupName, scope, resolvedConfig, nullptr, {}, bindLookup)
+                .first;
         return {};
     }
 
     auto& defList = *defs;
     if (resolvedConfig) {
-        auto result = resolveConfigRules(lookupName, scope, resolvedConfig, nullptr, defList).first;
+        auto result = resolveConfigRules(lookupName, scope, resolvedConfig, nullptr, defList,
+                                         bindLookup)
+                          .first;
 
         // SVMake FIELD-d2: in a virtual interface body, a cell the design's configuration
         // cannot resolve is looked up as without a configuration rather than raising an error
@@ -943,19 +947,76 @@ Compilation::DefinitionLookupResult Compilation::getDefinition(
                 SLANG_UNREACHABLE;
         }
     }
-    else {
-        errorMissingDef(name, scope, sourceRange, diag::UnknownModule);
+    else if (!bindInfo.reportRule || !bindInfo.configRuleSyntax) {
+        auto diag = errorMissingDef(name, scope, sourceRange, diag::UnknownModule);
+        if (diag && bindInfo.configRuleSyntax)
+            diag->addNote(diag::NoteConfigRule, bindInfo.configRuleSyntax->sourceRange());
     }
 
-    if (auto it = configBySyntax.find(bindInfo.configBlockSyntax); it != configBySyntax.end())
-        result.configRoot = it->second;
-
-    if (auto it = configBySyntax.find(bindInfo.configRuleSyntax); it != configBySyntax.end()) {
-        // This rule maps to a config block, so map further to the actual rule object.
-        result.configRule = it->second->findRuleFromSyntax(*bindInfo.configRuleSyntax);
+    if (bindInfo.isNewConfigRoot) {
+        result.configRoot = getConfigBlock(bindInfo.configBlockSyntax);
+        if (result.configRoot) {
+            // This also makes sure that its rules can be found by their syntax.
+            result.configRoot->isUsed = true;
+            result.configRoot->getTopCells();
+        }
     }
+
+    // These rules map to a config block, so map further to the actual rule objects.
+    auto findRule = [&](const SyntaxNode* syntax) -> const ConfigRule* {
+        auto config = getConfigBlock(syntax);
+        return config ? config->findRuleFromSyntax(*syntax) : nullptr;
+    };
+
+    if (bindInfo.combinedRule)
+        result.configRule = scope.getCompilation().emplace<ConfigRule>(*bindInfo.combinedRule);
+    else
+        result.configRule = findRule(bindInfo.configRuleSyntax);
+
+    for (auto syntax : bindInfo.usedRules) {
+        if (auto rule = findRule(syntax))
+            rule->isUsed = true;
+    }
+
+    // The scope is in the cell whose library a use clause without one means, so
+    // this finds the same as it did for the bind directive, and reports it.
+    if (bindInfo.reportRule)
+        resolveConfigRule(scope, *scope.getCompilation().emplace<ConfigRule>(*bindInfo.reportRule));
 
     return result;
+}
+
+const ConfigBlockSymbol* Compilation::getConfigBlock(const SyntaxNode* syntax) const {
+    auto it = configBySyntax.find(syntax);
+    return it == configBySyntax.end() ? nullptr : it->second;
+}
+
+const InstanceSymbol* BindDirectiveInfo::findConfigRoot(const Scope& startScope) const {
+    auto isRoot = [&](const InstanceSymbol& inst) {
+        auto rc = inst.resolvedConfig;
+        if (!rc || &rc->rootInstance != &inst || rc->useConfig.getSyntax() != scopeConfigSyntax)
+            return false;
+
+        auto parent = inst.getParentScope();
+        const bool isTop = parent && parent->asSymbol().kind == SymbolKind::Root;
+        if (isDesignConfig || isTop)
+            return isDesignConfig && isTop;
+        return std::ranges::equal(OpaqueInstancePath(inst).entries, scopeConfigRoot.entries);
+    };
+
+    auto scope = scopeConfigSyntax ? &startScope : nullptr;
+    while (scope) {
+        auto sym = &scope->asSymbol();
+        if (sym->kind == SymbolKind::InstanceBody) {
+            auto inst = sym->as<InstanceBodySymbol>().parentInstance;
+            SLANG_ASSERT(inst);
+            if (isRoot(*inst))
+                return inst;
+            sym = inst;
+        }
+        scope = sym->getParentScope();
+    }
+    return nullptr;
 }
 
 const DefinitionSymbol* Compilation::getDefinition(const Scope& scope,
@@ -3054,16 +3115,16 @@ void Compilation::resolveBindTargets(const BindDirectiveSyntax& syntax, const Sc
     // config mapping, not the mapping of the target scope(s).
     if (syntax.instantiation->kind == SyntaxKind::HierarchyInstantiation) {
         auto& his = syntax.instantiation->as<HierarchyInstantiationSyntax>();
-        resolvedBind.instanceDef = tryGetDefinition(his.type.valueText(), scope);
 
-        // If we did not directly resolve to a new config root, look for a config
-        // in our parent scope. If there is one, pretend we've created a new
-        // config root at the targeted bind instance, so that modules underneath
-        // the bound instance get the correct config.
-        if (!resolvedBind.instanceDef.configRoot) {
-            if (auto inst = scope.getContainingInstance(); inst && inst->parentInstance)
-                resolvedBind.resolvedConfig = inst->parentInstance->resolvedConfig;
+        // Look for a config in our parent scope. If there is one, what each of its rules selects
+        // is resolved for the targets separately, as is the check below (SVMake K-3748).
+        if (auto inst = scope.getContainingInstance(); inst && inst->parentInstance) {
+            resolvedBind.resolvedConfig = inst->parentInstance->resolvedConfig;
+            if (resolvedBind.resolvedConfig && !resolvedBind.resolvedConfig->isVirtualIface)
+                return;
         }
+
+        resolvedBind.instanceDef = tryGetDefinition(his.type.valueText(), scope);
 
         // If the bind target is an interface, the instantiation must be
         // an interface or a checker [23.11]. Modules can't be instantiated
@@ -3399,7 +3460,21 @@ void Compilation::noteCannotCacheForClassKey(const Scope& scope) {
 }
 
 std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigRule(
-    const Scope& scope, const ConfigRule& rule) const {
+    const Scope& scope, const ConfigRule& rule, BindLookup* bindLookup) const {
+
+    // For a bind directive this will be reported where the bind is applied.
+    auto reportLater = [&] {
+        if (!bindLookup)
+            return false;
+
+        // The lists are owned by this compilation, and aren't needed for that.
+        auto copy = std::make_shared<ConfigRule>(rule);
+        copy->liblist.reset();
+        copy->cellParamOverrides = {};
+        copy->sources = {};
+        bindLookup->reportRule = std::move(copy);
+        return true;
+    };
 
     rule.isUsed = true;
     auto& id = rule.useCell;
@@ -3408,13 +3483,17 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
     // Figure out the target library.
     const SourceLibrary* overrideLib = defaultLibPtr;
     if (id.lib.empty()) {
-        if (auto parentDef = scope.asSymbol().getDeclaringDefinition())
+        // Of a bound instance, the parent is the cell it is bound into (SVMake K-3748).
+        if (bindLookup && bindLookup->targetLib)
+            overrideLib = bindLookup->targetLib;
+        else if (auto parentDef = scope.asSymbol().getDeclaringDefinition())
             overrideLib = &parentDef->sourceLibrary;
     }
     else {
         overrideLib = getSourceLibrary(id.lib);
         if (!overrideLib) {
-            root->addDiag(diag::UnknownLibrary, id.sourceRange) << id.lib;
+            if (!reportLater())
+                root->addDiag(diag::UnknownLibrary, id.sourceRange) << id.lib;
             return {{}, true};
         }
     }
@@ -3437,6 +3516,9 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
             result->isUsed = true;
             auto topCells = result->getTopCells();
             if (topCells.size() != 1) {
+                if (reportLater())
+                    return {{}, true};
+
                 auto syntax = result->getSyntax();
                 SLANG_ASSERT(syntax);
 
@@ -3451,10 +3533,16 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
             // Parameter overrides in this rule apply to the nested config's top cell,
             // unless the nested config has its own overrides for it.
             auto topRule = topCells[0].rule;
+            if (topRule && bindLookup)
+                bindLookup->usedRules.push_back(topRule->syntax);
+
             if (rule.paramOverrides) {
                 if (topRule && topRule->paramOverrides) {
-                    scope.addDiag(diag::ConfigParamsIgnored, rule.paramOverrides->sourceRange())
-                        << result->name;
+                    if (!reportLater()) {
+                        scope.addDiag(diag::ConfigParamsIgnored,
+                                      rule.paramOverrides->sourceRange())
+                            << result->name;
+                    }
                 }
                 else {
                     ConfigRule* merged;
@@ -3477,13 +3565,14 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
     }
 
     // Otherwise we have an error.
-    errorMissingDef(id.name, *root, id.sourceRange, diag::UnknownModule);
+    if (!reportLater())
+        errorMissingDef(id.name, *root, id.sourceRange, diag::UnknownModule);
     return {{}, true};
 }
 
 std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigRules(
     std::string_view lookupName, const Scope& scope, const ResolvedConfig* parentConfig,
-    const ConfigRule* rule, const std::vector<Symbol*>& defList) const {
+    const ConfigRule* rule, const std::vector<Symbol*>& defList, BindLookup* bindLookup) const {
 
     // An instance clause and a cell clause can select the same instance, and clause 33 ranks
     // neither above the other. Both are in effect: each supplies what it states (a cell, a
@@ -3526,15 +3615,25 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
             return false;
         if (!id.lib.empty())
             return lib && id.lib == lib->name;
+        if (bindLookup && bindLookup->targetLib)
+            return bindLookup->targetLib == lib;
         auto parentDef = scope.asSymbol().getDeclaringDefinition();
         return parentDef && &parentDef->sourceLibrary == lib;
     };
 
+    auto noteUsed = [&](const ConfigRule& r) {
+        if (bindLookup)
+            bindLookup->usedRules.push_back(r.syntax);
+    };
+
     // Resolves the cell that a cell clause names for this instance.
     auto resolveCellRule = [&](const ConfigRule& cellRule) {
+        noteUsed(cellRule);
         return resolveConfigRule(
-            scope, instanceRule ? parentConfig->useConfig.combineRules(*instanceRule, cellRule)
-                                : cellRule);
+            scope,
+            instanceRule ? parentConfig->useConfig.combineRules(*instanceRule, cellRule)
+                         : cellRule,
+            bindLookup);
     };
 
     // Every clause that has had a say about the instance.
@@ -3593,8 +3692,10 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
             auto prev = combined;
             combined = prev ? &parentConfig->useConfig.combineRules(*prev, cellRule, takeParams)
                             : &cellRule;
-            if (combined != prev || &cellRule == via)
+            if (combined != prev || &cellRule == via) {
                 addSource(cellRule, def);
+                noteUsed(cellRule);
+            }
         };
 
         if (via)
@@ -3624,7 +3725,7 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
     };
 
     if (namesCell(instanceRule))
-        return combineClauses(resolveConfigRule(scope, *instanceRule), nullptr);
+        return combineClauses(resolveConfigRule(scope, *instanceRule, bindLookup), nullptr);
 
     if (namesCell(defaultRule)) {
         auto via = defaultRule;
@@ -3637,8 +3738,10 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
     if (instanceRule)
         instanceRule->isUsed = true;
     if (auto listRule = instanceRule && instanceRule->liblist ? instanceRule : defaultRule) {
-        if (listRule == defaultRule && (!instanceRule || defaultRule->liblist))
+        if (listRule == defaultRule && (!instanceRule || defaultRule->liblist)) {
             defaultRule->isUsed = true;
+            noteUsed(*defaultRule);
+        }
         if (listRule->liblist)
             liblist = *listRule->liblist;
     }

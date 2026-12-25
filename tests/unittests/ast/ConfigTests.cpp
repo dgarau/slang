@@ -1551,6 +1551,153 @@ module top; m y(); endmodule
         CHECK(source.library == &inst.getDefinition().sourceLibrary);
 }
 
+TEST_CASE("An instance clause selects a bound instance by its path (33.4.1.3, 23.11) (SVMake K-3748)") {
+    auto check = [](std::string_view rules, std::string_view design,
+                    std::initializer_list<std::pair<std::string_view, std::string>> expected,
+                    std::vector<DiagCode> codes = {}) {
+        checkBindings("config cfg; design top; default liblist lib1; " + std::string(rules) +
+                          " endconfig",
+                      design, expected, codes);
+    };
+    const std::vector<DiagCode> unusedInstance{diag::UnusedConfigInstance};
+
+    auto inst = "module top; mid2 a(); mid2 c(); bind top.a mid b(); endmodule"sv;
+    check("instance top.a.b use lib2.mid #(.P(3)); instance top.a.b.q use #(.Q(4));", inst,
+          {{"top.a.b", "lib2.mid 3 1 1"},
+           {"top.a.b.q", "lib1.m 1 4 1"},
+           {"top.a.q", "lib1.m 1 1 1"}});
+    check("instance top.a.b liblist lib2;", inst,
+          {{"top.a.b", "lib2.mid 1 1 1"}, {"top.a.b.q", "lib2.m 1 1 1"}});
+
+    // Several clauses apply together, as without a bind (SVMake K-3752).
+    check("cell mid liblist lib2; cell lib2.mid use #(.P(3)); instance top.a.b use #(.Q(4));", inst,
+          {{"top.a.b", "lib2.mid 3 4 1"}, {"top.a.b.q", "lib2.m 1 1 1"}});
+
+    // Each target of a module name has its own path, and each instance of the directive.
+    auto byModule = "module top; mid2 a(); mid2 c(); bind mid2 m b(), e(); endmodule"sv;
+    check("instance top.c.b use #(.P(3)); instance top.a.e use lib2.m2;", byModule,
+          {{"top.a.b", "lib1.m 1 1 1"},
+           {"top.c.b", "lib1.m 3 1 1"},
+           {"top.a.e", "lib2.m2 1 1 1"},
+           {"top.c.e", "lib1.m 1 1 1"}});
+
+    // Without a library it is the one of the cell that the instance is bound into (33.4.1.6).
+    check("instance top.a liblist lib2; instance top.a.b use mid2;", inst,
+          {{"top.a", "lib2.mid2 1 1 1"}, {"top.a.b", "lib2.mid2 1 1 1"}});
+    check("instance top.a liblist lib2; cell mid use mid2;", inst,
+          {{"top.a.b", "lib2.mid2 1 1 1"}});
+
+    // The clause gives the cell, so the name the instance is declared with isn't looked up.
+    check("instance top.a.b use lib1.m2;", "module top; mid a(); bind a nosuch b(); endmodule",
+          {{"top.a.b", "lib1.m2 1 1 1"}});
+
+    // A clause for another place is unused, and no error whatever it says.
+    check("instance top.x.b use lib2.nosuch;", inst, {{"top.a.b", "lib1.mid 1 1 1"}},
+          unusedInstance);
+    check("instance top.x.b use nolib.m;", byModule, {{"top.a.b", "lib1.m 1 1 1"}},
+          unusedInstance);
+    check("instance top.c.b use lib2.m2;", "module mh; m2 b(); endmodule\n"
+          "module top; mid2 a(); mid2 c(); m2 z(); bind top.a mid b(); bind top.c m b(); endmodule",
+          {{"top.a.b", "lib1.mid 1 1 1"}, {"top.c.b", "lib2.m2 1 1 1"}});
+
+    // One that applies gives the errors it gives without a bind.
+    check("instance top.a.b use lib2.nosuch;", inst, {}, {diag::UnknownModule});
+    check("instance top.c.b use lib2.nosuch;", byModule, {}, {diag::UnknownModule});
+    check("instance top.a.b use nolib.m;", inst, {}, {diag::UnknownLibrary});
+    check("instance top.a.b use #(.X(3));", inst, {}, {diag::ParameterDoesNotExist});
+    check("instance top.a.b liblist lib2;", "module mh; endmodule\n"
+          "module top; mid2 a(); bind top.a mh b(); endmodule", {}, {diag::UnknownModule});
+}
+
+TEST_CASE("The paths of a bind's configuration start at its own root (23.11) (SVMake K-4776)") {
+    // `sub` is used for both instances. The bind stands in one and its target in the other,
+    // so the path in `sub` isn't that of the bound instance.
+    auto design = R"(
+module mu #(parameter int P = 1);
+    mid x();
+    if (P == 5) begin : g
+        bind top.c.x m b();
+    end
+endmodule
+module top; mu #(5) a(); mu c(); endmodule
+)"sv;
+    auto configs = [](std::string_view more, std::string_view rule) {
+        return "config cfg; design top; default liblist lib1 work; "
+               "instance top.a use sub:config; " +
+               std::string(more) + " endconfig\nconfig sub; design mu; default liblist lib2; " +
+               std::string(rule) + " endconfig";
+    };
+    const std::vector codes{diag::UpwardHierarchicalName, diag::UnusedConfigInstance};
+    auto rule = "instance mu.x.b use #(.P(9));"sv;
+    checkBindings(configs("instance top.c use sub:config;", rule), design,
+                  {{"top.c.x.b", "lib2.m 1 1 1"}}, codes);
+    checkBindings(configs("", rule), design, {{"top.c.x.b", "lib2.m 1 1 1"}}, codes);
+
+    // Nor does the target's configuration say anything about it, but the bind's does.
+    checkBindings(configs("instance top.c.x.b use #(.P(9)); ", "cell m use #(.Q(4));"), design,
+                  {{"top.c.x.b", "lib2.m 1 4 1"}}, codes);
+
+    // Each use of it binds below itself.
+    checkBindings(configs("instance top.c use sub:config;", rule), R"(
+module mu; mid x(); bind x m b(); endmodule
+module top; mu a(); mu c(); endmodule
+)", {{"top.a.x.b", "lib2.m 9 1 1"}, {"top.c.x.b", "lib2.m 9 1 1"}});
+
+    // The design's own configuration has a root for each of its tops.
+    checkBindings("config cfg; design top top2; default liblist lib1; "
+                  "instance top2.a.b use #(.P(7)); instance top.a.e use #(.P(6)); endconfig",
+                  "module top; mid a(); bind top2.a m b(); bind mid m e(); endmodule\n"
+                  "module top2; mid a(); endmodule",
+                  {{"top2.a.b", "lib1.m 7 1 1"},
+                   {"top.a.e", "lib1.m 6 1 1"},
+                   {"top2.a.e", "lib1.m 1 1 1"}},
+                  {diag::UpwardHierarchicalName});
+}
+
+TEST_CASE("A nested configuration for a bound instance (33.4.2) (SVMake K-3748, K-4777)") {
+    auto check = [](std::string_view rules, std::string_view sub,
+                    std::initializer_list<std::pair<std::string_view, std::string>> expected,
+                    std::vector<DiagCode> codes = {}) {
+        checkBindings("config cfg; localparam S = 9; design top; default liblist lib1; " +
+                          std::string(rules) +
+                          " endconfig\nconfig sub; localparam S = 5; design lib1.mid; "
+                          "default liblist lib1; " +
+                          std::string(sub) + " endconfig",
+                      "module top; mid2 a(); bind a mid b(); endmodule", expected, codes);
+    };
+
+    // The parameters of the use clause are read in the outer configuration (33.4.3).
+    auto sub = "instance mid liblist lib2; instance mid.q use #(.Q(S));"sv;
+    for (auto clause : {"instance top.a.b use work.sub #(.P(S)) :config;",
+                        "cell mid use work.sub #(.P(S)) :config;"}) {
+        check(clause, sub, {{"top.a.b", "lib1.mid 9 1 1"}, {"top.a.b.q", "lib2.m 1 5 1"}});
+    }
+    check("instance top.a.b use work.sub:config;", "instance mid use #(.P(S));",
+          {{"top.a.b", "lib1.mid 5 1 1"}});
+
+    // An instance clause can't reach into it, as without a bind.
+    check("instance top.a.b use work.sub:config; instance top.a.b.q use #(.P(7));", "", {},
+          {diag::ConfigInstanceUnderOtherConfig});
+    check("cell mid use work.sub:config; instance top.a.b.q use #(.P(7));", "", {},
+          {diag::ConfigInstanceUnderOtherConfig});
+}
+
+TEST_CASE("A clause that binds a program into an interface (23.11) (SVMake K-3748)") {
+    auto design = R"(
+program p #(parameter int P = 1); endprogram
+interface j #(parameter int P = 1); endinterface
+interface i #(parameter int P = 1); endinterface
+module top; i a(); bind top.a )"s;
+    auto check = [&](std::string_view cell, std::string_view rules, std::vector<DiagCode> codes) {
+        checkBindings("config cfg; design top; default liblist work; " + std::string(rules) +
+                          " endconfig",
+                      design + std::string(cell) + " b(); endmodule", {}, codes);
+    };
+    check("p", "", {diag::BindIntoInterface});
+    check("j", "instance top.a.b use p;", {diag::BindIntoInterface});
+    check("p", "instance top.a.b use j;", {});
+}
+
 TEST_CASE("A nested configuration's rule on its own top is evaluated in it (SVMake K-3775)") {
     auto lib1 = std::make_unique<SourceLibrary>("lib1", 1);
     auto check = [&](std::string_view sub, std::vector<DiagCode> codes, int p, int q,

@@ -232,59 +232,23 @@ void checkForInvalidNestedConfigNodes(const ASTContext& context,
 using ResolvedInstanceRules =
     SmallVector<std::pair<Compilation::DefinitionLookupResult, const HierarchicalInstanceSyntax*>>;
 
+// Creates a result for each instance in the syntax if any of them has an instance rule.
+// If there is info for a bind directive, it says what each rule selects.
 template<typename TSyntax>
 void resolveInstanceOverrides(const ResolvedConfig& resolvedConfig, const ASTContext& context,
                               const TSyntax& syntax, std::string_view defName, DiagCode missingCode,
-                              ResolvedInstanceRules& results) {
+                              ResolvedInstanceRules& results,
+                              const BindDirectiveInfo* bindInfo = nullptr) {
     // A virtual interface body has no place in the design hierarchy, so no instance
     // path rule can select anything in it (SVMake FIELD-d2).
-    if (resolvedConfig.isVirtualIface)
+    if (resolvedConfig.isVirtualIface || resolvedConfig.isOutsideRoot)
         return;
 
-    auto& instOverrides = resolvedConfig.useConfig.getInstanceOverrides();
-    if (instOverrides.empty())
-        return;
-
-    // Start by walking up our parent stack and recording each symbol
-    // so we can walk back downward in the correct order when traversing
-    // the instanceOverrides tree.
-    const Scope* scope = context.scope;
-    SmallVector<const Symbol*> parentStack;
-    while (true) {
-        auto sym = &scope->asSymbol();
-        if (sym->kind == SymbolKind::InstanceBody) {
-            sym = sym->as<InstanceBodySymbol>().parentInstance;
-            SLANG_ASSERT(sym);
-        }
-
-        parentStack.push_back(sym);
-
-        scope = sym->getParentScope();
-        if (!scope || &resolvedConfig.rootInstance == sym)
-            break;
-    }
-
-    // Start going down the instance path tree, from the root.
-    auto rootSym = parentStack.back();
-    auto rootName = rootSym->kind == SymbolKind::Instance
-                        ? rootSym->as<InstanceSymbol>().getDefinition().name
-                        : rootSym->name;
-
-    auto rootIt = instOverrides.find(rootName);
-    if (rootIt == instOverrides.end())
-        return;
-
-    // Then through child nodes.
-    auto overrideNode = &rootIt->second;
-    for (size_t i = parentStack.size() - 1; i > 0; i--) {
-        overrideNode = overrideNode->findChild(*parentStack[i - 1]);
-        if (!overrideNode)
-            return;
-    }
-
-    // If we reached this point and have child nodes then there's more work
-    // to figure out each individual instance.
-    if (overrideNode->childNodes.empty())
+    // If we find a node with children then there's more
+    // work to figure out each individual instance.
+    auto overrideNode = resolvedConfig.useConfig.findInstanceNode(resolvedConfig.rootInstance,
+                                                                  *context.scope);
+    if (!overrideNode || overrideNode->childNodes.empty())
         return;
 
     // We need to handle each instance separately, as the config
@@ -300,16 +264,31 @@ void resolveInstanceOverrides(const ResolvedConfig& resolvedConfig, const ASTCon
         auto ruleIt = overrideMap.find(instName);
         if (ruleIt != overrideMap.end() && ruleIt->second.rule) {
             // We have an override rule, so use it to lookup the def.
-            auto defResult = comp.getDefinition(defName, *context.scope, *ruleIt->second.rule,
-                                                instSyntax->sourceRange(), missingCode);
+            auto& rule = *ruleIt->second.rule;
+            Compilation::DefinitionLookupResult defResult;
+            if (bindInfo) {
+                // What it selects was decided in the scope of the bind directive (23.11).
+                rule.isUsed = true;
+                SLANG_ASSERT(bindInfo->instanceRules);
+                auto infoIt = bindInfo->instanceRules->rules.find(rule.syntax);
+                SLANG_ASSERT(infoIt != bindInfo->instanceRules->rules.end());
+                defResult = comp.getDefinition(defName, *context.scope, instSyntax->sourceRange(),
+                                               infoIt->second);
+            }
+            else {
+                defResult = comp.getDefinition(defName, *context.scope, rule,
+                                               instSyntax->sourceRange(), missingCode);
+            }
             results.push_back({defResult, instSyntax});
             nestedConfig = defResult.configRoot;
         }
         else {
             // No specific config rule, so use the default lookup behavior.
             if (!explicitDef) {
-                explicitDef = comp.getDefinition(defName, *context.scope, syntax.type.range(),
-                                                 missingCode);
+                explicitDef = bindInfo ? comp.getDefinition(defName, *context.scope,
+                                                            syntax.type.range(), *bindInfo)
+                                       : comp.getDefinition(defName, *context.scope,
+                                                            syntax.type.range(), missingCode);
             }
             results.push_back({*explicitDef, instSyntax});
             nestedConfig = explicitDef->configRoot;
@@ -634,8 +613,10 @@ void InstanceSymbol::fromSyntax(Compilation& comp, const HierarchyInstantiationS
         auto confRule = defResult.configRule;
         auto addDiag = [&](DiagCode code) -> Diagnostic& {
             if (confRule) {
-                SLANG_ASSERT(specificInstance);
-                auto& diag = context.addDiag(code, specificInstance->sourceRange());
+                // A cell rule applies to all of the instances.
+                auto& diag = context.addDiag(code, specificInstance
+                                                       ? specificInstance->sourceRange()
+                                                       : syntax.type.range());
                 diag.addNote(diag::NoteConfigRule, confRule->syntax->sourceRange());
                 return diag;
             }
@@ -677,6 +658,14 @@ void InstanceSymbol::fromSyntax(Compilation& comp, const HierarchyInstantiationS
                  definition.definitionKind == DefinitionKind::Module)) {
                 addDiag(diag::InvalidInstanceForParent) << definition.getArticleKindString()
                                                         << owningDefinition->getArticleKindString();
+            }
+            else if (owningKind == DefinitionKind::Interface &&
+                     definition.definitionKind == DefinitionKind::Program && bindInfo &&
+                     bindInfo->scopeConfigSyntax) {
+                // Without a config this is found where the bind directive is resolved.
+                auto& diag = context.addDiag(diag::BindIntoInterface, syntax.type.range());
+                diag << owningDefinition->name;
+                diag.addNote(diag::NoteDeclarationHere, owningDefinition->location);
             }
         }
 
@@ -767,25 +756,32 @@ void InstanceSymbol::fromSyntax(Compilation& comp, const HierarchyInstantiationS
     // If we came here from a bind directive we need to make use
     // of the definition / config info that has already been resolved.
     if (bindInfo) {
-        auto defResult = comp.getDefinition(defName, *context.scope, syntax.type.range(),
-                                            *bindInfo);
-        if (defResult.configRoot) {
+        if (auto bindConfig = comp.getConfigBlock(bindInfo->scopeConfigSyntax)) {
+            // Normally we'd use our parent's config. For binds though the right parent
+            // scope is the one that contains the bind directive, not the one that contains
+            // the instance, so recreate its config here (23.11). The paths of its instance
+            // rules start at its own root (33.4.1.3) (SVMake K-3748, K-3752).
             SLANG_ASSERT(parentInst && parentInst->parentInstance);
-            auto rc = comp.emplace<ResolvedConfig>(*defResult.configRoot,
-                                                   *parentInst->parentInstance);
+            auto root = bindInfo->findConfigRoot(*context.scope);
+            auto rc = comp.emplace<ResolvedConfig>(*bindConfig,
+                                                   root ? *root : *parentInst->parentInstance);
+            rc->liblist = bindInfo->liblist;
+            rc->isOutsideRoot = root == nullptr;
             resolvedConfig = rc;
 
-            if (!bindInfo->isNewConfigRoot) {
-                // This is not a new config root, so normally we'd use our parent's
-                // config. For binds though we don't know the right parent scope
-                // because it's the scope that contains the bind directive, not the
-                // one that contains the instance, so recreate it here.
-                defResult.configRoot = nullptr;
-                rc->liblist = bindInfo->liblist;
+            ResolvedInstanceRules instanceRules;
+            resolveInstanceOverrides(*rc, context, syntax, defName, diag::UnknownModule,
+                                     instanceRules, bindInfo);
+            if (!instanceRules.empty()) {
+                for (auto& [defResult, instSyntax] : instanceRules)
+                    createInstances(defResult, instSyntax);
+                return;
             }
         }
 
-        createInstances(defResult, nullptr);
+        createInstances(comp.getDefinition(defName, *context.scope, syntax.type.range(),
+                                           *bindInfo),
+                        nullptr);
         return;
     }
 
