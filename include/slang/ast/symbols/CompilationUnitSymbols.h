@@ -308,14 +308,27 @@ struct SLANG_EXPORT ConfigRule {
     /// Parameter overrides to apply to the instance.
     const syntax::ParameterValueAssignmentSyntax* paramOverrides = nullptr;
 
-    /// Parameter overrides from a cell clause that apply to the instance too, by name, when
-    /// @a paramOverrides come from an instance clause. Those win where both name a parameter.
-    const syntax::ParameterValueAssignmentSyntax* cellParamOverrides = nullptr;
+    /// Parameter overrides of the other clauses that select the same instance. They apply too,
+    /// by name, where neither @a paramOverrides nor an earlier list here names the parameter.
+    std::span<const syntax::ParameterValueAssignmentSyntax* const> cellParamOverrides;
 
     /// Set for the rule of a nested configuration's top cell if its parameter overrides come from
     /// the use clause that selected the nested configuration; they are evaluated in the
     /// configuration of that clause.
     bool paramsFromUseClause = false;
+
+    /// One of the clauses that select an instance.
+    struct Source {
+        /// The syntax node of the clause.
+        const syntax::SyntaxNode* syntax = nullptr;
+
+        /// The library of the cell that its use clause names, if it names one.
+        const SourceLibrary* library = nullptr;
+    };
+
+    /// Set if the rule isn't one clause by itself: all the clauses that had a say, with those
+    /// that named a cell which a further cell clause replaced.
+    std::span<const Source> sources;
 
     /// The syntax node that created this config rule.
     not_null<const syntax::SyntaxNode*> syntax;

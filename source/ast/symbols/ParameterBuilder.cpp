@@ -142,11 +142,11 @@ void ParameterBuilder::setConfigAssignments(const ConfigRule& rule, const Scope&
     if (!rule.paramOverrides)
         return;
 
-    // A cell clause's go first, so that the instance clause's replace them by name; what
-    // neither names is left as it is (33.4.3) (SVMake K-3753).
+    // The list that yields goes first, so that the others replace it by name; what none of them
+    // names is left as it is (33.4.3) (SVMake K-3753, K-3754).
     configScope = &confScope;
-    if (rule.cellParamOverrides)
-        setAssignments(*rule.cellParamOverrides, /* isFromConfig */ true);
+    for (auto it = rule.cellParamOverrides.rbegin(); it != rule.cellParamOverrides.rend(); ++it)
+        setAssignments(**it, /* isFromConfig */ true);
     setAssignments(*rule.paramOverrides, /* isFromConfig */ true);
 }
 
