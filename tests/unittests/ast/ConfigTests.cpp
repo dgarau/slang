@@ -1361,12 +1361,10 @@ TEST_CASE("Parameters of a cell clause and an instance clause apply together (33
         check("cell lib1.m use #(.P(3)); instance top.y use #(.Q(7));", leaf,
               {{"top.y", {3, 7, 5}}});
 
-        // Two cell clauses are not merged: the one with the library name gives the parameters,
-        // with an instance clause as without one. The plain one's R is dropped with no
-        // warning in both cases (SVMake K-3754).
-        check("cell lib1.m use #(.P(3)); cell m use #(.R(4));", leaf, {{"top.y", {3, 5, 5}}});
+        // Two cell clauses apply together as well (SVMake K-3754).
+        check("cell lib1.m use #(.P(3)); cell m use #(.R(4));", leaf, {{"top.y", {3, 5, 4}}});
         check("cell lib1.m use #(.P(3)); cell m use #(.R(4)); instance top.y use #(.Q(7));", leaf,
-              {{"top.y", {3, 7, 5}}});
+              {{"top.y", {3, 7, 4}}});
     }
 
     SECTION("a parameter that does not exist") {
@@ -1408,12 +1406,149 @@ TEST_CASE("Parameters of a cell clause and an instance clause apply together (33
         check("cell lib1.m use lib2.m #(.P(3)); instance top.y use lib1.m #(.Q(7));", leaf,
               {{"top.y", {5, 7, 5}}}, unusedCell);
 
-        // The clause with the library name gives the parameters over the other cell clause.
+        // Both cell clauses apply; the one with the library name wins (SVMake K-3754).
         check("cell lib1.m use #(.P(3)); cell m use #(.R(4)); instance top.y use lib1.m #(.Q(7));",
-              leaf, {{"top.y", {3, 7, 5}}}, unusedCell);
-        check("cell lib1.m use #(.P(3)); cell m use #(.R(4)); instance top.y use lib1.m;", leaf,
-              {{"top.y", {3, 5, 5}}}, unusedCell);
+              leaf, {{"top.y", {3, 7, 4}}});
+        check("cell lib1.m use #(.P(3)); cell m use #(.P(6), .R(4)); instance top.y use lib1.m;",
+              leaf, {{"top.y", {3, 5, 4}}});
     }
+}
+
+// Elaborates a configuration over two libraries that declare the same cells, and
+// checks what each path is bound to, as "library.cell P Q R".
+static void checkBindings(std::string_view configs, std::string_view design,
+                          std::initializer_list<std::pair<std::string_view, std::string>> expected,
+                          std::vector<DiagCode> codes = {}) {
+    CAPTURE(configs);
+    CAPTURE(design);
+
+    auto lib1 = std::make_unique<SourceLibrary>("lib1", 1);
+    auto lib2 = std::make_unique<SourceLibrary>("lib2", 2);
+    const std::string params = " #(parameter int P = 1, Q = 1, R = 1)";
+    auto cells = "module m" + params + "; endmodule\nmodule m2" + params +
+                 "; endmodule\nmodule mid" + params + "; m q(); endmodule\nmodule mid2" + params +
+                 "; m q(); endmodule\n";
+
+    CompilationOptions options;
+    options.topModules.emplace("cfg");
+    Compilation compilation(options);
+    compilation.addSyntaxTree(SyntaxTree::fromText(cells, SyntaxTree::getDefaultSourceManager(),
+                                                   "source", "", {}, lib1.get()));
+    compilation.addSyntaxTree(SyntaxTree::fromText(cells, SyntaxTree::getDefaultSourceManager(),
+                                                   "source2", "", {}, lib2.get()));
+    compilation.addSyntaxTree(SyntaxTree::fromText(design));
+    compilation.addSyntaxTree(SyntaxTree::fromText(configs));
+
+    std::vector<DiagCode> found;
+    for (auto& diag : compilation.getAllDiagnostics())
+        found.push_back(diag.code);
+    CHECK(found == codes);
+
+    for (auto& [path, binding] : expected) {
+        CAPTURE(path);
+        auto sym = compilation.getRoot().lookupName(path);
+        REQUIRE(sym);
+        auto& body = sym->as<InstanceSymbol>().body;
+        auto result = body.getDefinition().sourceLibrary.name + "." +
+                      std::string(body.getDefinition().name);
+        for (auto name : {"P", "Q", "R"}) {
+            auto value = body.find<ParameterSymbol>(name).getValue().integer().as<int>().value();
+            result += " " + std::to_string(value);
+        }
+        CHECK(result == binding);
+    }
+}
+
+TEST_CASE("Every cell clause that selects an instance applies (33.4.1.4) (SVMake K-3754)") {
+    auto check = [](std::string_view rules, std::string binding,
+                    std::vector<DiagCode> codes = {}) {
+        checkBindings("config cfg; design top; default liblist lib1; " + std::string(rules) +
+                          " endconfig",
+                      "module top; m y(); endmodule", {{"top.y", binding}}, codes);
+    };
+
+    // A clause with a library name is for the cell the instance is bound to, by any clause.
+    check("cell m use lib2.m; cell lib2.m use #(.P(3));", "lib2.m 3 1 1");
+    check("cell m use lib2.m2; cell lib2.m2 use #(.P(3));", "lib2.m2 3 1 1");
+    check("instance top.y use lib2.m2; cell lib2.m2 use #(.P(3));", "lib2.m2 3 1 1");
+    check("instance top.y liblist lib2; cell lib2.m use #(.P(3)); cell m use #(.R(4));",
+          "lib2.m 3 1 4");
+
+    // The clause that names the cell wins, then the one with the library name.
+    check("cell m use lib2.m #(.P(4)); cell lib2.m use #(.P(3), .Q(6));", "lib2.m 4 6 1");
+    check("cell lib1.m use lib1.m2 #(.P(4)); cell m use #(.Q(5));", "lib1.m2 4 1 1");
+
+    // An empty list resets what the clauses after it give (33.4.3).
+    check("cell lib1.m use #(); cell m use #(.P(3)); instance top.y use #(.Q(7));", "lib1.m 1 7 1",
+          {diag::UnusedConfigCell});
+
+    // A clause that replaces the cell says nothing of the cell itself.
+    check("instance top.y use lib1.m; cell lib1.m use lib2.m #(.P(3));", "lib1.m 1 1 1",
+          {diag::UnusedConfigCell});
+
+    // The list of the plain clause is for the children in any case.
+    checkBindings("config cfg; design top; default liblist lib1; cell mid liblist lib2 lib1;"
+                  "cell lib2.mid use lib1.mid2; endconfig",
+                  "module top; mid a(); endmodule",
+                  {{"top.a", "lib1.mid2 1 1 1"}, {"top.a.q", "lib2.m 1 1 1"}});
+}
+
+TEST_CASE("A cell clause for the cell that another one names is followed (SVMake K-3754)") {
+    auto check = [](std::string_view rules, std::string binding,
+                    std::vector<DiagCode> codes = {}) {
+        checkBindings("config cfg; design top; default liblist lib1; " + std::string(rules) +
+                          " endconfig",
+                      "module top; m y(); endmodule", {{"top.y", binding}}, codes);
+    };
+
+    // The parameters are those of the clause that names the last cell.
+    check("cell m use lib2.m; cell lib2.m use lib1.m2;", "lib1.m2 1 1 1");
+    check("cell m use lib2.m #(.P(3)); cell lib2.m use lib1.m2 #(.Q(4));", "lib1.m2 1 4 1");
+    check("cell lib1.m use lib2.m; cell lib2.m use lib2.m2; cell lib2.m2 use #(.R(5));",
+          "lib2.m2 1 1 5");
+
+    // It ends at a cell that names itself, and before one that was passed.
+    check("cell m use lib2.m; cell lib2.m use lib2.m #(.P(3));", "lib2.m 3 1 1");
+    check("cell lib1.m use lib2.m; cell lib2.m use lib1.m;", "lib2.m 1 1 1",
+          {diag::UnusedConfigCell});
+
+    // An instance clause that names a cell isn't replaced.
+    check("instance top.y use lib2.m; cell lib2.m use lib1.m2;", "lib2.m 1 1 1",
+          {diag::UnusedConfigCell});
+
+    // One with parameters only leaves the cell to the cell clauses.
+    check("instance top.y use #(.P(7)); cell m use lib2.m; cell lib2.m use lib1.m2 #(.Q(4));",
+          "lib1.m2 7 4 1");
+
+    // A nested configuration ends it as well.
+    checkBindings("config cfg; design top; default liblist lib1; cell mid use lib2.mid;"
+                  "cell lib2.mid use sub:config; endconfig\n"
+                  "config sub; design lib1.mid2; default liblist lib2; endconfig",
+                  "module top; mid a(); endmodule",
+                  {{"top.a", "lib1.mid2 1 1 1"}, {"top.a.q", "lib2.m 1 1 1"}});
+    checkBindings("config cfg; design top; default liblist lib1; cell m use lib2.nosuch; endconfig",
+                  "module top; m y(); endmodule", {}, {diag::UnknownModule, diag::UnknownModule});
+
+    // The clauses behind the instance's rule, with the library of each one's cell.
+    auto tree = SyntaxTree::fromText(R"(
+config cfg; design top; cell m use m2; cell work.m2 use m3; endconfig
+module m; endmodule
+module m2; endmodule
+module m3; endmodule
+module top; m y(); endmodule
+)");
+    CompilationOptions options;
+    options.topModules.emplace("cfg");
+    Compilation compilation(options);
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& inst = compilation.getRoot().lookupName<InstanceSymbol>("top.y");
+    CHECK(inst.getDefinition().name == "m3");
+    REQUIRE(inst.configRule);
+    REQUIRE(inst.configRule->sources.size() == 2);
+    for (auto& source : inst.configRule->sources)
+        CHECK(source.library == &inst.getDefinition().sourceLibrary);
 }
 
 TEST_CASE("A nested configuration's rule on its own top is evaluated in it (SVMake K-3775)") {

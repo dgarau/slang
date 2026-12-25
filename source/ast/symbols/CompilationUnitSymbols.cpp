@@ -744,11 +744,17 @@ const ConfigRule* ConfigBlockSymbol::findRuleFromSyntax(const syntax::SyntaxNode
 }
 
 // Returns true if @a other sets a parameter that @a rule leaves alone.
-static bool suppliesParams(const ParameterValueAssignmentSyntax& rule,
-                           const ParameterValueAssignmentSyntax& other) {
+static bool suppliesParams(const ConfigRule& rule, const ParameterValueAssignmentSyntax& other) {
+    SmallVector<const ParameterValueAssignmentSyntax*> lists;
+    if (rule.paramOverrides)
+        lists.push_back(rule.paramOverrides);
+    lists.append_range(rule.cellParamOverrides);
+
     // An empty list sets every parameter back to its default (33.4.3).
-    if (rule.parameters.empty())
-        return false;
+    for (auto list : lists) {
+        if (list->parameters.empty())
+            return false;
+    }
     if (other.parameters.empty())
         return true;
 
@@ -759,8 +765,10 @@ static bool suppliesParams(const ParameterValueAssignmentSyntax& rule,
     };
     for (auto param : other.parameters) {
         bool found = false;
-        for (auto p : rule.parameters)
-            found |= nameOf(*p) == nameOf(*param);
+        for (auto list : lists) {
+            for (auto p : list->parameters)
+                found |= nameOf(*p) == nameOf(*param);
+        }
         if (!found)
             return true;
     }
@@ -773,11 +781,8 @@ const ConfigRule& ConfigBlockSymbol::combineRules(const ConfigRule& rule, const 
 
     const bool takeCell = rule.useCell.name.empty() && !other.useCell.name.empty();
     const bool takeList = !rule.liblist && other.liblist;
-    takeParams = takeParams && other.paramOverrides;
-    const bool mergeParams = takeParams && rule.paramOverrides && !rule.cellParamOverrides &&
-                             suppliesParams(*rule.paramOverrides, *other.paramOverrides);
-    takeParams = takeParams && !rule.paramOverrides;
-    if (!takeCell && !takeList && !takeParams && !mergeParams)
+    takeParams = takeParams && other.paramOverrides && suppliesParams(rule, *other.paramOverrides);
+    if (!takeCell && !takeList && !takeParams)
         return rule;
 
     other.isUsed = true;
@@ -787,10 +792,18 @@ const ConfigRule& ConfigBlockSymbol::combineRules(const ConfigRule& rule, const 
         result.useCell = other.useCell;
     if (takeList)
         result.liblist = other.liblist;
-    if (takeParams)
-        result.paramOverrides = other.paramOverrides;
-    if (mergeParams)
-        result.cellParamOverrides = other.paramOverrides;
+    if (takeParams) {
+        SLANG_ASSERT(other.cellParamOverrides.empty());
+        if (!rule.paramOverrides) {
+            result.paramOverrides = other.paramOverrides;
+        }
+        else {
+            SmallVector<const ParameterValueAssignmentSyntax*> lists;
+            lists.append_range(rule.cellParamOverrides);
+            lists.push_back(other.paramOverrides);
+            result.cellParamOverrides = lists.copy(getCompilation());
+        }
+    }
     return result;
 }
 
@@ -1006,32 +1019,21 @@ void ConfigBlockSymbol::resolve() const {
 
     for (auto& topCell : topCellsBuf) {
         if (auto it = cellOverrides.find(topCell.definition.name); it != cellOverrides.end()) {
-            const ConfigRule* cellRule = it->second.defaultRule;
-            auto& specificLibRules = it->second.specificLibRules;
-            if (auto specificIt = specificLibRules.find(&topCell.definition.sourceLibrary);
-                specificIt != specificLibRules.end()) {
-                // Both cell clauses are in effect, as for an ordinary instance: the one with
-                // the library name gives the parameters, the other one the library list
-                // (SVMake K-3746, K-3784).
-                auto specific = specificIt->second;
-                checkTopOverride(*specific);
-                if (cellRule && specific->useCell.name.empty()) {
-                    checkTopOverride(*cellRule);
-                    cellRule = &combineRules(*specific, *cellRule,
-                                             /* takeParams */ !specific->paramOverrides);
-                }
-                else {
-                    cellRule = specific;
-                }
-            }
-            else if (cellRule) {
-                checkTopOverride(*cellRule);
-            }
+            // Every clause is in effect, as for an ordinary instance: each supplies what the
+            // ones before it do not state (SVMake K-3746, K-3784, K-3754).
+            auto add = [&](const ConfigRule& cellRule) {
+                checkTopOverride(cellRule);
+                topCell.rule = topCell.rule ? &combineRules(*topCell.rule, cellRule) : &cellRule;
+            };
 
-            if (cellRule) {
-                // An instance rule for this cell leaves the cell rule in effect
-                // for what it does not state (SVMake K-3746).
-                topCell.rule = topCell.rule ? &combineRules(*topCell.rule, *cellRule) : cellRule;
+            auto& specificLibRules = it->second.specificLibRules;
+            auto specificIt = specificLibRules.find(&topCell.definition.sourceLibrary);
+            const bool hasSpecific = specificIt != specificLibRules.end();
+            if (hasSpecific)
+                add(*specificIt->second);
+            if (it->second.defaultRule &&
+                (!hasSpecific || specificIt->second->useCell.name.empty())) {
+                add(*it->second.defaultRule);
             }
         }
     }

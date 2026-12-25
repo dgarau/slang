@@ -3489,8 +3489,9 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
     // neither above the other. Both are in effect: each supplies what it states (a cell, a
     // library list, parameters), and the instance clause wins where both state the same thing
     // (SVMake K-3746). The cell clause is the one for the name the instance is declared with.
+    using Result = std::pair<DefinitionLookupResult, bool>;
     const auto instanceRule = rule;
-    const ConfigBlockSymbol::CellOverride* cellOverride = nullptr;
+    const ConfigRule* defaultRule = nullptr;
     std::span<const SourceLibrary* const> liblist;
     if (parentConfig) {
         // A use clause has no effect on the library list (33.4.1.6), so an instance
@@ -3498,95 +3499,161 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
         liblist = parentConfig->liblist;
 
         auto& overrides = parentConfig->useConfig.getCellOverrides();
-        if (auto overrideIt = overrides.find(lookupName); overrideIt != overrides.end())
-            cellOverride = &overrideIt->second;
+        if (auto it = overrides.find(lookupName); it != overrides.end())
+            defaultRule = it->second.defaultRule;
     }
 
-    if (instanceRule && !instanceRule->useCell.name.empty()) {
-        auto result = resolveConfigRule(scope, *instanceRule);
+    // Finds the cell clause that is for the given cell of the given library, if there is one.
+    auto findLibRule = [&](const SourceLibrary* lib, std::string_view name) -> const ConfigRule* {
+        if (parentConfig && lib) {
+            auto& overrides = parentConfig->useConfig.getCellOverrides();
+            if (auto it = overrides.find(name); it != overrides.end()) {
+                auto& libRules = it->second.specificLibRules;
+                if (auto ruleIt = libRules.find(lib); ruleIt != libRules.end())
+                    return ruleIt->second;
+            }
+        }
+        return nullptr;
+    };
 
-        // The instance clause names the cell; the cell clause still supplies the list that the
-        // instance's children inherit. Its parameters are for the cell it names (33.4.1.4), or
-        // for the selected cell if it names none, so they are taken only if the instance is
-        // bound to a cell of that name. Nothing is taken for a nested configuration, whose own
-        // rules apply below the instance (33.4.2).
-        auto def = result.first.definition;
-        if (cellOverride && def && !result.first.configRoot) {
-            auto& config = parentConfig->useConfig;
-            const ConfigRule* combined = instanceRule;
+    auto namesCell = [](const ConfigRule* r) { return r && !r->useCell.name.empty(); };
 
-            // A cell clause with a library name and parameters only is for the cell of
-            // that name in that library; it gives the parameters over the other cell clause.
-            bool libParams = false;
-            if (auto it = cellOverride->specificLibRules.find(def->getSourceLibrary());
-                it != cellOverride->specificLibRules.end() && it->second->useCell.name.empty() &&
-                def->name == lookupName) {
-                combined = &config.combineRules(*combined, *it->second);
-                libParams = it->second->paramOverrides != nullptr;
+    // Returns true if the rule's use clause names the given cell. Without a library
+    // it means the one of the parent's cell (33.4.1.6).
+    auto namesThis = [&](const ConfigRule& r, const SourceLibrary* lib, std::string_view name) {
+        auto& id = r.useCell;
+        if (id.name != name || id.targetConfig)
+            return false;
+        if (!id.lib.empty())
+            return lib && id.lib == lib->name;
+        auto parentDef = scope.asSymbol().getDeclaringDefinition();
+        return parentDef && &parentDef->sourceLibrary == lib;
+    };
+
+    // Resolves the cell that a cell clause names for this instance.
+    auto resolveCellRule = [&](const ConfigRule& cellRule) {
+        return resolveConfigRule(
+            scope, instanceRule ? parentConfig->useConfig.combineRules(*instanceRule, cellRule)
+                                : cellRule);
+    };
+
+    // Every clause that has had a say about the instance.
+    SmallVector<ConfigRule::Source, 4> sources;
+    auto addSource = [&](const ConfigRule& r, const Symbol* def) {
+        sources.push_back({r.syntax, namesCell(&r) && def ? def->getSourceLibrary() : nullptr});
+    };
+
+    // A cell clause that names a cell binds the instance to it, and a cell clause for that cell
+    // with its library then selects the instance as well (33.4.1.4): follow it, and so on. The
+    // chain ends at a cell that no clause replaces, at one whose clause names itself, at a
+    // nested configuration, and before a cell that was passed already (SVMake K-3754).
+    // @a via is the clause that named the cell; it is updated to the last one.
+    auto followCellRules = [&](Result result, const ConfigRule*& via,
+                               const SourceLibrary* firstLib) {
+        SmallVector<std::pair<const SourceLibrary*, std::string_view>, 4> passed;
+        if (firstLib)
+            passed.push_back({firstLib, lookupName});
+
+        while (true) {
+            auto def = result.first.definition;
+            if (!def || result.first.configRoot)
+                break;
+
+            passed.push_back({def->getSourceLibrary(), def->name});
+            auto next = findLibRule(def->getSourceLibrary(), def->name);
+            if (next == via || !namesCell(next) || std::ranges::any_of(passed, [&](auto& cell) {
+                    return namesThis(*next, cell.first, cell.second);
+                })) {
+                break;
             }
 
-            if (auto cellRule = cellOverride->defaultRule) {
-                auto cellName = cellRule->useCell.name.empty() ? lookupName
-                                                               : cellRule->useCell.name;
-                combined = &config.combineRules(*combined, *cellRule,
-                                                /* takeParams */ !libParams &&
-                                                    def->name == cellName);
-            }
-            result.first.configRule = combined;
+            addSource(*via, def);
+            result = resolveCellRule(*next);
+            via = next;
         }
         return result;
+    };
+
+    // Once the instance is bound, every clause that selects it supplies what the ones before it
+    // do not state: the instance clause, the cell clause that named the bound cell (@a via), the
+    // cell clause that is for that cell with its library, the plain cell clause. A cell
+    // clause's parameters are for the cell it selects (33.4.1.4), so they are taken only if the
+    // instance is bound to a cell of that name. Nothing is added for a nested configuration,
+    // whose own rules apply below the instance (33.4.2) (SVMake K-3746, K-3754).
+    auto combineClauses = [&](Result result, const ConfigRule* via) {
+        auto def = result.first.definition;
+        if (!def || result.first.configRoot || !parentConfig)
+            return result;
+
+        const ConfigRule* combined = instanceRule;
+        if (instanceRule)
+            addSource(*instanceRule, def);
+
+        auto add = [&](const ConfigRule& cellRule, bool takeParams) {
+            auto prev = combined;
+            combined = prev ? &parentConfig->useConfig.combineRules(*prev, cellRule, takeParams)
+                            : &cellRule;
+            if (combined != prev || &cellRule == via)
+                addSource(cellRule, def);
+        };
+
+        if (via)
+            add(*via, true);
+
+        // This one names what the instance is bound to, not what it is declared as. One that
+        // replaces the cell by another says nothing of the cell itself.
+        if (auto libRule = findLibRule(def->getSourceLibrary(), def->name);
+            libRule && libRule != via &&
+            (!namesCell(libRule) || namesThis(*libRule, def->getSourceLibrary(), def->name))) {
+            add(*libRule, true);
+        }
+
+        if (defaultRule && defaultRule != via) {
+            auto& id = defaultRule->useCell;
+            add(*defaultRule, def->name == (id.name.empty() ? lookupName : id.name));
+        }
+
+        if (sources.size() > 1) {
+            auto withSources = scope.getCompilation().emplace<ConfigRule>(*combined);
+            withSources->sources = sources.copy(scope.getCompilation());
+            combined = withSources;
+        }
+
+        result.first.configRule = combined;
+        return result;
+    };
+
+    if (namesCell(instanceRule))
+        return combineClauses(resolveConfigRule(scope, *instanceRule), nullptr);
+
+    if (namesCell(defaultRule)) {
+        auto via = defaultRule;
+        auto result = followCellRules(resolveCellRule(*defaultRule), via, nullptr);
+        return combineClauses(result, via);
     }
 
-    if (cellOverride && cellOverride->defaultRule) {
-        rule = instanceRule ? &parentConfig->useConfig.combineRules(*instanceRule,
-                                                                    *cellOverride->defaultRule)
-                            : cellOverride->defaultRule;
+    // No clause names a cell, so search for it. A clause that supplies nothing
+    // beyond this list is noted as used when the clauses are combined.
+    if (instanceRule)
+        instanceRule->isUsed = true;
+    if (auto listRule = instanceRule && instanceRule->liblist ? instanceRule : defaultRule) {
+        if (listRule == defaultRule && (!instanceRule || defaultRule->liblist))
+            defaultRule->isUsed = true;
+        if (listRule->liblist)
+            liblist = *listRule->liblist;
     }
 
-    if (rule) {
-        if (auto& id = rule->useCell; !id.name.empty())
-            return resolveConfigRule(scope, *rule);
-
-        rule->isUsed = true;
-        if (rule->liblist)
-            liblist = *rule->liblist;
-    }
-
-    auto findDefWithOverride = [&](const SourceLibrary& targetLib)
-        -> std::optional<std::pair<Compilation::DefinitionLookupResult, bool>> {
-        // If we have a cell override that specifically targets
-        // this lib then we should just return that directly.
-        if (cellOverride) {
-            if (auto it = cellOverride->specificLibRules.find(&targetLib);
-                it != cellOverride->specificLibRules.end()) {
-                auto& config = parentConfig->useConfig;
-                const ConfigRule* libRule = it->second;
-                if (!libRule->useCell.name.empty()) {
-                    if (instanceRule)
-                        libRule = &config.combineRules(*instanceRule, *libRule);
-                    return resolveConfigRule(scope, *libRule);
-                }
-
-                // A rule with parameters only applies to the cell found in this library.
-                if (auto def = findDefByLib(defList, targetLib)) {
-                    if (instanceRule)
-                        libRule = &config.combineRules(*instanceRule, *libRule);
-                    if (cellOverride->defaultRule) {
-                        // Of two cell clauses, the one with the library name gives the parameters.
-                        libRule = &config.combineRules(*libRule, *cellOverride->defaultRule,
-                                                       /* takeParams */ !libRule->paramOverrides);
-                    }
-                    return std::pair<Compilation::DefinitionLookupResult, bool>{
-                        {def, nullptr, libRule}, false};
-                }
-            }
+    auto findDefWithOverride = [&](const SourceLibrary& targetLib) -> std::optional<Result> {
+        // If we have a cell override that specifically targets this lib and names
+        // a cell then we should just use that directly.
+        if (auto via = findLibRule(&targetLib, lookupName); namesCell(via)) {
+            auto result = followCellRules(resolveCellRule(*via), via, &targetLib);
+            return combineClauses(result, via);
         }
 
         // Otherwise try to find the def in our list.
-        if (auto def = findDefByLib(defList, targetLib)) {
-            return std::pair<Compilation::DefinitionLookupResult, bool>{{def, nullptr, rule},
-                                                                        false};
-        }
+        if (auto def = findDefByLib(defList, targetLib))
+            return combineClauses({{def, nullptr, nullptr}, false}, nullptr);
         return std::nullopt;
     };
 
