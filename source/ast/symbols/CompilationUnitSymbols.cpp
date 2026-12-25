@@ -13,6 +13,7 @@
 #include "slang/ast/ASTSerializer.h"
 #include "slang/ast/Compilation.h"
 #include "slang/ast/symbols/BlockSymbols.h"
+#include "slang/ast/symbols/InstanceSymbols.h"
 #include "slang/ast/symbols/MemberSymbols.h"
 #include "slang/ast/types/NetType.h"
 #include "slang/diagnostics/DeclarationsDiags.h"
@@ -741,6 +742,43 @@ const ConfigRule* ConfigBlockSymbol::findRuleFromSyntax(const syntax::SyntaxNode
     if (auto it = ruleBySyntax.find(&syntax); it != ruleBySyntax.end())
         return it->second;
     return nullptr;
+}
+
+const ConfigBlockSymbol::InstanceOverride* ConfigBlockSymbol::findInstanceNode(
+    const InstanceSymbol& root, const Scope& startScope) const {
+
+    auto& overrides = getInstanceOverrides();
+    auto rootIt = overrides.find(root.getDefinition().name);
+    if (rootIt == overrides.end())
+        return nullptr;
+
+    // Walk up our parent stack and record each symbol so we can walk
+    // back downward in the correct order.
+    SmallVector<const Symbol*> parentStack;
+    auto scope = &startScope;
+    while (true) {
+        auto sym = &scope->asSymbol();
+        if (sym->kind == SymbolKind::InstanceBody) {
+            sym = sym->as<InstanceBodySymbol>().parentInstance;
+            SLANG_ASSERT(sym);
+        }
+
+        if (sym == &root)
+            break;
+
+        parentStack.push_back(sym);
+        scope = sym->getParentScope();
+        if (!scope)
+            return nullptr;
+    }
+
+    auto node = &rootIt->second;
+    for (auto it = parentStack.rbegin(); it != parentStack.rend(); ++it) {
+        node = node->findChild(**it);
+        if (!node)
+            return nullptr;
+    }
+    return node;
 }
 
 // Returns true if @a other sets a parameter that @a rule leaves alone.

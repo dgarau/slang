@@ -252,6 +252,8 @@ struct SLANG_EXPORT CompilationOptions {
     std::vector<std::string> defaultLiblist;
 };
 
+struct BindInstanceRules;
+
 /// Information about how a bind directive applies to some definition
 /// or specific target node.
 struct SLANG_EXPORT BindDirectiveInfo {
@@ -262,9 +264,31 @@ struct SLANG_EXPORT BindDirectiveInfo {
     /// to the target instance, if any.
     const syntax::SyntaxNode* configRuleSyntax = nullptr;
 
+    /// The rule itself if no single syntax node stands for it, as several clauses give it.
+    std::shared_ptr<const ConfigRule> combinedRule;
+
+    /// The rule to resolve again where the bind is applied, if doing so
+    /// has something to report.
+    std::shared_ptr<const ConfigRule> reportRule;
+
+    /// The syntax nodes of all rules that had a say in resolving the definition.
+    std::vector<const syntax::SyntaxNode*> usedRules;
+
     /// The syntax node for a config block that applies
     /// to the target instance, if any.
     const syntax::SyntaxNode* configBlockSyntax = nullptr;
+
+    /// The syntax node for the config block that the bind directive itself is under, if any.
+    /// It decides what is bound, and its instance rules can name the bound instances (23.11).
+    const syntax::SyntaxNode* scopeConfigSyntax = nullptr;
+
+    /// The path of the instance that the config of the bind directive is used for, which is
+    /// where the paths of its instance rules start. Empty if @a isDesignConfig is set.
+    OpaqueInstancePath scopeConfigRoot;
+
+    /// Set if the config of the bind directive is the design's own. The paths of
+    /// its instance rules start at any of its top cells.
+    bool isDesignConfig = false;
 
     /// The syntax node for the resolved definition,
     /// if definition name resolution succeeded.
@@ -278,6 +302,22 @@ struct SLANG_EXPORT BindDirectiveInfo {
     /// for that root. Otherwise, it points either to nullptr,
     /// or to its parent's config root.
     bool isNewConfigRoot = false;
+
+    /// Finds the instance that the paths of the instance rules in the bind directive's config
+    /// start at, if the given scope, which the bind is applied to, lies below it. The config can
+    /// be used elsewhere in the design too, and the paths of that use say nothing about this one.
+    const InstanceSymbol* findConfigRoot(const Scope& scope) const;
+
+    /// What the instance rules that can select a bound instance bind it to,
+    /// by the syntax node of the rule. The path decides which one applies.
+    std::shared_ptr<const BindInstanceRules> instanceRules;
+};
+
+/// The outcome of resolving the instantiation of a bind directive under
+/// each of a set of instance rules.
+struct SLANG_EXPORT BindInstanceRules {
+    /// Only the members that describe the definition and its config are set.
+    flat_hash_map<const syntax::SyntaxNode*, BindDirectiveInfo> rules;
 };
 
 /// A node in a tree representing an instance in the design hierarchy where parameters
@@ -619,6 +659,10 @@ public:
     /// Creates a new package in the given scope based on the given syntax.
     const PackageSymbol& createPackage(const Scope& scope,
                                        const syntax::ModuleDeclarationSyntax& syntax);
+
+    /// Gets the config block that has the given syntax, or a rule with that syntax.
+    /// Returns nullptr if there is none.
+    const ConfigBlockSymbol* getConfigBlock(const syntax::SyntaxNode* syntax) const;
 
     /// Creates a new config block in the given scope based on the given syntax.
     const ConfigBlockSymbol& createConfigBlock(const Scope& scope,
@@ -1039,6 +1083,16 @@ private:
         const ResolvedConfig* resolvedConfig = nullptr;
     };
 
+    // Resolves a definition for a bind directive under a config. That happens in the scope of the
+    // directive but for instances elsewhere, so nothing is reported and no rule is marked as
+    // used; it is recorded here instead, for the places where the bind is applied.
+    struct BindLookup {
+        // The library of the cell that the instance is bound into.
+        const SourceLibrary* targetLib = nullptr;
+        std::vector<const syntax::SyntaxNode*> usedRules;
+        std::shared_ptr<const ConfigRule> reportRule;
+    };
+
     // Captures the side effects that are applied by an instance indirectly instead
     // of via a port connection.
     struct InstanceSideEffects {
@@ -1085,7 +1139,8 @@ private:
     InstanceSideEffects& getOrAddSideEffects(const Symbol& instanceBody);
     void noteCannotCache(const Scope& scope);
     DefinitionLookupResult lookupDefinition(std::string_view name, const Scope& scope,
-                                            const ResolvedConfig* resolvedConfig) const;
+                                            const ResolvedConfig* resolvedConfig,
+                                            BindLookup* bindLookup = nullptr) const;
 
     /// As noteCannotCache, for a class specialization over an instance-scoped type
     /// (SVMake K-2473), counting the bodies it newly marks.
@@ -1097,10 +1152,13 @@ private:
     const std::vector<Symbol*>* findDefinitions(std::string_view name, const Scope& scope) const;
 
     std::pair<DefinitionLookupResult, bool> resolveConfigRule(const Scope& scope,
-                                                              const ConfigRule& rule) const;
+                                                              const ConfigRule& rule,
+                                                              BindLookup* bindLookup = nullptr)
+        const;
     std::pair<DefinitionLookupResult, bool> resolveConfigRules(
         std::string_view name, const Scope& scope, const ResolvedConfig* parentConfig,
-        const ConfigRule* configRule, const std::vector<Symbol*>& defList) const;
+        const ConfigRule* configRule, const std::vector<Symbol*>& defList,
+        BindLookup* bindLookup = nullptr) const;
     Diagnostic* errorMissingDef(std::string_view name, const Scope& scope, SourceRange sourceRange,
                                 DiagCode code) const;
 

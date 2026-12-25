@@ -270,41 +270,21 @@ private:
 const ConfigBlockSymbol::InstanceOverride* getConfigInstanceOverrideNode(
     const InstanceSymbol& symbol, const ResolvedConfig& resolvedConfig) {
 
-    auto& instOverrides = resolvedConfig.useConfig.getInstanceOverrides();
-    if (instOverrides.empty())
+    if (resolvedConfig.isOutsideRoot)
         return nullptr;
+    return resolvedConfig.useConfig.findInstanceNode(resolvedConfig.rootInstance, symbol.body);
+}
 
-    const Scope* scope = &symbol.body;
-    SmallVector<const Symbol*> parentStack;
-    while (true) {
-        auto sym = &scope->asSymbol();
-        if (sym->kind == SymbolKind::InstanceBody) {
-            sym = sym->as<InstanceBodySymbol>().parentInstance;
-            SLANG_ASSERT(sym);
-        }
+using RulesByName = flat_hash_map<std::string_view, SmallVector<const ConfigRule*>>;
 
-        parentStack.push_back(sym);
-
-        scope = sym->getParentScope();
-        if (!scope || &resolvedConfig.rootInstance == sym)
-            break;
+// Collects the instance rules below the given node by the last name of their paths.
+static void collectRulesByName(const ConfigBlockSymbol::InstanceOverride& node,
+                               RulesByName& results) {
+    for (auto& [name, child] : node.childNodes) {
+        if (child.rule)
+            results[name].push_back(child.rule);
+        collectRulesByName(child, results);
     }
-
-    if (parentStack.empty() || parentStack.back() != &resolvedConfig.rootInstance)
-        return nullptr;
-
-    auto rootIt = instOverrides.find(resolvedConfig.rootInstance.getDefinition().name);
-    if (rootIt == instOverrides.end())
-        return nullptr;
-
-    auto node = &rootIt->second;
-    for (size_t i = parentStack.size() - 1; i > 0; i--) {
-        node = node->findChild(*parentStack[i - 1]);
-        if (!node)
-            return nullptr;
-    }
-
-    return node;
 }
 
 // Returns true if the given config instance-override subtree has any rule
@@ -577,8 +557,16 @@ void Compilation::resolveDefParamsAndBinds() {
     auto getActiveTargetedBinds = [&] {
         ActiveTargetedBinds result;
         for (auto& entry : binds) {
-            if (!entry.definitionTarget && entry.info.instantiationDefSyntax &&
-                reachabilityResult.reachable.contains(entry.info.instantiationDefSyntax)) {
+            auto isReachable = [&](const BindDirectiveInfo& info) {
+                return info.instantiationDefSyntax &&
+                       reachabilityResult.reachable.contains(info.instantiationDefSyntax);
+            };
+            auto& rules = entry.info.instanceRules;
+            if (!entry.definitionTarget &&
+                (isReachable(entry.info) ||
+                 (rules && std::ranges::any_of(rules->rules, [&](auto& rule) {
+                      return isReachable(rule.second);
+                  })))) {
                 result.add(entry.path);
             }
         }
@@ -681,28 +669,155 @@ void Compilation::resolveDefParamsAndBinds() {
         // module instantiations).
         binds.clear();
         auto bindDirs = c.bindDirectives;
+
+        flat_hash_map<const ConfigBlockSymbol*, RulesByName> configRules;
+        auto getRulesByName = [&](const ConfigBlockSymbol& config) -> const RulesByName& {
+            auto [it, inserted] = configRules.try_emplace(&config);
+            if (inserted) {
+                for (auto& [_, node] : config.getInstanceOverrides())
+                    collectRulesByName(node, it->second);
+            }
+            return it->second;
+        };
+
         for (auto [syntax, scope] : bindDirs) {
             ResolvedBind resolvedBind;
             c.resolveBindTargets(*syntax, *scope, resolvedBind);
 
+            auto bindConfig = resolvedBind.resolvedConfig;
+            const HierarchyInstantiationSyntax* instantiation = nullptr;
+            if (syntax->instantiation->kind == SyntaxKind::HierarchyInstantiation)
+                instantiation = &syntax->instantiation->as<HierarchyInstantiationSyntax>();
+
+            auto fillInfo = [&](BindDirectiveInfo& info, const DefinitionLookupResult& def) {
+                info.configBlockSyntax = def.configRoot ? def.configRoot->getSyntax() : nullptr;
+                info.instantiationDefSyntax = def.definition ? def.definition->getSyntax()
+                                                             : nullptr;
+                info.isNewConfigRoot = def.configRoot != nullptr;
+
+                if (auto rule = def.configRule) {
+                    // One clause can be found again by its syntax, in the config of the
+                    // bind directive or in the nested one. The memory for anything else is
+                    // owned by the old compilation that is going away, so make copies.
+                    auto config = c.getConfigBlock(rule->syntax);
+                    if (config && config->findRuleFromSyntax(*rule->syntax) == rule) {
+                        info.configRuleSyntax = rule->syntax;
+                    }
+                    else {
+                        auto copy = std::make_shared<ConfigRule>(*rule);
+                        if (copy->liblist)
+                            copy->liblist = copyFrom(*copy->liblist);
+                        copy->cellParamOverrides = copyFrom(copy->cellParamOverrides);
+                        copy->sources = copyFrom(copy->sources);
+                        info.combinedRule = std::move(copy);
+                    }
+                }
+            };
+
             BindDirectiveInfo info;
             info.bindSyntax = syntax;
 
-            auto& def = resolvedBind.instanceDef;
-            info.configRuleSyntax = def.configRule ? def.configRule->syntax.get() : nullptr;
-            info.configBlockSyntax = def.configRoot ? def.configRoot->getSyntax() : nullptr;
-            info.instantiationDefSyntax = def.definition ? def.definition->getSyntax() : nullptr;
-            info.isNewConfigRoot = def.configRoot != nullptr;
-            if (!info.isNewConfigRoot && resolvedBind.resolvedConfig) {
-                info.configBlockSyntax = resolvedBind.resolvedConfig->useConfig.getSyntax();
-
-                // Make a copy of the list; the memory for it is owned by
-                // the old compilation that is going away.
-                info.liblist = copyFrom(resolvedBind.resolvedConfig->liblist);
+            const SourceLibrary* targetLib = nullptr;
+            if (!resolvedBind.instTargets.empty()) {
+                targetLib = &resolvedBind.instTargets[0]
+                                 ->as<InstanceSymbol>()
+                                 .getDefinition()
+                                 .sourceLibrary;
+            }
+            else if (resolvedBind.defTarget) {
+                targetLib = &resolvedBind.defTarget->sourceLibrary;
             }
 
-            for (auto target : resolvedBind.instTargets)
-                binds.emplace_back(BindEntry{OpaqueInstancePath(*target), nullptr, info});
+            // What a rule of the bind directive's config selects depends on that config
+            // and on the library of the target, never on the target's config (23.11).
+            auto addRule = [&](BindInstanceRules& table, const ConfigRule& rule) {
+                auto [it, inserted] = table.rules.emplace(rule.syntax, BindDirectiveInfo{});
+                if (!inserted)
+                    return;
+
+                BindLookup lookup;
+                lookup.targetLib = targetLib;
+                auto name = instantiation->type.valueText();
+                auto defs = c.findDefinitions(name, *scope);
+                auto def = c.resolveConfigRules(name, *scope, bindConfig, &rule,
+                                                defs ? *defs : std::vector<Symbol*>{}, &lookup)
+                               .first;
+
+                auto& ruleInfo = it->second;
+                fillInfo(ruleInfo, def);
+                if (!def.definition)
+                    ruleInfo.configRuleSyntax = rule.syntax;
+                ruleInfo.usedRules = std::move(lookup.usedRules);
+                ruleInfo.reportRule = std::move(lookup.reportRule);
+            };
+
+            const bool hasConfig = bindConfig && !bindConfig->isVirtualIface;
+            if (instantiation && hasConfig) {
+                BindLookup lookup;
+                lookup.targetLib = targetLib;
+                fillInfo(info, c.lookupDefinition(instantiation->type.valueText(), *scope,
+                                                  bindConfig, &lookup));
+                info.usedRules = std::move(lookup.usedRules);
+                info.reportRule = std::move(lookup.reportRule);
+
+                auto& configRoot = bindConfig->rootInstance;
+                info.scopeConfigSyntax = bindConfig->useConfig.getSyntax();
+                info.liblist = copyFrom(bindConfig->liblist);
+                info.isDesignConfig = configRoot.getParentScope() &&
+                                      configRoot.getParentScope()->asSymbol().kind ==
+                                          SymbolKind::Root;
+                if (!info.isDesignConfig)
+                    info.scopeConfigRoot = OpaqueInstancePath(configRoot);
+                if (!info.isNewConfigRoot)
+                    info.configBlockSyntax = info.scopeConfigSyntax;
+            }
+            else {
+                fillInfo(info, resolvedBind.instanceDef);
+            }
+
+            for (auto target : resolvedBind.instTargets) {
+                auto& entry = binds.emplace_back(
+                    BindEntry{OpaqueInstancePath(*target), nullptr, info});
+                if (!instantiation || !hasConfig)
+                    continue;
+
+                // The target is known, so only the rules for its own path matter.
+                auto& body = target->as<InstanceSymbol>().body;
+                auto root = info.findConfigRoot(body);
+                auto node = root ? bindConfig->useConfig.findInstanceNode(*root, body) : nullptr;
+                if (!node)
+                    continue;
+
+                auto table = std::make_shared<BindInstanceRules>();
+                for (auto instSyntax : instantiation->instances) {
+                    if (!instSyntax->decl)
+                        continue;
+                    if (auto it = node->childNodes.find(instSyntax->decl->name.valueText());
+                        it != node->childNodes.end() && it->second.rule) {
+                        addRule(*table, *it->second.rule);
+                    }
+                }
+                if (!table->rules.empty())
+                    entry.info.instanceRules = std::move(table);
+            }
+
+            if (resolvedBind.defTarget && instantiation && hasConfig) {
+                // The instances of the target aren't known here, so
+                // take every rule whose path ends in the right name.
+                auto& byName = getRulesByName(bindConfig->useConfig);
+                auto table = std::make_shared<BindInstanceRules>();
+                for (auto instSyntax : instantiation->instances) {
+                    if (!instSyntax->decl)
+                        continue;
+                    if (auto it = byName.find(instSyntax->decl->name.valueText());
+                        it != byName.end()) {
+                        for (auto rule : it->second)
+                            addRule(*table, *rule);
+                    }
+                }
+                if (!table->rules.empty())
+                    info.instanceRules = std::move(table);
+            }
 
             if (auto defTarget = resolvedBind.defTarget) {
                 auto parentScope = defTarget->getParentScope();

@@ -357,6 +357,10 @@ struct SLANG_EXPORT ResolvedConfig {
     /// lookup without a configuration.
     bool isVirtualIface = false;
 
+    /// Set for an instance bound to a place outside of the hierarchy that this configuration
+    /// describes (23.11): no instance-path rule applies, as they start at its root.
+    bool isOutsideRoot = false;
+
     ResolvedConfig(const ConfigBlockSymbol& useConfig, const InstanceSymbol& rootInstance);
 };
 
@@ -419,6 +423,10 @@ public:
     }
 
     const ConfigRule* findRuleFromSyntax(const syntax::SyntaxNode& syntax) const;
+
+    /// Finds the node of the instance rules for the given scope, with @a root as the instance
+    /// that their paths start at. Returns nullptr if there is none.
+    const InstanceOverride* findInstanceNode(const InstanceSymbol& root, const Scope& scope) const;
 
     /// Combines two rules that select the same instance: @a other supplies what @a rule
     /// does not state. That goes for each parameter by name, unless @a rule resets them all
