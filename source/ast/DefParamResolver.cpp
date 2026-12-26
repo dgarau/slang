@@ -731,8 +731,13 @@ void Compilation::resolveDefParamsAndBinds() {
             BindDirectiveInfo info;
             info.bindSyntax = syntax;
             if (auto inst = resolvedBind.enclosingInst) {
+                auto& scopeSym = scope->asSymbol();
+                auto& pathSym = scopeSym.kind == SymbolKind::InstanceBody
+                                    ? *scopeSym.as<InstanceBodySymbol>().parentInstance
+                                    : scopeSym;
                 info.enclosingTarget = std::make_shared<BindDirectiveInfo::EnclosingTarget>(
-                    BindDirectiveInfo::EnclosingTarget{inst->getHierarchicalPath()});
+                    BindDirectiveInfo::EnclosingTarget{pathSym.getHierarchicalPath(),
+                                                       inst->getHierarchicalPath()});
             }
 
             const SourceLibrary* targetLib = nullptr;

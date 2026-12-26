@@ -3281,8 +3281,9 @@ namespace {
 // scope containing the bind directive.
 struct BindTypeNameVisitor : public SyntaxVisitor<BindTypeNameVisitor> {
     BindTypeNameVisitor(const TypeParameterSymbol& typeParam, const ASTContext& targetContext,
-                        const Scope& sourceScope) :
-        typeParam(typeParam), targetContext(targetContext), sourceScope(sourceScope) {}
+                        const Scope& sourceScope, const InstanceSymbol* enclosingInst) :
+        typeParam(typeParam), targetContext(targetContext), sourceScope(sourceScope),
+        enclosingInst(enclosingInst) {}
 
     void handle(const NameSyntax& syntax) {
         // Enum values declared inside the override shadow outer names.
@@ -3312,13 +3313,28 @@ struct BindTypeNameVisitor : public SyntaxVisitor<BindTypeNameVisitor> {
         Lookup::name(syntax, ASTContext(sourceScope, LookupLocation::max), flags, sourceResult);
 
         if (!sourceResult.found || !sourceResult.found->isType() || sourceResult.hasError()) {
-            sourceScope.addDiag(diag::BindTypeParamNotFound, syntax.sourceRange())
-                << typeParam.name << targetType;
+            addNote(sourceScope.addDiag(diag::BindTypeParamNotFound, syntax.sourceRange())
+                    << typeParam.name << targetType);
         }
         else if (auto& sourceType = sourceResult.found->as<Type>();
                  !sourceType.isMatching(targetType)) {
-            sourceScope.addDiag(diag::BindTypeParamMismatch, syntax.sourceRange())
-                << typeParam.name << sourceType << targetType;
+            addNote(sourceScope.addDiag(diag::BindTypeParamMismatch, syntax.sourceRange())
+                    << typeParam.name << sourceType << targetType);
+        }
+    }
+
+    // Tells how the directive comes to apply to another instance than the one around it.
+    void addNote(Diagnostic& diag) {
+        auto target = targetContext.scope->getContainingInstance();
+        if (enclosingInst && target && target->parentInstance != enclosingInst) {
+            auto& scopeSym = sourceScope.asSymbol();
+            auto path = scopeSym.kind == SymbolKind::InstanceBody
+                            ? scopeSym.as<InstanceBodySymbol>()
+                                  .parentInstance->getHierarchicalPath()
+                            : scopeSym.getHierarchicalPath();
+            diag.addNote(diag::NoteBindReaches, diag.location)
+                << path << enclosingInst->getDefinition().name
+                << target->parentInstance->getHierarchicalPath();
         }
     }
 
@@ -3336,6 +3352,7 @@ struct BindTypeNameVisitor : public SyntaxVisitor<BindTypeNameVisitor> {
     const TypeParameterSymbol& typeParam;
     const ASTContext& targetContext;
     const Scope& sourceScope;
+    const InstanceSymbol* enclosingInst;
     flat_hash_set<std::string_view> enumValueNames;
 };
 
@@ -3370,7 +3387,8 @@ void Compilation::checkBindTargetParams(const syntax::BindDirectiveSyntax& synta
                         ASTContext targetContext(*inst.getParentScope(),
                                                  LookupLocation::before(inst),
                                                  ASTFlags::BindInstantiation);
-                        BindTypeNameVisitor visitor(typeParam, targetContext, scope);
+                        BindTypeNameVisitor visitor(typeParam, targetContext, scope,
+                                                    resolvedBind.enclosingInst);
                         ts->visit(visitor);
                     }
                 }

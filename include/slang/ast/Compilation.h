@@ -317,6 +317,9 @@ struct SLANG_EXPORT BindDirectiveInfo {
 
     /// Where a copy of the directive stands that targets the module of an instance around it.
     struct EnclosingTarget {
+        /// The hierarchical path of the scope that contains the directive.
+        std::string scopePath;
+
         /// The hierarchical path of the instance around it.
         std::string instancePath;
     };

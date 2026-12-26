@@ -7,12 +7,15 @@
 //------------------------------------------------------------------------------
 #include "slang/ast/ASTDiagMap.h"
 
+#include "slang/ast/Compilation.h"
 #include "slang/ast/symbols/CheckerSymbols.h"
 #include "slang/ast/symbols/CompilationUnitSymbols.h"
 #include "slang/ast/symbols/InstanceSymbols.h"
 #include "slang/ast/symbols/MemberSymbols.h"
+#include "slang/diagnostics/DeclarationsDiags.h"
 #include "slang/diagnostics/GeneralDiags.h"
 #include "slang/diagnostics/StatementsDiags.h"
+#include "slang/syntax/AllSyntax.h"
 #include "slang/util/SmallVector.h"
 
 namespace slang::ast {
@@ -96,6 +99,135 @@ Diagnostics ASTDiagMap::coalesce(const SourceManager* sourceManager) {
     return results;
 }
 
+// The closest instance or checker instance that contains the symbol, or null.
+static const InstanceSymbolBase* findParentInstance(const Symbol* symbol) {
+    while (symbol) {
+        if (symbol->kind == SymbolKind::InstanceBody)
+            return symbol->as<InstanceBodySymbol>().parentInstance;
+        if (symbol->kind == SymbolKind::CheckerInstanceBody)
+            return symbol->as<CheckerInstanceBodySymbol>().parentInstance;
+
+        auto scope = symbol->getParentScope();
+        symbol = scope ? &scope->asSymbol() : nullptr;
+    }
+    return nullptr;
+}
+
+static bool isFromBind(const InstanceSymbolBase& inst) {
+    if (inst.kind == SymbolKind::Instance)
+        return inst.as<InstanceSymbol>().body.flags.has(InstanceFlags::FromBind);
+    return inst.as<CheckerInstanceSymbol>().body.flags.has(InstanceFlags::FromBind);
+}
+
+static const Symbol* getParentSymbol(const Symbol& symbol) {
+    auto scope = symbol.getParentScope();
+    return scope ? &scope->asSymbol() : nullptr;
+}
+
+// The closest bound instance that is or contains the given one, or null.
+static const InstanceSymbolBase* findBoundInstance(const InstanceSymbolBase* inst) {
+    while (inst && !isFromBind(*inst))
+        inst = findParentInstance(getParentSymbol(*inst));
+    return inst;
+}
+
+static std::string_view getBoundName(const syntax::BindDirectiveSyntax& syntax) {
+    auto nameOf = [](auto& instantiation) -> std::string_view {
+        for (auto inst : instantiation.instances) {
+            if (inst->decl)
+                return inst->decl->name.valueText();
+        }
+        return "the instance"sv;
+    };
+
+    if (syntax.instantiation->kind == syntax::SyntaxKind::HierarchyInstantiation)
+        return nameOf(syntax.instantiation->as<syntax::HierarchyInstantiationSyntax>());
+    return nameOf(syntax.instantiation->as<syntax::CheckerInstantiationSyntax>());
+}
+
+// A bind directive that names the module around it also reaches the other instances of that
+// module [23.11], where the reader may not expect it. If that is how the diagnostic came
+// about, adds a note that tells where the directive stands and which instance it reaches.
+static bool addBindNote(Diagnostic& diag, const Symbol* symbol) {
+    for (auto& note : diag.notes) {
+        if (note.code == diag::NoteBindReaches)
+            return true;
+    }
+
+    auto inst = findParentInstance(symbol);
+    while (inst && inst->kind != SymbolKind::Instance)
+        inst = findParentInstance(getParentSymbol(*inst));
+
+    // The error can be about something in the text of the directive.
+    if (inst) {
+        auto& body = inst->as<InstanceSymbol>().body;
+        auto info = BindDirectiveInfo::findFromOtherInstance(body, diag.location);
+        if (!info) {
+            for (auto& note : diag.notes) {
+                if (note.code == diag::NotePreviousDefinition)
+                    info = BindDirectiveInfo::findFromOtherInstance(body, note.location);
+            }
+        }
+
+        if (info) {
+            auto name = body.getDefinition().name;
+            auto path = inst->getHierarchicalPath();
+            if (diag.code == diag::DuplicateBind) {
+                const BindDirectiveInfo* first = nullptr;
+                for (auto& other : body.getDefinition().bindDirectives) {
+                    if (!other.enclosingTarget || other.bindSyntax != info->bindSyntax)
+                        continue;
+
+                    if (!first) {
+                        first = &other;
+                        continue;
+                    }
+
+                    diag.addNote(diag::NoteBindCopies, diag.location)
+                        << first->enclosingTarget->scopePath << other.enclosingTarget->scopePath
+                        << path << getBoundName(*info->bindSyntax);
+                    return true;
+                }
+            }
+
+            if (diag.code == diag::BindUnderBind) {
+                auto bound = findBoundInstance(inst);
+                if (bound == inst) {
+                    diag.addNote(diag::NoteBindReachesSelf, info->bindSyntax->sourceRange())
+                        << info->enclosingTarget->scopePath << name << path;
+                    return true;
+                }
+
+                if (bound) {
+                    diag.addNote(diag::NoteBindReachesBound, info->bindSyntax->sourceRange())
+                        << info->enclosingTarget->scopePath << name << path
+                        << bound->getHierarchicalPath();
+                    return true;
+                }
+            }
+
+            diag.addNote(diag::NoteBindReaches, info->bindSyntax->sourceRange())
+                << info->enclosingTarget->scopePath << name << path;
+            return true;
+        }
+    }
+
+    // Or it can be about something in the instance that the directive adds.
+    if (auto bound = findBoundInstance(findParentInstance(symbol))) {
+        auto target = findParentInstance(getParentSymbol(*bound));
+        if (target && target->kind == SymbolKind::Instance) {
+            auto& body = target->as<InstanceSymbol>().body;
+            if (auto info = BindDirectiveInfo::findFromOtherInstance(body, bound->location)) {
+                diag.addNote(diag::NoteBindAdds, info->bindSyntax->sourceRange())
+                    << bound->getHierarchicalPath() << info->enclosingTarget->scopePath
+                    << body.getDefinition().name << target->getHierarchicalPath();
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void ASTDiagMap::coalesceGroup(Diagnostics& results, DiagCode code,
                                std::vector<Diagnostic>& diagList) {
     // Try to find a diagnostic in an instance that isn't at the top-level
@@ -153,6 +285,26 @@ void ASTDiagMap::coalesceGroup(Diagnostics& results, DiagCode code,
         }
     }
 
+    // One of the diagnostics is enough to explain the group, and it is
+    // best explained by an instance that a bind reached from elsewhere.
+    // Many warnings are errors for the driver, so they get the note too.
+    const size_t firstResult = results.size();
+    auto addBindNotes = [&] {
+        if (getDefaultSeverity(code) < DiagnosticSeverity::Warning)
+            return;
+
+        if (results.size() == firstResult + 1) {
+            for (auto& diag : diagList) {
+                if (addBindNote(results.back(), diag.symbol))
+                    break;
+            }
+        }
+        else {
+            for (size_t i = firstResult; i < results.size(); i++)
+                addBindNote(results[i], results[i].symbol);
+        }
+    };
+
     if (!differingArgs && found &&
         inst->as<InstanceSymbol>().getDefinition().getInstanceCount() > count) {
         // The diagnostic is present only in some instances, so include the coalescing
@@ -161,6 +313,7 @@ void ASTDiagMap::coalesceGroup(Diagnostics& results, DiagCode code,
         diag.symbol = inst;
         diag.coalesceCount = count;
         results.emplace_back(std::move(diag));
+        addBindNotes();
     }
     else {
         // Otherwise no coalescing. If we had differing arguments then set each
@@ -184,6 +337,7 @@ void ASTDiagMap::coalesceGroup(Diagnostics& results, DiagCode code,
                 results.emplace_back(std::move(d));
             }
         }
+        addBindNotes();
     }
 }
 
