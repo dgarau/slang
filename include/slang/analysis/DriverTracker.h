@@ -34,6 +34,7 @@ namespace slang::analysis {
 class AnalysisContext;
 class AnalyzedProcedure;
 class ValueDriver;
+struct ReportedOverlaps;
 
 enum class DriverFlags : uint16_t;
 enum class DriverKind : uint8_t;
@@ -114,7 +115,8 @@ private:
     void addDriver(AnalysisContext& context, DriverAlloc& driverAlloc, SymbolDriverMap& driverMap,
                    const ValueDriver& driver, SmallVector<HierPortDriver>& hierPortDrivers);
     bool checkOverlaps(AnalysisContext& context, const ast::ValueSymbol& symbol,
-                       const SymbolDriverMap& driverMap, const ValueDriver& driver, bool report);
+                       const SymbolDriverMap& driverMap, const ValueDriver& driver,
+                       ReportedOverlaps* reported);
     void noteHierPortDriver(AnalysisContext& context, DriverAlloc& driverAlloc,
                             const HierPortDriver& hierPortDriver);
     void applyInstanceSideEffect(AnalysisContext& context, DriverAlloc& driverAlloc,

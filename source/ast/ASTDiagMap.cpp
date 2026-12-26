@@ -16,9 +16,82 @@
 #include "slang/diagnostics/GeneralDiags.h"
 #include "slang/diagnostics/StatementsDiags.h"
 #include "slang/syntax/AllSyntax.h"
+#include "slang/text/CharInfo.h"
 #include "slang/util/SmallVector.h"
 
 namespace slang::ast {
+
+// Orders names so that v[2] comes before v[10].
+static bool naturalLess(std::string_view a, std::string_view b) {
+    size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size()) {
+        if (!isDecimalDigit(a[i]) || !isDecimalDigit(b[j])) {
+            if (a[i] != b[j])
+                return a[i] < b[j];
+            i++;
+            j++;
+            continue;
+        }
+
+        // Of two numbers without leading zeros the longer one is larger.
+        auto number = [](std::string_view str, size_t& pos) {
+            while (pos + 1 < str.size() && str[pos] == '0' && isDecimalDigit(str[pos + 1]))
+                pos++;
+            auto start = pos;
+            while (pos < str.size() && isDecimalDigit(str[pos]))
+                pos++;
+            return str.substr(start, pos - start);
+        };
+        auto left = number(a, i);
+        auto right = number(b, j);
+        if (left.size() != right.size())
+            return left.size() < right.size();
+        if (left != right)
+            return left < right;
+    }
+
+    // Names that differ only in leading zeros still need an order.
+    if (i < a.size() || j < b.size())
+        return i == a.size();
+    return a < b;
+}
+
+// One diagnostic stands for all of a group whose arguments may differ. If the first argument is
+// a name, say for which others it stands (SVMake K-3006).
+static void noteOtherNames(Diagnostic& diag, const std::vector<Diagnostic>& diagList) {
+    auto getName = [](const Diagnostic& d) -> const std::string* {
+        return d.args.empty() ? nullptr : std::get_if<std::string>(&d.args[0]);
+    };
+
+    auto name = getName(diag);
+    if (!name)
+        return;
+
+    std::vector<std::string_view> others;
+    for (auto& d : diagList) {
+        if (auto other = getName(d); other && *other != *name)
+            others.push_back(*other);
+    }
+    if (others.empty())
+        return;
+
+    std::ranges::sort(others, naturalLess);
+    others.erase(std::ranges::unique(others).begin(), others.end());
+
+    constexpr size_t MaxNames = 4;
+    std::string text;
+    for (size_t i = 0; i < std::min(others.size(), MaxNames); i++) {
+        if (i)
+            text += ", ";
+        text += "'";
+        text += others[i];
+        text += "'";
+    }
+    if (others.size() > MaxNames)
+        text += " and " + std::to_string(others.size() - MaxNames) + " more";
+
+    diag.addNote(diag::NoteAlsoReportedFor, diag.location) << text;
+}
 
 Diagnostic& ASTDiagMap::add(Diagnostic diag, bool& isNew) {
     auto [it, inserted] = map.try_emplace({diag.code, diag.location}, std::vector<Diagnostic>{});
@@ -235,6 +308,7 @@ void ASTDiagMap::coalesceGroup(Diagnostics& results, DiagCode code,
     const Diagnostic* found = nullptr;
     const Symbol* inst = nullptr;
     size_t count = 0;
+    flat_hash_set<const InstanceBodySymbol*> countedBodies;
     bool differingArgs = false;
     const bool checkDifferentArgs = !code.coalesceWithDifferingArgs();
 
@@ -274,8 +348,10 @@ void ASTDiagMap::coalesceGroup(Diagnostics& results, DiagCode code,
         SLANG_ASSERT(parent);
 
         // Instances that reused this body from the instance cache
-        // also have this diagnostic.
-        count += 1 + body.getNumCachedReuses();
+        // also have this diagnostic. A body can have several at one place, one
+        // per iteration of a loop generate, and is still one instance.
+        if (countedBodies.insert(&body).second)
+            count += 1 + body.getNumCachedReuses();
         if (auto scope = parent->getParentScope()) {
             auto& sym = scope->asSymbol();
             if (sym.kind != SymbolKind::Root && sym.kind != SymbolKind::CompilationUnit) {
@@ -312,6 +388,8 @@ void ASTDiagMap::coalesceGroup(Diagnostics& results, DiagCode code,
         Diagnostic diag = *found;
         diag.symbol = inst;
         diag.coalesceCount = count;
+        if (!checkDifferentArgs)
+            noteOtherNames(diag, diagList);
         results.emplace_back(std::move(diag));
         addBindNotes();
     }
@@ -326,6 +404,8 @@ void ASTDiagMap::coalesceGroup(Diagnostics& results, DiagCode code,
             Diagnostic d = *it;
             if (differingArgs)
                 d.coalesceCount = 1;
+            if (!checkDifferentArgs)
+                noteOtherNames(d, diagList);
             results.emplace_back(std::move(d));
         }
 

@@ -16,6 +16,8 @@
 #include "slang/ast/symbols/MemberSymbols.h"
 #include "slang/diagnostics/AnalysisDiags.h"
 #include "slang/text/SourceManager.h"
+#include "slang/util/FlatMap.h"
+#include "slang/util/Hash.h"
 
 namespace slang::analysis {
 
@@ -240,19 +242,31 @@ std::optional<InstanceDriverState> DriverTracker::getInstanceState(
     return state;
 }
 
-// The (code, location) pairs already reported for one new driver (SVMake K-2450).
-using ReportedOverlaps = SmallVector<std::pair<DiagCode, SourceLocation>, 4>;
+// What has been reported for the drivers of one symbol. A report is asked for here before its
+// diagnostic is built.
+struct ReportedOverlaps {
+    // For the driver now being added: each (code, location) once (SVMake K-2450).
+    SmallVector<std::pair<DiagCode, SourceLocation>, 4> atNewDriver;
 
-// Returns true if this (code, location) was already reported for the new driver, and
-// records it otherwise. Checked before a diagnostic is built.
-static bool alreadyReported(ReportedOverlaps& reported, DiagCode code, SourceLocation loc) {
-    for (auto& [c, l] : reported) {
-        if (c == code && l == loc)
-            return true;
+    // For the whole symbol: each earlier driver once per code. Every later driver that overlaps
+    // it finds the same problem at the same place, so N drivers followed by M others would
+    // otherwise build N * M diagnostics (SVMake K-3005). The key is the driver and not its
+    // location, since the iterations of a loop generate share that (SVMake K-3006).
+    flat_hash_set<std::tuple<DiagCode, const ValueDriver*>> atEarlierDriver;
+
+    // Returns true if a problem at @a place, one of the two overlapping drivers, still has to be
+    // reported, and records it.
+    bool add(DiagCode code, const ValueDriver& place, const ValueDriver& newDriver) {
+        if (&place != &newDriver)
+            return atEarlierDriver.emplace(code, &place).second;
+
+        auto entry = std::pair{code, place.getSourceRange().start()};
+        if (std::ranges::find(atNewDriver, entry) != atNewDriver.end())
+            return false;
+        atNewDriver.push_back(entry);
+        return true;
     }
-    reported.emplace_back(code, loc);
-    return false;
-}
+};
 
 // SVMake K-3000 (plan review L6): a conflict at a write in code that never runs says so, and why.
 static std::string_view unreachableReason(UnreachableCause cause) {
@@ -288,6 +302,9 @@ static void handleOverlap(AnalysisContext& context, const ValueSymbol& symbol,
                           const ValueDriver* first, const ValueDriver* second, bool isNet,
                           bool isUWire, bool isSingleDriverUDNT, const NetType* netType,
                           ReportedOverlaps& reported) {
+    // The branches below may swap the two so that the report is at the earlier driver.
+    auto& newDriver = *second;
+
     // The default handling case for mixed vs multiple assignments is below.
     // First check for more specialized cases here:
     // 1. If this is a non-uwire net for an input or output port
@@ -316,7 +333,7 @@ static void handleOverlap(AnalysisContext& context, const ValueSymbol& symbol,
         if (second->isInputPort() || first->flags.has(DriverFlags::OutputPort))
             std::swap(first, second);
 
-        if (alreadyReported(reported, code, second->getSourceRange().start()))
+        if (!reported.add(code, *second, newDriver))
             return;
 
         auto& diag = context.addDiag(symbol, code, second->getSourceRange());
@@ -342,7 +359,7 @@ static void handleOverlap(AnalysisContext& context, const ValueSymbol& symbol,
         if (second->isClockVar())
             std::swap(first, second);
 
-        if (alreadyReported(reported, diag::ClockVarTargetAssign, second->getSourceRange().start()))
+        if (!reported.add(diag::ClockVarTargetAssign, *second, newDriver))
             return;
 
         auto& diag = context.addDiag(symbol, diag::ClockVarTargetAssign, second->getSourceRange());
@@ -372,10 +389,10 @@ static void handleOverlap(AnalysisContext& context, const ValueSymbol& symbol,
     if (bothProcedural && !second->isInSingleDriverProcedure())
         std::swap(first, second);
 
-    auto secondRange = second->getSourceRange();
-    if (alreadyReported(reported, code, secondRange.start()))
+    if (!reported.add(code, *second, newDriver))
         return;
 
+    auto secondRange = second->getSourceRange();
     auto& diag = context.addDiag(symbol, code, secondRange);
 
     EvalContext evalCtx(symbol);
@@ -421,7 +438,7 @@ static void handleOverlap(AnalysisContext& context, const ValueSymbol& symbol,
 
 bool DriverTracker::checkOverlaps(AnalysisContext& context, const ValueSymbol& symbol,
                                   const SymbolDriverMap& driverMap, const ValueDriver& driver,
-                                  bool report) {
+                                  ReportedOverlaps* reported) {
     const bool isNet = symbol.kind == SymbolKind::Net;
     bool isUWire = false;
     bool isSingleDriverUDNT = false;
@@ -460,9 +477,11 @@ bool DriverTracker::checkOverlaps(AnalysisContext& context, const ValueSymbol& s
     // SVMake K-2450: every overlap with an earlier driver is a problem of its own (6.5: "it
     // shall be an error to have multiple continuous assignments or a mixture of procedural and
     // continuous assignments"), so the scan does not stop at the first one: a second continuous
-    // assignment behind a procedural writer was never reported. Each (code, reported location)
-    // is reported once per new driver, which is what the diagnostic map's coalescing shows anyway.
-    ReportedOverlaps reported;
+    // assignment behind a procedural writer was never reported. ReportedOverlaps leaves out
+    // what the diagnostic map's coalescing would not show anyway.
+    if (reported)
+        reported->atNewDriver.clear();
+
     bool foundProblem = false;
     auto end = driverMap.end();
     for (auto it = driverMap.find(driver.getBounds()); it != end; ++it) {
@@ -492,11 +511,11 @@ bool DriverTracker::checkOverlaps(AnalysisContext& context, const ValueSymbol& s
 
         if (isProblem) {
             foundProblem = true;
-            if (!report)
+            if (!reported)
                 break;
 
             handleOverlap(context, symbol, curr, &driver, isNet, isUWire, isSingleDriverUDNT,
-                          netType, reported);
+                          netType, *reported);
         }
     }
 
@@ -505,9 +524,31 @@ bool DriverTracker::checkOverlaps(AnalysisContext& context, const ValueSymbol& s
 
 void DriverTracker::reportConflicts(AnalysisContext& context, DriverAlloc& driverAlloc,
                                     const SourceManager* sourceManager) {
-    std::vector<const ValueSymbol*> symbols;
-    conflictSymbols.visit_all([&](auto symbol) { symbols.push_back(symbol); });
+    auto getLocKey = [&](SourceLocation loc) {
+        uint64_t bufferKey = 0;
+        if (sourceManager) {
+            loc = sourceManager->getFullyExpandedLoc(loc);
+            bufferKey = sourceManager->getSortKey(loc.buffer());
+        }
+        return std::pair{bufferKey, uint32_t(loc.offset())};
+    };
+
+    // The set is ordered by address. Where one place has a problem for several symbols, the
+    // first one reported gives the message its name, so go through them in the order of the
+    // source and the hierarchy (SVMake K-3006).
+    struct ConflictSymbol {
+        std::pair<uint64_t, uint32_t> loc;
+        std::string path;
+        const ValueSymbol* symbol;
+    };
+    std::vector<ConflictSymbol> symbols;
+    conflictSymbols.visit_all([&](auto symbol) {
+        symbols.push_back({getLocKey(symbol->location), symbol->getHierarchicalPath(), symbol});
+    });
     conflictSymbols.clear();
+    std::ranges::sort(symbols, [](auto& a, auto& b) {
+        return std::tie(a.loc, a.path) < std::tie(b.loc, b.path);
+    });
 
     struct SortKey {
         bool indirect;
@@ -525,7 +566,7 @@ void DriverTracker::reportConflicts(AnalysisContext& context, DriverAlloc& drive
     };
 
     std::vector<SortKey> keys;
-    for (auto symbol : symbols) {
+    for (auto& [_loc, _path, symbol] : symbols) {
         // Replay all of the drivers for this symbol in a deterministic order
         // (based on source location and hierarchy) so that the set of diagnostics
         // we report doesn't depend on the order in which they were originally added.
@@ -533,23 +574,18 @@ void DriverTracker::reportConflicts(AnalysisContext& context, DriverAlloc& drive
         // (see propagateIndirectDrivers) so we keep them last here as well.
         keys.clear();
         for (auto driver : getDrivers(*symbol)) {
-            auto loc = driver->getSourceRange().start();
-            uint64_t bufferKey = 0;
-            if (sourceManager) {
-                loc = sourceManager->getFullyExpandedLoc(loc);
-                bufferKey = sourceManager->getSortKey(loc.buffer());
-            }
-
-            keys.push_back({driver->flags.has(DriverFlags::ViaIndirectPort), bufferKey,
-                            uint32_t(loc.offset()), driver->getBounds(), driver->kind,
+            auto [bufferKey, offset] = getLocKey(driver->getSourceRange().start());
+            keys.push_back({driver->flags.has(DriverFlags::ViaIndirectPort), bufferKey, offset,
+                            driver->getBounds(), driver->kind,
                             uint32_t(driver->flags.bits()),
                             driver->containingSymbol->getHierarchicalPath(), driver});
         }
         std::ranges::sort(keys, [](auto& a, auto& b) { return a.tie() < b.tie(); });
 
         SymbolDriverMap driverMap;
+        ReportedOverlaps reported;
         for (auto& key : keys) {
-            checkOverlaps(context, *symbol, driverMap, *key.driver, /* report */ true);
+            checkOverlaps(context, *symbol, driverMap, *key.driver, &reported);
             driverMap.insert(key.driver->getBounds(), key.driver, driverAlloc);
         }
         driverMap.clear(driverAlloc);
@@ -641,7 +677,7 @@ void DriverTracker::addDriver(AnalysisContext& context, DriverAlloc& driverAlloc
     // Only check for overlap here; the actual diagnostics are issued later by
     // reportConflicts, since the order in which drivers arrive depends on thread
     // scheduling and we want diagnostics to be deterministic.
-    if (checkOverlaps(context, symbol, driverMap, driver, /* report */ false))
+    if (checkOverlaps(context, symbol, driverMap, driver, /* reported */ nullptr))
         conflictSymbols.insert(&symbol);
 
     driverMap.insert(bounds, &driver, driverAlloc);
