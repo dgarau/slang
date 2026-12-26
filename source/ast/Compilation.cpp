@@ -388,6 +388,21 @@ std::vector<const PackageSymbol*> Compilation::getPackages() const {
     return result;
 }
 
+// Returns true if a later cell of the same name replaced this one in a library that a library
+// map declares: "the last cell encountered shall be written to the library" [33.3.1]. The list
+// holds the last one first. A replaced cell is no part of the design.
+static bool isReplacedCell(const std::vector<Symbol*>& defList, const Symbol& symbol) {
+    auto lib = symbol.getSourceLibrary();
+    if (!lib || !lib->fromLibraryMap)
+        return false;
+
+    for (auto def : defList) {
+        if (def->getSourceLibrary() == lib)
+            return def != &symbol;
+    }
+    return false;
+}
+
 TimeScaleValue Compilation::getSimulationTimeUnit() const {
     // The simulation time unit is the smallest time precision used in the design [3.14.3].
     // Compilation units and packages that don't declare their own time scale only
@@ -415,7 +430,7 @@ TimeScaleValue Compilation::getSimulationTimeUnit() const {
 
     for (auto& [key, val] : definitionMap) {
         for (auto sym : val.first) {
-            if (sym->kind == SymbolKind::Definition)
+            if (sym->kind == SymbolKind::Definition && !isReplacedCell(val.first, *sym))
                 check(sym->as<DefinitionSymbol>().timeScale);
         }
     }
@@ -468,6 +483,8 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
     finalizing = true;
     auto guard = ScopeGuard([this] { finalizing = false; });
 
+    checkElemTimeScales();
+
     auto isValidTop = [&](auto& definition) {
         if (hasFlag(CompilationFlags::AllowInvalidTop))
             return true;
@@ -498,8 +515,11 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
                 // - Have no non-defaulted parameters
                 // - Not instantiated anywhere
                 // - Not in a library
-                if (defSym->kind != SymbolKind::Definition)
+                // - Not replaced by a later cell of its library, of whatever kind
+                if (defSym->kind != SymbolKind::Definition ||
+                    isReplacedCell(defList.first, *defSym)) {
                     continue;
+                }
 
                 auto& def = defSym->as<DefinitionSymbol>();
                 if (!def.sourceLibrary.isDefault ||
@@ -582,8 +602,10 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
 
                     const DefinitionSymbol* foundDef = nullptr;
                     for (auto defSym : defIt->second.first) {
-                        if (defSym->kind != SymbolKind::Definition)
+                        if (defSym->kind != SymbolKind::Definition ||
+                            isReplacedCell(defIt->second.first, *defSym)) {
                             continue;
+                        }
 
                         auto& def = defSym->as<DefinitionSymbol>();
                         if (&def.sourceLibrary == targetLib ||
@@ -643,8 +665,10 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
                 continue;
 
             for (auto defSym : defList.first) {
-                if (defSym->kind != SymbolKind::Definition)
+                if (defSym->kind != SymbolKind::Definition ||
+                    isReplacedCell(defList.first, *defSym)) {
                     continue;
+                }
 
                 auto& def = defSym->as<DefinitionSymbol>();
                 if (globalInstantiations.find(def.name) == globalInstantiations.end() &&
@@ -1079,8 +1103,10 @@ const DefinitionSymbol* Compilation::getDefinition(const ConfigBlockSymbol& conf
 
         const DefinitionSymbol* foundDef = nullptr;
         for (auto defSym : defIt->second.first) {
-            if (defSym->kind != SymbolKind::Definition)
+            if (defSym->kind != SymbolKind::Definition ||
+                isReplacedCell(defIt->second.first, *defSym)) {
                 continue;
+            }
 
             auto& def = defSym->as<DefinitionSymbol>();
             if (def.sourceLibrary.name == libName ||
@@ -1173,10 +1199,6 @@ void Compilation::createDefinition(const Scope& scope, LookupLocation location,
 
     auto targetScope = scope.asSymbol().kind == SymbolKind::CompilationUnit ? root.get() : &scope;
     definitionFromSyntax[&syntax][targetScope] = def;
-
-    const bool isRoot = targetScope == root.get();
-    if (isRoot)
-        checkElemTimeScale(def->timeScale, syntax.header->name.range());
 }
 
 void Compilation::insertDefinition(Symbol& symbol, const Scope& scope) {
@@ -1227,21 +1249,14 @@ void Compilation::insertDefinition(Symbol& symbol, const Scope& scope) {
                 auto vLib = vSym->getSourceLibrary();
                 if (vLib == symLib) {
                     // Duplicate in the same library. In a library a library map declares,
-                    // two cells of one name and kind (module, interface, program or
-                    // primitive alike) are not an error: "the last cell
+                    // two cells of one name are not an error, whatever their kinds (module,
+                    // interface, program or primitive; SVMake K-1554): "the last cell
                     // encountered shall be written to the library" with a warning
                     // (IEEE 1800-2023 33.3.1). Inserting the new one ahead of the old (below)
-                    // makes it the one lookups find. The keep-first shortcut further down is
+                    // makes it the one lookups find; isReplacedCell keeps the old one from
+                    // being anything else. The keep-first shortcut further down is
                     // for -v / -y library files, which a library map's library is not.
-                    auto sameCellKind = [&] {
-                        if (vSym->kind != symbol.kind)
-                            return false;
-                        if (symbol.kind != SymbolKind::Definition)
-                            return true;
-                        return vSym->as<DefinitionSymbol>().definitionKind ==
-                               symbol.as<DefinitionSymbol>().definitionKind;
-                    };
-                    if (symLib && symLib->fromLibraryMap && sameCellKind()) {
+                    if (symLib && symLib->fromLibraryMap) {
                         if (!warned) {
                             auto& diag = scope.addDiag(diag::DuplicateLibraryCell, symbol.location);
                             diag << symbol.name << symLib->name;
@@ -1251,10 +1266,7 @@ void Compilation::insertDefinition(Symbol& symbol, const Scope& scope) {
                         continue;
                     }
 
-                    // Not for a library a library map declares, whatever the kinds: there a
-                    // clash of different kinds reports below, as it does without the flag.
-                    if (hasFlag(CompilationFlags::AllowLibModuleRedefinition) &&
-                        !(symLib && symLib->fromLibraryMap)) {
+                    if (hasFlag(CompilationFlags::AllowLibModuleRedefinition)) {
                         // Silently keep the first definition and discard all subsequent ones,
                         // but only when the incoming duplicate comes from a library file.
                         if (symbol.kind == SymbolKind::Definition) {
@@ -1410,8 +1422,6 @@ const PackageSymbol& Compilation::createPackage(const Scope& scope,
         if (*existing != stdPkg)
             *existing = &package;
     }
-
-    checkElemTimeScale(package.timeScale, syntax.header->name.range());
 
     return package;
 }
@@ -2896,28 +2906,42 @@ void Compilation::checkModportExports(
     }
 }
 
-void Compilation::checkElemTimeScale(std::optional<TimeScale> timeScale, SourceRange sourceRange) {
-    if (timeScale) {
-        if (anyElemsWithTimescales)
-            return;
+void Compilation::checkElemTimeScales() {
+    // Either all design elements have a time scale or none has [3.14.2.3]. This runs once all
+    // of them are known: a cell that a later one replaced in its library is none of them, and
+    // neither its time scale nor the lack of one counts (SVMake K-1554).
+    bool anyWithTimeScale = false;
+    SmallVector<SourceRange> missing;
+    auto check = [&](const std::optional<TimeScale>& timeScale, const SyntaxNode* syntax) {
+        if (timeScale)
+            anyWithTimeScale = true;
+        else if (syntax)
+            missing.push_back(syntax->as<ModuleDeclarationSyntax>().header->name.range());
+    };
 
-        anyElemsWithTimescales = true;
-        for (auto& def : definitionMemory) {
-            auto& syntax = def->getSyntax()->as<ModuleDeclarationSyntax>();
-            checkElemTimeScale(def->timeScale, syntax.header->name.range());
+    for (auto& def : definitionMemory) {
+        auto scope = def->getParentScope();
+        if (!scope || (scope != root.get() &&
+                       scope->asSymbol().kind != SymbolKind::CompilationUnit)) {
+            continue;
         }
 
-        for (auto& [name, pkgs] : packageMap) {
-            for (auto package : pkgs) {
-                if (auto syntax = package->getSyntax()) {
-                    checkElemTimeScale(package->timeScale,
-                                       syntax->as<ModuleDeclarationSyntax>().header->name.range());
-                }
-            }
+        auto it = definitionMap.find({def->name, root.get()});
+        if (it == definitionMap.end() || !isReplacedCell(it->second.first, *def))
+            check(def->timeScale, def->getSyntax());
+    }
+
+    for (auto& [name, pkgs] : packageMap) {
+        for (auto package : pkgs) {
+            // The built-in std package has no syntax and takes no part.
+            if (auto syntax = package->getSyntax())
+                check(package->timeScale, syntax);
         }
     }
-    else if (anyElemsWithTimescales) {
-        root->addDiag(diag::MissingTimeScale, sourceRange);
+
+    if (anyWithTimeScale) {
+        for (auto range : missing)
+            root->addDiag(diag::MissingTimeScale, range);
     }
 }
 
@@ -3852,7 +3876,8 @@ Diagnostic* Compilation::errorMissingDef(std::string_view name, const Scope& sco
     // a config restricted the set of libraries that were searched.
     if (auto it = definitionMap.find({name, root.get()}); it != definitionMap.end()) {
         for (auto def : it->second.first) {
-            if (auto lib = def->getSourceLibrary()) {
+            auto lib = def->getSourceLibrary();
+            if (lib && !isReplacedCell(it->second.first, *def)) {
                 auto& note = diag.addNote(diag::NoteDefInUnsearchedLib, def->location);
                 note << name << lib->name;
             }
