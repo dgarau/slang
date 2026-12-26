@@ -10,6 +10,7 @@
 #include "slang/ast/symbols/MemberSymbols.h"
 #include "slang/ast/symbols/ParameterSymbols.h"
 #include "slang/ast/types/AllTypes.h"
+#include "slang/diagnostics/DiagnosticEngine.h"
 #include "slang/syntax/AllSyntax.h"
 #include "slang/text/SourceManager.h"
 #include <map>
@@ -4738,39 +4739,60 @@ TEST_CASE("Bind to the name of an enclosing module reaches every instance") {
     }
 }
 
-TEST_CASE("Bind to the name of an enclosing module, errors in the instances it reaches") {
+TEST_CASE("Bind to the name of an enclosing module, errors tell where it comes from") {
     const std::string two = "module t; hi #(1) c(); hi #(2) e(); endmodule\n";
     const std::string g = "module hi #(int P = 1); if (P == 2) begin : g ";
     struct Case {
         std::string text;
         DiagCode code;
+        DiagCode note;
+        std::vector<std::string> words;
     };
 
     const Case cases[] = {
-        {"module hi #(int P = 1); bind hi m b(); endmodule\n" + two, diag::DuplicateBind},
+        {"module hi #(int P = 1); bind hi m b(); endmodule\n" + two,
+         diag::DuplicateBind,
+         diag::NoteBindCopies,
+         {"'t.c'", "'t.e'", "so 'b' comes twice"}},
         {"module hi; bind hi m b(); endmodule module foo; hi hi(); endmodule "
          "module t; foo x(); foo y(); endmodule",
-         diag::DuplicateBind},
+         diag::DuplicateBind,
+         diag::NoteBindCopies,
+         {"'t.x.hi'", "'t.y.hi'"}},
         {"module hi #(int P = 1); if (P == 1) begin : g bind hi m b(); end else begin : h "
          "bind hi m b(); end endmodule\n" +
              two,
-         diag::Redefinition},
+         diag::Redefinition,
+         diag::NoteBindReaches,
+         {"the bind directive in 't.", "every instance of 'hi', here 't."}},
         {g + "bind hi m b(); end endmodule module m3; hi #(1) h(); endmodule "
              "module t; hi #(2) e(); bind t m3 z(); endmodule",
-         diag::BindUnderBind},
+         diag::BindUnderBind,
+         diag::NoteBindReachesBound,
+         {"'t.e.g'", "here 't.z.h'", "bound instance 't.z'"}},
+        {g + "bind hi hi b(); end endmodule\n" + two,
+         diag::BindUnderBind,
+         diag::NoteBindReachesSelf,
+         {"'t.e.g'", ".b', which is itself bound"}},
         {g + "bind hi mg #(P) b(); end endmodule "
              "module mg #(int P = 1); if (P != 2) $error(\"K\"); endmodule\n" +
              two,
-         diag::ErrorTask},
+         diag::ErrorTask,
+         diag::NoteBindAdds,
+         {"'t.c.b'", "'t.e.g'", "here 't.c'"}},
         {"module hi #(int P = 1); typedef logic [P:0] w; w q; if (P == 2) begin : g "
          "bind hi mt #(.T(w)) b(.x(q)); end endmodule "
-         "module mt #(type T = int)(input T x); endmodule\n" +
+             "module mt #(type T = int)(input T x); endmodule\n" +
              two,
-         diag::BindTypeParamMismatch},
+         diag::BindTypeParamMismatch,
+         diag::NoteBindReaches,
+         {"'t.e.g'", "here 't.c'"}},
         {g + "logic s; bind hi mx b(.x(g.s)); end endmodule "
              "module mx(input x); endmodule\n" +
              two,
-         diag::BindRefUntakenBlock},
+         diag::BindRefUntakenBlock,
+         diag::NoteBindReaches,
+         {"'t.e.g'", "here 't.c'"}},
     };
 
     for (auto& c : cases) {
@@ -4781,9 +4803,26 @@ TEST_CASE("Bind to the name of an enclosing module, errors in the instances it r
         Compilation compilation(options);
         compilation.addSyntaxTree(tree);
 
-        auto diags = compilation.getAllDiagnostics().filter(DefaultIgnoreWarnings);
-        REQUIRE(diags.size() == 1);
-        CHECK(diags[0].code == c.code);
+        size_t errors = 0;
+        size_t notes = 0;
+        std::string noteText;
+        DiagnosticEngine engine(*compilation.getSourceManager());
+        for (auto& diag : compilation.getAllDiagnostics().filter(DefaultIgnoreWarnings)) {
+            errors++;
+            CHECK(diag.code == c.code);
+            for (auto& note : diag.notes) {
+                if (note.code == c.note) {
+                    notes++;
+                    noteText = engine.formatMessage(note);
+                }
+            }
+        }
+        CHECK(errors == 1);
+        CHECK(notes == 1);
+        for (auto& word : c.words) {
+            INFO(noteText);
+            CHECK(noteText.find(word) != std::string::npos);
+        }
     }
 }
 
