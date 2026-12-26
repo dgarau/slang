@@ -314,6 +314,21 @@ struct SLANG_EXPORT BindDirectiveInfo {
     /// What the instance rules that can select a bound instance bind it to,
     /// by the syntax node of the rule. The path decides which one applies.
     std::shared_ptr<const BindInstanceRules> instanceRules;
+
+    /// Where a copy of the directive stands that targets the module of an instance around it.
+    struct EnclosingTarget {
+        /// The hierarchical path of the instance around it.
+        std::string instancePath;
+    };
+
+    /// Set if the target was found as the module of an instance around the directive (23.8).
+    /// The bind reaches all other instances of that module as well (23.11).
+    std::shared_ptr<const EnclosingTarget> enclosingTarget;
+
+    /// Finds the directive with the given location in its text that reaches the target only
+    /// because it stands in another instance of the target's module.
+    static const BindDirectiveInfo* findFromOtherInstance(const InstanceBodySymbol& target,
+                                                          SourceLocation location);
 };
 
 /// The outcome of resolving the instantiation of a bind directive under
@@ -1139,7 +1154,17 @@ private:
         DefinitionLookupResult instanceDef;
         const DefinitionSymbol* defTarget = nullptr;
         const ResolvedConfig* resolvedConfig = nullptr;
+
+        // Set if the target was found as the module of this instance around the directive.
+        const InstanceSymbol* enclosingInst = nullptr;
+
+        // Set if that directive is in the body that stands for a virtual interface type. It
+        // isn't part of the design, so it is not another copy of the directive (25.9).
+        bool isInVirtualIface = false;
     };
+
+    // One bind directive and the module it targets.
+    using BindCopyKey = std::pair<const syntax::BindDirectiveSyntax*, const DefinitionSymbol*>;
 
     // Resolves a definition for a bind directive under a config. That happens in the scope of the
     // directive but for instances elsewhere, so nothing is reported and no rule is marked as
@@ -1394,6 +1419,9 @@ private:
     // set from the top definitions before any top instance is created.
     const ConfigBlockSymbol* virtualIfaceConfigBlock = nullptr;
     std::span<const SourceLibrary* const> virtualIfaceLiblist;
+
+    // The number of top definitions, set before any instance is created.
+    size_t numTopDefs = 0;
 
     // A list of assignments via hierarchical reference.
     std::vector<const HierarchicalReference*> hierarchicalAssignments;

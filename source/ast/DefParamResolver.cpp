@@ -671,6 +671,8 @@ void Compilation::resolveDefParamsAndBinds() {
         // can cause the compilation to add more entries to the list (for recursive
         // module instantiations).
         binds.clear();
+        SLANG_ASSERT(numTopDefs == 0 || numTopDefs == c.numTopDefs);
+        numTopDefs = c.numTopDefs;
         auto bindDirs = c.bindDirectives;
         numBindsSaved = bindDirs.size();
 
@@ -684,9 +686,17 @@ void Compilation::resolveDefParamsAndBinds() {
             return it->second;
         };
 
+        flat_hash_map<BindCopyKey, size_t> bindCopies;
         for (auto [syntax, scope] : bindDirs) {
             ResolvedBind resolvedBind;
             c.resolveBindTargets(*syntax, *scope, resolvedBind);
+            if (resolvedBind.isInVirtualIface)
+                continue;
+
+            // Two copies of one directive for a module are enough to report them. Each instance
+            // of the module gets all that are kept here, and there can be one copy in each.
+            if (resolvedBind.defTarget && ++bindCopies[{syntax, resolvedBind.defTarget}] > 2)
+                continue;
 
             auto bindConfig = resolvedBind.resolvedConfig;
             const HierarchyInstantiationSyntax* instantiation = nullptr;
@@ -720,6 +730,10 @@ void Compilation::resolveDefParamsAndBinds() {
 
             BindDirectiveInfo info;
             info.bindSyntax = syntax;
+            if (auto inst = resolvedBind.enclosingInst) {
+                info.enclosingTarget = std::make_shared<BindDirectiveInfo::EnclosingTarget>(
+                    BindDirectiveInfo::EnclosingTarget{inst->getHierarchicalPath()});
+            }
 
             const SourceLibrary* targetLib = nullptr;
             if (!resolvedBind.instTargets.empty()) {
