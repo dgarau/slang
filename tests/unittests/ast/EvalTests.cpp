@@ -2395,6 +2395,11 @@ TEST_CASE("Eval atoreal and realtoa") {
     CHECK(atoreal("1.5.5") == 1.5);
     CHECK(atoreal("12") == 12.0);
 
+    // A subnormal value is a value like any other (SVMake K-4428).
+    CHECK(atoreal("1.0e-308") == 1.0e-308);
+    CHECK(atoreal("-1.0e-308") == -1.0e-308);
+    CHECK(atoreal("1.0e-400") == 0.0);
+
     // A leading sign is accepted.
     CHECK(atoreal("-1.5") == -1.5);
     CHECK(atoreal("+1.5") == 1.5);
