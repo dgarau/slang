@@ -177,6 +177,11 @@ public:
         /// Set to true if the expression is known to be always false.
         bool isAlwaysFalse = false;
 
+        /// The possible lengths of a match in clock ticks, if they are known. This and the
+        /// status depend on each other, so one pass over the expression computes both.
+        /// Combining two results leaves it alone.
+        std::optional<SequenceRange> length;
+
         NondegeneracyCheckResult& operator|=(const NondegeneracyCheckResult& rhs) {
             status |= rhs.status;
             if (!noMatchRange.start()) {
@@ -294,7 +299,6 @@ public:
         AssertionExpr(AssertionExprKind::Invalid), child(child) {}
 
     NondegeneracyCheckResult checkNondegeneracyImpl() const { return {}; }
-    std::optional<SequenceRange> computeSequenceLengthImpl() const { return {}; }
     bool canSucceedVacuouslyImpl() const { return false; }
     bool isEquivalentImpl(const InvalidAssertionExpr&) const { return true; }
 
@@ -349,13 +353,15 @@ public:
     /// Set to true if the sequence expression is a known `false` constant value.
     bool isNullExpr;
 
+    /// Set to true if the sequence expression is a known `true` constant value.
+    bool isTrueExpr;
+
     SimpleAssertionExpr(const Expression& expr, std::optional<SequenceRepetition> repetition,
-                        bool isNullExpr = false) :
+                        bool isNullExpr = false, bool isTrueExpr = false) :
         AssertionExpr(AssertionExprKind::Simple), expr(expr), repetition(repetition),
-        isNullExpr(isNullExpr) {}
+        isNullExpr(isNullExpr), isTrueExpr(isTrueExpr) {}
 
     NondegeneracyCheckResult checkNondegeneracyImpl() const;
-    std::optional<SequenceRange> computeSequenceLengthImpl() const;
     bool canSucceedVacuouslyImpl() const;
     bool isEquivalentImpl(const SimpleAssertionExpr& rhs) const;
 
@@ -394,7 +400,6 @@ public:
         AssertionExpr(AssertionExprKind::SequenceConcat), elements(elements) {}
 
     NondegeneracyCheckResult checkNondegeneracyImpl() const;
-    std::optional<SequenceRange> computeSequenceLengthImpl() const;
     bool canSucceedVacuouslyImpl() const { return false; }
     bool isEquivalentImpl(const SequenceConcatExpr& rhs) const;
 
@@ -431,7 +436,6 @@ public:
         matchItems(matchItems) {}
 
     NondegeneracyCheckResult checkNondegeneracyImpl() const;
-    std::optional<SequenceRange> computeSequenceLengthImpl() const;
     bool canSucceedVacuouslyImpl() const { return false; }
     bool isEquivalentImpl(const SequenceWithMatchExpr& rhs) const;
 
@@ -469,7 +473,6 @@ public:
         AssertionExpr(AssertionExprKind::Unary), op(op), expr(expr), range(range) {}
 
     NondegeneracyCheckResult checkNondegeneracyImpl() const { return {}; }
-    std::optional<SequenceRange> computeSequenceLengthImpl() const { return {}; }
     bool canSucceedVacuouslyImpl() const;
     bool isEquivalentImpl(const UnaryAssertionExpr& rhs) const;
 
@@ -510,7 +513,6 @@ public:
         opRange(opRange) {}
 
     NondegeneracyCheckResult checkNondegeneracyImpl() const;
-    std::optional<SequenceRange> computeSequenceLengthImpl() const;
     bool canSucceedVacuouslyImpl() const;
     bool isEquivalentImpl(const BinaryAssertionExpr& rhs) const;
 
@@ -545,11 +547,6 @@ public:
         AssertionExpr(AssertionExprKind::FirstMatch), seq(seq), matchItems(matchItems) {}
 
     NondegeneracyCheckResult checkNondegeneracyImpl() const;
-
-    std::optional<SequenceRange> computeSequenceLengthImpl() const {
-        return seq.computeSequenceLength();
-    }
-
     bool canSucceedVacuouslyImpl() const { return false; }
     bool isEquivalentImpl(const FirstMatchAssertionExpr& rhs) const;
 
@@ -581,10 +578,6 @@ public:
         AssertionExpr(AssertionExprKind::Clocking), clocking(clocking), expr(expr) {}
 
     NondegeneracyCheckResult checkNondegeneracyImpl() const { return expr.checkNondegeneracy(); }
-
-    std::optional<SequenceRange> computeSequenceLengthImpl() const {
-        return expr.computeSequenceLength();
-    }
 
     bool canSucceedVacuouslyImpl() const { return expr.canSucceedVacuously(); }
     bool isEquivalentImpl(const ClockingAssertionExpr& rhs) const;
@@ -625,7 +618,6 @@ public:
         AssertionExpr(AssertionExprKind::StrongWeak), expr(expr), strength(strength) {}
 
     NondegeneracyCheckResult checkNondegeneracyImpl() const { return {}; }
-    std::optional<SequenceRange> computeSequenceLengthImpl() const { return {}; }
     bool canSucceedVacuouslyImpl() const { return false; }
     bool isEquivalentImpl(const StrongWeakAssertionExpr& rhs) const;
 
@@ -663,7 +655,6 @@ public:
         isSync(isSync) {}
 
     NondegeneracyCheckResult checkNondegeneracyImpl() const { return {}; }
-    std::optional<SequenceRange> computeSequenceLengthImpl() const { return {}; }
     bool canSucceedVacuouslyImpl() const { return true; }
     bool isEquivalentImpl(const AbortAssertionExpr& rhs) const;
 
@@ -699,7 +690,6 @@ public:
         elseExpr(elseExpr) {}
 
     NondegeneracyCheckResult checkNondegeneracyImpl() const { return {}; }
-    std::optional<SequenceRange> computeSequenceLengthImpl() const { return {}; }
     bool canSucceedVacuouslyImpl() const;
     bool isEquivalentImpl(const ConditionalAssertionExpr& rhs) const;
 
@@ -746,7 +736,6 @@ public:
     }
 
     NondegeneracyCheckResult checkNondegeneracyImpl() const { return {}; }
-    std::optional<SequenceRange> computeSequenceLengthImpl() const { return {}; }
     bool canSucceedVacuouslyImpl() const;
     bool isEquivalentImpl(const CaseAssertionExpr& rhs) const;
 
@@ -784,7 +773,6 @@ public:
         AssertionExpr(AssertionExprKind::DisableIff), condition(condition), expr(expr) {}
 
     NondegeneracyCheckResult checkNondegeneracyImpl() const { return {}; }
-    std::optional<SequenceRange> computeSequenceLengthImpl() const { return {}; }
     bool canSucceedVacuouslyImpl() const { return expr.canSucceedVacuously(); }
     bool isEquivalentImpl(const DisableIffAssertionExpr& rhs) const;
 

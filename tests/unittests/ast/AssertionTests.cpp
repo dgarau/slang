@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Test.h"
+#include <chrono>
 #include <fmt/format.h>
 
 #include "slang/ast/ASTVisitor.h"
@@ -1833,6 +1834,71 @@ endmodule
     test("case (b) 1'b0: 1 ##1 b; 1'b1: a and b; default: 1[*0] |-> b; endcase",
          diag::SeqOnlyEmpty);
     test("disable iff (clk) a");
+
+    // SVMake K-208: b[=0] is b[->0] ##1 !b[*0:$] (F.3.4.2.3), which has matches of one or
+    // more clock ticks, where b is false.
+    test("a[=0] |-> b");
+    test("a[=0:2] |-> b");
+    test("a[=0]", diag::SeqEmptyMatch);
+    test("a ##0 b[=0] |-> c");
+    test("1'b0[=0] |-> b");
+    test("1'b0[=0:$] |-> b");
+    test("1'b1[=0] |-> b", diag::SeqOnlyEmpty);
+    test("1'b1[=0:1] |-> b");
+    test("a[->0] |-> b", diag::SeqOnlyEmpty);
+    test("a[->0:1] |-> b");
+    test("1'b0[*0:1] |-> b", diag::SeqNoMatch);
+    test("1'b0[->0:1] |-> b", diag::SeqNoMatch);
+
+    // Only the empty match, by the length of the whole sequence.
+    test("(a[*0] ##1 b[*0]) |-> c", diag::SeqOnlyEmpty);
+    test("(a[*0] ##[0:1] b[->0]) |-> c", diag::SeqOnlyEmpty);
+    test("(a[*0] or b[*0]) |-> c", diag::SeqOnlyEmpty);
+    test("(a[*0] and b[*0]) |-> c", diag::SeqOnlyEmpty);
+    test("(a[*0:1] intersect b[*0]) |-> c", diag::SeqOnlyEmpty);
+    test("(a[*0] within b[*0]) |-> c", diag::SeqOnlyEmpty);
+    test("(a throughout b[*0]) |-> c", diag::SeqOnlyEmpty);
+    test("first_match(a[*0]) |-> c", diag::SeqOnlyEmpty);
+    test("(a[=2])[*0] |-> c", diag::SeqOnlyEmpty);
+    test("(a[*0])[*0:$] |-> c", diag::SeqOnlyEmpty);
+    test("(a[*0])[+] |-> c", diag::SeqOnlyEmpty);
+    test("(a[*0] ##1 b[*0]) |=> c");
+    test("(a[*0] ##1 b[*0]) #-# c", diag::SeqOnlyEmpty);
+
+    // One side that has more than the empty match is enough where the operator lets it.
+    test("(a[*0] ##1 b[*0:1]) |-> c");
+    test("(a[*0] ##2 b[*0]) |-> c");
+    test("(a[*0] ##[1:2] b[*0]) |-> c");
+    test("(a[*0] or b) |-> c");
+    test("(a[*0] or b[=0]) |-> c");
+    test("(a[*0] and b[*0:1]) |-> c");
+    test("(a[*0:1] intersect b[=0]) |-> c");
+    test("(a[*0] within b[*0:1]) |-> c");
+    test("(a[=0] within b[*2]) |-> c");
+
+    // An empty match is the earliest, so first_match has no other beside it (16.9.8).
+    test("first_match(a[*0:1]) |-> c", diag::SeqOnlyEmpty);
+    test("first_match(a[=0]) |-> c", diag::SeqOnlyEmpty);
+    test("first_match(a ##[0:1] b) |-> c");
+
+    // A leading delay has clock ticks of its own.
+    test("##1 a[*0] ##0 b |-> c");
+    test("##[0:1] a[*0] ##0 b |-> c");
+    test("##0 a[*0] ##0 b |-> c", diag::SeqNoMatch);
+
+    // Repeated from zero times, a sequence without a match has the empty one.
+    test("(b intersect a[->0]) |-> c", diag::SeqNoMatch);
+    test("(b intersect a[->0])[*1:2] |-> c", diag::SeqNoMatch);
+    test("(b intersect a[->0])[*0:1] ##1 a |-> c");
+    test("(b ##0 (b throughout a[->0]))[*0] |-> c", diag::SeqOnlyEmpty);
+    test("(b intersect a[->0])[*0:1]", diag::SeqEmptyMatch);
+    test("(b ##0 a[*0])[*0:1] |-> c", diag::SeqOnlyEmpty);
+    test("((b ##0 a[*0])[*0:$] ##1 a[*0]) |-> c", diag::SeqOnlyEmpty);
+    test("(1'b0 ##1 a)[*0:1] ##1 b |-> c", diag::SeqNoMatch);
+    test("((1'b0[*0:1] ##1 a) or (b intersect a[->0])) |-> c");
+    test("(1'b0 or (b intersect a[->0]))[*0] |-> c", diag::SeqOnlyEmpty);
+    test("(1'b0 or 1'b0) |-> c", diag::SeqNoMatch);
+    test("((a intersect ##2 b) or (b intersect a[->0])) |-> c", diag::SeqNoMatch);
 }
 
 TEST_CASE("Sequence nondegeneracy tests 3") {
@@ -2982,4 +3048,49 @@ TEST_CASE("SVMake K-4413: a clocking event that is cut short is reported where i
 
     check("@clk[1");
     check("@( *");
+}
+
+TEST_CASE("Nested sequences are checked in time that does not multiply with the depth") {
+    // SVMake K-208: the status of a sequence and its length depend on each other. If one asks for
+    // the other again at each level, the time grows by a factor per level: minutes at depth 20.
+    // A single pass takes far less than a second for all depths together, so the bound is generous
+    // and does not depend on the machine. The depth grows by one, so that a failure ends soon.
+    using namespace std::chrono;
+    auto check = [](const std::string& declarations, const std::string& sequence) {
+        auto tree = SyntaxTree::fromText("module m(input logic clk, a, b, c);\n" + declarations +
+                                         "assert property (@(posedge clk) b ##1 " + sequence +
+                                         " |-> c);\nendmodule\n");
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+        NO_COMPILATION_ERRORS;
+    };
+
+    const std::pair<std::string_view, std::string_view> shapes[] = {
+        {"(", ")[*0:1]"},
+        {"((", ") or b)[*0:1]"},
+        {"((", ") ##1 b)[*0:1]"},
+        {"first_match((", ")[*0:1])"},
+        {"first_match(b throughout (", "))"},
+    };
+    const auto start = steady_clock::now();
+    auto inTime = [&] { return steady_clock::now() - start < seconds(20); };
+
+    for (auto [before, after] : shapes) {
+        INFO(before << "x" << after);
+        std::string sequence = "a[*0:1]";
+        for (int depth = 1; depth <= 40; depth++) {
+            INFO("depth " << depth);
+            sequence = std::string(before) + sequence + std::string(after);
+            check("", sequence);
+            REQUIRE(inTime());
+        }
+    }
+
+    std::string named = "sequence s0; a[*0:1]; endsequence\n";
+    for (int depth = 1; depth <= 40; depth++) {
+        INFO("named, depth " << depth);
+        named += fmt::format("sequence s{}; (s{} ##1 b)[*0:1]; endsequence\n", depth, depth - 1);
+        check(named, fmt::format("s{}", depth));
+        REQUIRE(inTime());
+    }
 }
