@@ -34,17 +34,17 @@ struct NondegeneracyCheckVisitor {
         if (expr.bad())
             return {};
 
-        return expr.checkNondegeneracyImpl();
-    }
-};
-
-struct SequenceLengthVisitor {
-    template<typename T>
-    std::optional<SequenceRange> visit(const T& expr) {
-        if (expr.bad())
-            return std::nullopt;
-
-        return expr.computeSequenceLengthImpl();
+        // A sequence that admits an empty match and whose longest match has no clock tick
+        // admits only that one, however it is composed (SVMake K-208). A length the code does
+        // not know, or knows only as a bound, leaves the flag as the expression gave it.
+        // The status and the length come from one visit of each operand: with a visit for
+        // each of the two, the work would multiply at every level of nesting.
+        auto result = expr.checkNondegeneracyImpl();
+        if (result.status.has(NondegeneracyStatus::AdmitsEmpty) && result.length &&
+            result.length->max == 0u) {
+            result.status |= NondegeneracyStatus::AcceptsOnlyEmpty;
+        }
+        return result;
     }
 };
 
@@ -384,8 +384,7 @@ AssertionExpr::NondegeneracyCheckResult AssertionExpr::checkNondegeneracy() cons
 }
 
 std::optional<SequenceRange> AssertionExpr::computeSequenceLength() const {
-    SequenceLengthVisitor visitor;
-    return visit(visitor);
+    return checkNondegeneracy().length;
 }
 
 bool AssertionExpr::canSucceedVacuously() const {
@@ -652,7 +651,10 @@ AssertionExpr::NondegeneracyCheckResult SequenceRepetition::checkNondegeneracy()
     bitmask<NondegeneracyStatus> res;
     if (range.min == 0u) {
         res = NondegeneracyStatus::AdmitsEmpty;
-        if (range.max == 0u)
+
+        // b[=0] is b[->0] ##1 !b[*0:$], which matches wherever b is false
+        // (F.3.4.2.3; SVMake K-208).
+        if (range.max == 0u && kind != Nonconsecutive)
             res |= NondegeneracyStatus::AcceptsOnlyEmpty;
     }
     return {res, {}, false};
@@ -663,7 +665,10 @@ SequenceRange SequenceRepetition::applyTo(SequenceRange res) const {
 
     // A goto or nonconsecutive repetition can wait any number of cycles
     // between matches of its operand, so only a consecutive one is bounded.
-    if (res.max && range.max && kind == Consecutive)
+    // Without any match to wait for, a goto repetition is empty.
+    if (kind != Nonconsecutive && (range.max == 0u || (kind == Consecutive && res.max == 0u)))
+        res.max = 0;
+    else if (res.max && range.max && kind == Consecutive)
         res.max = checkedMulU32(*res.max, *range.max);
     else
         res.max.reset();
@@ -724,14 +729,19 @@ AssertionExpr& SimpleAssertionExpr::fromSyntax(const SimpleSequenceExprSyntax& s
     }
 
     const auto evaluatedValue = context.tryEval(expr);
-    return *comp.emplace<SimpleAssertionExpr>(expr, repetition, evaluatedValue.isFalse());
+    return *comp.emplace<SimpleAssertionExpr>(expr, repetition, evaluatedValue.isFalse(),
+                                              evaluatedValue.isTrue());
 }
 
 AssertionExpr::NondegeneracyCheckResult SimpleAssertionExpr::checkNondegeneracyImpl() const {
     // If simple sequence expression can be evaluated to false
-    // then it admits no possible match.
+    // then it admits no possible match, unless it is repeated b[=0:n]:
+    // that also matches where b is false (F.3.4.2.3; SVMake K-208).
     NondegeneracyCheckResult result;
-    if (isNullExpr) {
+    const bool matchesWhereFalse = repetition &&
+                                   repetition->kind == SequenceRepetition::Nonconsecutive &&
+                                   repetition->range.min == 0;
+    if (isNullExpr && !matchesWhereFalse) {
         result.status |= NondegeneracyStatus::AdmitsNoMatch;
         if (syntax) {
             result.noMatchRange = syntax->sourceRange();
@@ -742,30 +752,32 @@ AssertionExpr::NondegeneracyCheckResult SimpleAssertionExpr::checkNondegeneracyI
     if (repetition)
         result |= repetition->checkNondegeneracy();
 
+    SequenceRange length;
+    length.min = 1;
+    length.max = 1;
+
     if (expr.kind == ExpressionKind::AssertionInstance) {
         auto& aie = expr.as<AssertionInstanceExpression>();
-        if (aie.type->isSequenceType())
-            result |= aie.body.checkNondegeneracy();
-    }
-    return result;
-}
-
-std::optional<SequenceRange> SimpleAssertionExpr::computeSequenceLengthImpl() const {
-    SequenceRange res;
-    res.min = 1;
-    res.max = 1;
-
-    if (expr.kind == ExpressionKind::AssertionInstance) {
-        if (auto& aie = expr.as<AssertionInstanceExpression>(); aie.type->isSequenceType()) {
-            if (auto aieSeqLength = aie.body.computeSequenceLength())
-                res = *aieSeqLength;
+        if (aie.type->isSequenceType()) {
+            const auto body = aie.body.checkNondegeneracy();
+            result |= body;
+            if (body.length)
+                length = *body.length;
         }
     }
 
-    if (repetition)
-        res = repetition->applyTo(res);
+    if (repetition) {
+        length = repetition->applyTo(length);
 
-    return res;
+        // The only match of b[=0] beside those where b is false is the empty one.
+        if (isTrueExpr && repetition->kind == SequenceRepetition::Nonconsecutive &&
+            repetition->range.max == 0u) {
+            length.max = 0;
+        }
+    }
+
+    result.length = length;
+    return result;
 }
 
 bool SimpleAssertionExpr::canSucceedVacuouslyImpl() const {
@@ -845,6 +857,58 @@ AssertionExpr& SequenceConcatExpr::fromSyntax(const DelayedSequenceExprSyntax& s
     return *result;
 }
 
+namespace {
+
+// Adds up the length of a concatenation, element by element.
+struct ConcatLength {
+    // Lengths are counted in clock ticks, inclusive of both ends, so a single
+    // boolean has length 1 and an empty match has length 0. For (s1 ##n s2)
+    // the length is l1 + n + l2 - 1, which also holds when either side is an
+    // empty match since (empty ##n s) is equivalent to (##(n-1) s) and
+    // (s ##n empty) is equivalent to (s ##(n-1) `true) [16.9.2.1].
+    // A leading delay (##n s) behaves like (`true ##n s), which is n + l2.
+    static uint64_t combine(uint64_t acc, uint64_t delay, uint64_t len, bool first) {
+        if (first)
+            return delay + len;
+        auto total = acc + delay + len;
+        return total == 0 ? 0 : total - 1;
+    }
+
+    void add(const SequenceRange& delay, const std::optional<SequenceRange>& len) {
+        if (!len) {
+            known = false;
+            return;
+        }
+
+        minLen = combine(minLen, delay.min, len->min, first);
+        if (!delay.max || !len->max)
+            unbounded = true;
+        else if (!unbounded)
+            maxLen = combine(maxLen, *delay.max, *len->max, first);
+
+        first = false;
+    }
+
+    std::optional<SequenceRange> get() const {
+        if (!known)
+            return {};
+
+        SequenceRange res;
+        res.min = uint32_t(std::min<uint64_t>(minLen, UINT32_MAX));
+        if (!unbounded)
+            res.max = uint32_t(std::min<uint64_t>(maxLen, UINT32_MAX));
+        return res;
+    }
+
+private:
+    uint64_t minLen = 0, maxLen = 0;
+    bool unbounded = false;
+    bool first = true;
+    bool known = true;
+};
+
+} // namespace
+
 AssertionExpr::NondegeneracyCheckResult SequenceConcatExpr::checkNondegeneracyImpl() const {
     NondegeneracyCheckResult result;
     bool admitsEmpty = true;
@@ -854,6 +918,10 @@ AssertionExpr::NondegeneracyCheckResult SequenceConcatExpr::checkNondegeneracyIm
 
     auto leftNondegen = left->sequence->checkNondegeneracy();
     auto leftNondegenSt = leftNondegen.status;
+
+    ConcatLength length;
+    length.add(left->delay, leftNondegen.length);
+
     if (left->delay.min != 0 || !leftNondegenSt.has(NondegeneracyStatus::AdmitsEmpty))
         admitsEmpty = false;
 
@@ -864,13 +932,15 @@ AssertionExpr::NondegeneracyCheckResult SequenceConcatExpr::checkNondegeneracyIm
     }
 
     // See SystemVerilog LRM sections 16.9.2.1 and F.3.4.2.2 for details
-    while (admitsEmpty || !admitsNoMatch) {
-        const auto right = left + 1;
-        if (right == elements.end())
-            break;
+    for (auto right = left + 1; right != elements.end(); ++right) {
+        const auto rightNondegen = right->sequence->checkNondegeneracy();
+        length.add(right->delay, rightNondegen.length);
+
+        // Nothing but the length can change anymore.
+        if (!admitsEmpty && admitsNoMatch)
+            continue;
 
         // If any element of concat sequence is no match then all concat sequence is no match.
-        const auto rightNondegen = right->sequence->checkNondegeneracy();
         const auto rightNondegenSt = rightNondegen.status;
         if (rightNondegenSt.has(NondegeneracyStatus::AdmitsNoMatch)) {
             admitsNoMatch = true;
@@ -895,8 +965,9 @@ AssertionExpr::NondegeneracyCheckResult SequenceConcatExpr::checkNondegeneracyIm
 
             // (empty ##0 seq) does not result in a match
             // We need to check that case if and only if we are at the start of concat sequence
-            // because empty parts in the middle of concat sequence are processed by the next `if`
-            if (left == elements.begin() && !admitsNoMatch &&
+            // because empty parts in the middle of concat sequence are processed by the next `if`.
+            // A leading delay (##1 empty) has clock ticks of its own (SVMake K-208).
+            if (left == elements.begin() && left->delay.max == 0u && !admitsNoMatch &&
                 leftNondegenSt.has(NondegeneracyStatus::AcceptsOnlyEmpty)) {
                 admitsNoMatch = true;
                 setNoMatchRange();
@@ -920,45 +991,8 @@ AssertionExpr::NondegeneracyCheckResult SequenceConcatExpr::checkNondegeneracyIm
         result.status |= NondegeneracyStatus::AdmitsEmpty;
     if (admitsNoMatch)
         result.status |= NondegeneracyStatus::AdmitsNoMatch;
+    result.length = length.get();
     return result;
-}
-
-std::optional<SequenceRange> SequenceConcatExpr::computeSequenceLengthImpl() const {
-    // Lengths are counted in clock ticks, inclusive of both ends, so a single
-    // boolean has length 1 and an empty match has length 0. For (s1 ##n s2)
-    // the length is l1 + n + l2 - 1, which also holds when either side is an
-    // empty match since (empty ##n s) is equivalent to (##(n-1) s) and
-    // (s ##n empty) is equivalent to (s ##(n-1) `true) [16.9.2.1].
-    // A leading delay (##n s) behaves like (`true ##n s), which is n + l2.
-    auto combine = [](uint64_t acc, uint64_t delay, uint64_t len, bool first) -> uint64_t {
-        if (first)
-            return delay + len;
-        auto total = acc + delay + len;
-        return total == 0 ? 0 : total - 1;
-    };
-
-    uint64_t minLen = 0, maxLen = 0;
-    bool unbounded = false;
-    bool first = true;
-    for (auto& elem : elements) {
-        auto len = elem.sequence->computeSequenceLength();
-        if (!len)
-            return {};
-
-        minLen = combine(minLen, elem.delay.min, len->min, first);
-        if (!elem.delay.max || !len->max)
-            unbounded = true;
-        else if (!unbounded)
-            maxLen = combine(maxLen, *elem.delay.max, *len->max, first);
-
-        first = false;
-    }
-
-    SequenceRange res;
-    res.min = uint32_t(std::min<uint64_t>(minLen, UINT32_MAX));
-    if (!unbounded)
-        res.max = uint32_t(std::min<uint64_t>(maxLen, UINT32_MAX));
-    return res;
 }
 
 bool SequenceConcatExpr::isEquivalentImpl(const SequenceConcatExpr& rhs) const {
@@ -1111,19 +1145,32 @@ AssertionExpr& SequenceWithMatchExpr::fromSyntax(const ParenthesizedSequenceExpr
     return *context.getCompilation().emplace<SequenceWithMatchExpr>(expr, repetition, matchItems);
 }
 
+// A sequence that has no match, repeated from zero times, still has the empty match and only that
+// one (SVMake K-208). An always false one does not count here: it keeps its "no match", since that
+// is hardly ever meant, and since a part of it like 1'b0[*0:1] may have the empty match.
+static bool matchesOnlyZeroTimes(const AssertionExpr::NondegeneracyCheckResult& operand,
+                                 const std::optional<SequenceRepetition>& repetition) {
+    return repetition && repetition->range.min == 0 && !operand.isAlwaysFalse &&
+           operand.status.has(NondegeneracyStatus::AdmitsNoMatch);
+}
+
 AssertionExpr::NondegeneracyCheckResult SequenceWithMatchExpr::checkNondegeneracyImpl() const {
     NondegeneracyCheckResult result;
     if (repetition)
         result = repetition->checkNondegeneracy();
 
-    return result | expr.checkNondegeneracy();
-}
+    const auto operand = expr.checkNondegeneracy();
+    if (matchesOnlyZeroTimes(operand, repetition)) {
+        result.status |= NondegeneracyStatus::AcceptsOnlyEmpty;
+        result.length = SequenceRange{0, 0};
+        return result;
+    }
 
-std::optional<SequenceRange> SequenceWithMatchExpr::computeSequenceLengthImpl() const {
-    auto res = expr.computeSequenceLength();
-    if (res && repetition)
-        res = repetition->applyTo(*res);
-    return res;
+    result |= operand;
+    result.length = operand.length;
+    if (result.length && repetition)
+        result.length = repetition->applyTo(*result.length);
+    return result;
 }
 
 bool SequenceWithMatchExpr::isEquivalentImpl(const SequenceWithMatchExpr& rhs) const {
@@ -1355,108 +1402,9 @@ AssertionExpr& BinaryAssertionExpr::fromSyntax(const BinaryPropertyExprSyntax& s
     return *comp.emplace<BinaryAssertionExpr>(op, left, right, syntax.op.range());
 }
 
-AssertionExpr::NondegeneracyCheckResult BinaryAssertionExpr::checkNondegeneracyImpl() const {
-    const auto leftNondegen = left.checkNondegeneracy();
-    const auto rightNondegen = right.checkNondegeneracy();
-    const auto leftNondegenSt = leftNondegen.status;
-    const auto rightNondegenSt = rightNondegen.status;
-    const bool leftAdmitsEmpty = leftNondegenSt.has(NondegeneracyStatus::AdmitsEmpty);
-    const bool rightAdmitsEmpty = rightNondegenSt.has(NondegeneracyStatus::AdmitsEmpty);
-    const bool leftAdmitsNoMatch = leftNondegenSt.has(NondegeneracyStatus::AdmitsNoMatch);
-    const bool rightAdmitsNoMatch = rightNondegenSt.has(NondegeneracyStatus::AdmitsNoMatch);
-
-    NondegeneracyCheckResult res;
-    auto joinNoMatchReasons = [&] {
-        if (leftAdmitsNoMatch) {
-            res.noMatchRange = leftNondegen.noMatchRange;
-            res.isAlwaysFalse = leftNondegen.isAlwaysFalse;
-        }
-        else if (rightAdmitsNoMatch) {
-            res.noMatchRange = rightNondegen.noMatchRange;
-            res.isAlwaysFalse = rightNondegen.isAlwaysFalse;
-        }
-        else if (left.syntax && right.syntax) {
-            res.noMatchRange = {left.syntax->getFirstToken().location(),
-                                right.syntax->sourceRange().end()};
-            res.isAlwaysFalse = false;
-        }
-    };
-
-    switch (op) {
-        case BinaryAssertionOperator::Or: {
-            if (leftAdmitsEmpty || rightAdmitsEmpty)
-                res.status |= NondegeneracyStatus::AdmitsEmpty;
-
-            // In case of `or` full sequence is no match if and only if both parts are no match.
-            if (leftAdmitsNoMatch && rightAdmitsNoMatch) {
-                res.status |= NondegeneracyStatus::AdmitsNoMatch;
-                joinNoMatchReasons();
-            }
-            break;
-        }
-        case BinaryAssertionOperator::And: {
-            if (leftAdmitsEmpty && rightAdmitsEmpty)
-                res.status |= NondegeneracyStatus::AdmitsEmpty;
-
-            // In case of `and` full sequence is no match if and only if any part is no match.
-            if (leftAdmitsNoMatch || rightAdmitsNoMatch) {
-                res.status |= NondegeneracyStatus::AdmitsNoMatch;
-                joinNoMatchReasons();
-            }
-            break;
-        }
-        case BinaryAssertionOperator::Intersect: {
-            if (leftAdmitsEmpty && rightAdmitsEmpty)
-                res.status |= NondegeneracyStatus::AdmitsEmpty;
-
-            // In case of `intersect` full sequence is no match if both parts don't have any
-            // possible overlap in their length ranges.
-            const auto leftLen = left.computeSequenceLength();
-            const auto rightLen = right.computeSequenceLength();
-            if (leftAdmitsNoMatch || rightAdmitsNoMatch ||
-                (leftLen && rightLen && !leftLen->canIntersect(*rightLen))) {
-                res.status |= NondegeneracyStatus::AdmitsNoMatch;
-                joinNoMatchReasons();
-            }
-            break;
-        }
-        case BinaryAssertionOperator::Within: {
-            if (leftAdmitsEmpty && rightAdmitsEmpty)
-                res.status |= NondegeneracyStatus::AdmitsEmpty;
-
-            // In case of `within` full sequence is no match if left side delay range is within
-            // right side delay range.
-            const auto leftLen = left.computeSequenceLength();
-            const auto rightLen = right.computeSequenceLength();
-            if (leftAdmitsNoMatch || rightAdmitsNoMatch ||
-                (leftLen && rightLen && !leftLen->canBeWithin(*rightLen))) {
-                res.status |= NondegeneracyStatus::AdmitsNoMatch;
-                joinNoMatchReasons();
-            }
-            break;
-        }
-        case BinaryAssertionOperator::Throughout: {
-            if (rightAdmitsEmpty)
-                res.status |= NondegeneracyStatus::AdmitsEmpty;
-
-            // In case of `throughout` full sequence is no match if right part is no match
-            if (rightAdmitsNoMatch) {
-                res.status |= NondegeneracyStatus::AdmitsNoMatch;
-                res.noMatchRange = rightNondegen.noMatchRange;
-                res.isAlwaysFalse = rightNondegen.isAlwaysFalse;
-            }
-            break;
-        }
-        default:
-            break;
-    }
-
-    return res;
-}
-
-std::optional<SequenceRange> BinaryAssertionExpr::computeSequenceLengthImpl() const {
-    const auto leftLen = left.computeSequenceLength();
-    const auto rightLen = right.computeSequenceLength();
+static std::optional<SequenceRange> combineLengths(BinaryAssertionOperator op,
+                                                   const std::optional<SequenceRange>& leftLen,
+                                                   const std::optional<SequenceRange>& rightLen) {
     if (!leftLen || !rightLen)
         return {};
 
@@ -1497,6 +1445,108 @@ std::optional<SequenceRange> BinaryAssertionExpr::computeSequenceLengthImpl() co
         default:
             return {};
     }
+}
+
+AssertionExpr::NondegeneracyCheckResult BinaryAssertionExpr::checkNondegeneracyImpl() const {
+    const auto leftNondegen = left.checkNondegeneracy();
+    const auto rightNondegen = right.checkNondegeneracy();
+    const auto& leftLen = leftNondegen.length;
+    const auto& rightLen = rightNondegen.length;
+    const auto leftNondegenSt = leftNondegen.status;
+    const auto rightNondegenSt = rightNondegen.status;
+    const bool leftAdmitsEmpty = leftNondegenSt.has(NondegeneracyStatus::AdmitsEmpty);
+    const bool rightAdmitsEmpty = rightNondegenSt.has(NondegeneracyStatus::AdmitsEmpty);
+    const bool leftAdmitsNoMatch = leftNondegenSt.has(NondegeneracyStatus::AdmitsNoMatch);
+    const bool rightAdmitsNoMatch = rightNondegenSt.has(NondegeneracyStatus::AdmitsNoMatch);
+
+    NondegeneracyCheckResult res;
+    res.length = combineLengths(op, leftLen, rightLen);
+
+    auto joinNoMatchReasons = [&] {
+        if (leftAdmitsNoMatch) {
+            res.noMatchRange = leftNondegen.noMatchRange;
+            res.isAlwaysFalse = leftNondegen.isAlwaysFalse;
+        }
+        else if (rightAdmitsNoMatch) {
+            res.noMatchRange = rightNondegen.noMatchRange;
+            res.isAlwaysFalse = rightNondegen.isAlwaysFalse;
+        }
+        else if (left.syntax && right.syntax) {
+            res.noMatchRange = {left.syntax->getFirstToken().location(),
+                                right.syntax->sourceRange().end()};
+            res.isAlwaysFalse = false;
+        }
+    };
+
+    switch (op) {
+        case BinaryAssertionOperator::Or: {
+            if (leftAdmitsEmpty || rightAdmitsEmpty)
+                res.status |= NondegeneracyStatus::AdmitsEmpty;
+
+            // In case of `or` full sequence is no match if and only if both parts are no match.
+            // A constant false part may still have the empty match (1'b0[*0:1] has the warning
+            // all the same), so together with another reason it is not certain (SVMake K-208).
+            if (leftAdmitsNoMatch && rightAdmitsNoMatch &&
+                leftNondegen.isAlwaysFalse == rightNondegen.isAlwaysFalse) {
+                res.status |= NondegeneracyStatus::AdmitsNoMatch;
+                joinNoMatchReasons();
+            }
+            break;
+        }
+        case BinaryAssertionOperator::And: {
+            if (leftAdmitsEmpty && rightAdmitsEmpty)
+                res.status |= NondegeneracyStatus::AdmitsEmpty;
+
+            // In case of `and` full sequence is no match if and only if any part is no match.
+            if (leftAdmitsNoMatch || rightAdmitsNoMatch) {
+                res.status |= NondegeneracyStatus::AdmitsNoMatch;
+                joinNoMatchReasons();
+            }
+            break;
+        }
+        case BinaryAssertionOperator::Intersect: {
+            if (leftAdmitsEmpty && rightAdmitsEmpty)
+                res.status |= NondegeneracyStatus::AdmitsEmpty;
+
+            // In case of `intersect` full sequence is no match if both parts don't have any
+            // possible overlap in their length ranges.
+            if (leftAdmitsNoMatch || rightAdmitsNoMatch ||
+                (leftLen && rightLen && !leftLen->canIntersect(*rightLen))) {
+                res.status |= NondegeneracyStatus::AdmitsNoMatch;
+                joinNoMatchReasons();
+            }
+            break;
+        }
+        case BinaryAssertionOperator::Within: {
+            if (leftAdmitsEmpty && rightAdmitsEmpty)
+                res.status |= NondegeneracyStatus::AdmitsEmpty;
+
+            // In case of `within` full sequence is no match if left side delay range is within
+            // right side delay range.
+            if (leftAdmitsNoMatch || rightAdmitsNoMatch ||
+                (leftLen && rightLen && !leftLen->canBeWithin(*rightLen))) {
+                res.status |= NondegeneracyStatus::AdmitsNoMatch;
+                joinNoMatchReasons();
+            }
+            break;
+        }
+        case BinaryAssertionOperator::Throughout: {
+            if (rightAdmitsEmpty)
+                res.status |= NondegeneracyStatus::AdmitsEmpty;
+
+            // In case of `throughout` full sequence is no match if right part is no match
+            if (rightAdmitsNoMatch) {
+                res.status |= NondegeneracyStatus::AdmitsNoMatch;
+                res.noMatchRange = rightNondegen.noMatchRange;
+                res.isAlwaysFalse = rightNondegen.isAlwaysFalse;
+            }
+            break;
+        }
+        default:
+            break;
+    }
+
+    return res;
 }
 
 bool BinaryAssertionExpr::canSucceedVacuouslyImpl() const {
@@ -1549,8 +1599,15 @@ AssertionExpr& FirstMatchAssertionExpr::fromSyntax(const FirstMatchSequenceExprS
 
 AssertionExpr::NondegeneracyCheckResult FirstMatchAssertionExpr::checkNondegeneracyImpl() const {
     auto res = seq.checkNondegeneracy();
-    if (!matchItems.empty())
+    if (!matchItems.empty()) {
         res.status &= ~(NondegeneracyStatus::AdmitsEmpty | NondegeneracyStatus::AcceptsOnlyEmpty);
+    }
+    else if (res.status.has(NondegeneracyStatus::AdmitsEmpty) &&
+             !res.status.has(NondegeneracyStatus::AdmitsNoMatch)) {
+        // An empty match is the earliest one there is, so where the operand
+        // has it no other match is left [16.9.8] (SVMake K-208).
+        res.length = SequenceRange{0, 0};
+    }
     return res;
 }
 
