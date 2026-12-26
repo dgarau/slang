@@ -12,6 +12,7 @@
 #include "slang/ast/symbols/ParameterSymbols.h"
 #include "slang/ast/symbols/VariableSymbols.h"
 #include "slang/ast/types/Type.h"
+#include "slang/diagnostics/DiagnosticEngine.h"
 
 TEST_CASE("Interface instantiation") {
     auto tree = SyntaxTree::fromText(R"(
@@ -2358,4 +2359,86 @@ endmodule
     REQUIRE(conn.first);
     CHECK(conn.first->kind == SymbolKind::InstanceArray);
     CHECK(conn.first->getSyntax() != nullptr);
+}
+
+// 25.9: the parameters "shall match for an interface and virtual interface to be of the same
+// type". The error shows the two types; the note says which parameter, and why a type that reads
+// the same on both sides does not match (6.22.1).
+TEST_CASE("SVMake K-3045: a note names the parameter that keeps a virtual interface from matching") {
+    auto notesOf = [](std::string_view text) {
+        auto tree = SyntaxTree::fromText(text);
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+
+        auto& diags = compilation.getAllDiagnostics();
+        REQUIRE(diags.size() == 1);
+        CHECK(diags[0].code == diag::BadAssignment);
+
+        DiagnosticEngine engine(*compilation.getSourceManager());
+        std::string result;
+        for (auto& note : diags[0].notes)
+            result += engine.formatMessage(note) + "\n";
+        return result;
+    };
+
+    CHECK(notesOf(R"(
+interface bus #(parameter type T = struct packed { logic a; }, parameter int W = 1);
+    T s;
+endinterface
+module top;
+    bus b();
+    virtual bus vb;
+    initial vb = b;
+endmodule
+)") == "parameter 'T' is a separate type in each instance of 'bus' (6.22.1); a type declared once, "
+       "in a package, matches\n");
+
+    // Only the first that differs, and no localparam that follows from it.
+    CHECK(notesOf(R"(
+interface bus #(parameter int A = 1, localparam int L = A * 2, parameter int B = 2,
+                parameter type T = logic);
+    T s;
+endinterface
+module top;
+    bus #(1, 5, int) b();
+    virtual bus #(1, 2) vb;
+    initial vb = b;
+endmodule
+)") == "parameter 'B' is 5 in the value and 2 in the target type\n");
+
+    CHECK(notesOf(R"(
+interface bus #(parameter type T = logic);
+    T s;
+    modport mp(input s);
+endinterface
+module top;
+    bus #(int) b();
+    virtual bus.mp vb;
+    initial vb = b.mp;
+endmodule
+)") == "parameter 'T' is 'int' in the value and 'logic' in the target type\n");
+
+    // The parameters match (the modport does not), or there are none in common.
+    CHECK(notesOf(R"(
+interface bus #(parameter int W = 1);
+    logic s;
+    modport mp(input s);
+    modport other(output s);
+endinterface
+module top;
+    bus b();
+    virtual bus.mp vb;
+    initial vb = b.other;
+endmodule
+)") == "");
+
+    CHECK(notesOf(R"(
+interface bus #(parameter int W = 1); endinterface
+interface wide #(parameter int W = 2); endinterface
+module top;
+    wide b();
+    virtual bus vb;
+    initial vb = b;
+endmodule
+)") == "");
 }

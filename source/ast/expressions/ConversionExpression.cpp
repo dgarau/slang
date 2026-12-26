@@ -7,6 +7,8 @@
 //------------------------------------------------------------------------------
 #include "slang/ast/expressions/ConversionExpression.h"
 
+#include <ranges>
+
 #include "slang/ast/ASTSerializer.h"
 #include "slang/ast/Bitstream.h"
 #include "slang/ast/Compilation.h"
@@ -14,6 +16,7 @@
 #include "slang/ast/expressions/LiteralExpressions.h"
 #include "slang/ast/expressions/MiscExpressions.h"
 #include "slang/ast/expressions/OperatorExpressions.h"
+#include "slang/ast/symbols/CompilationUnitSymbols.h"
 #include "slang/ast/symbols/InstanceSymbols.h"
 #include "slang/ast/symbols/ParameterSymbols.h"
 #include "slang/ast/symbols/VariableSymbols.h"
@@ -159,6 +162,67 @@ bool Expression::isImplicitlyAssignableTo(Compilation& compilation, const Type& 
     return false;
 }
 
+// The first parameter that keeps two interfaces of one definition from being the same type:
+// "the actual parameter values shall match" [25.9]. Localparams follow from the others.
+static std::pair<const Symbol*, const Symbol*> findDifferingIfaceParam(const Type& left,
+                                                                       const Type& right) {
+    auto& lt = left.getCanonicalType();
+    auto& rt = right.getCanonicalType();
+    if (!lt.isVirtualInterface() || !rt.isVirtualInterface())
+        return {};
+
+    auto& lb = lt.as<VirtualInterfaceType>().iface.body;
+    auto& rb = rt.as<VirtualInterfaceType>().iface.body;
+    if (&lb.getDefinition() != &rb.getDefinition())
+        return {};
+
+    auto lp = lb.getParameters();
+    auto rp = rb.getParameters();
+    for (size_t i = 0; i < std::min(lp.size(), rp.size()); i++) {
+        auto l = &lp[i]->symbol;
+        auto r = &rp[i]->symbol;
+        if (!lp[i]->isLocalParam() &&
+            !ParameterSymbolBase::allMatching(std::views::single(l), std::views::single(r))) {
+            return {l, r};
+        }
+    }
+    return {};
+}
+
+static void noteDifferingIfaceParam(Diagnostic& diag, const Symbol& value, const Symbol& target) {
+    if (value.kind != target.kind)
+        return;
+
+    if (value.kind == SymbolKind::Parameter) {
+        auto& vv = value.as<ParameterSymbol>().getValue();
+        auto& tv = target.as<ParameterSymbol>().getValue();
+        if (vv && tv) {
+            diag.addNote(diag::NoteIfaceParamDiffers, target.location) << target.name << vv << tv;
+        }
+        return;
+    }
+
+    auto& vt = value.as<TypeParameterSymbol>().targetType.getType();
+    auto& tt = target.as<TypeParameterSymbol>().targetType.getType();
+    if (vt.isError() || tt.isError())
+        return;
+
+    // A structure, union or enumeration written once in the source is still a type of its own
+    // in each instance that elaborates it.
+    auto& vc = vt.getCanonicalType();
+    auto& tc = tt.getCanonicalType();
+    if ((vc.isStruct() || vc.isUnion() || vc.isEnum()) && vc.kind == tc.kind &&
+        vc.location.valid() && vc.location == tc.location) {
+        auto def = target.getDeclaringDefinition();
+        SLANG_ASSERT(def);
+        diag.addNote(diag::NoteIfaceParamSeparateType, target.location)
+            << target.name << def->name;
+    }
+    else {
+        diag.addNote(diag::NoteIfaceParamDiffers, target.location) << target.name << vt << tt;
+    }
+}
+
 Expression& Expression::convertAssignment(const ASTContext& context, const Type& type,
                                           Expression& expr, SourceRange assignmentRange,
                                           Expression** lhsExpr) {
@@ -254,12 +318,17 @@ Expression& Expression::convertAssignment(const ASTContext& context, const Type&
             code = diag::NoImplicitConversion;
         }
 
+        // Looked up before the diagnostic exists, since it can evaluate parameters.
+        auto [valueParam, targetParam] = findDifferingIfaceParam(*rt, type);
+
         auto& diag = context.addDiag(code, assignmentRange);
         diag << *rt << type;
         if (lhsExpr)
             diag << (*lhsExpr)->sourceRange;
 
         diag << expr.sourceRange;
+        if (valueParam)
+            noteDifferingIfaceParam(diag, *valueParam, *targetParam);
         return badExpr(comp, &expr);
     }
 
