@@ -831,6 +831,19 @@ public:
     /// or if it matches an already existing instance returns that one instead.
     const InstanceSymbol& getOrAddVirtualIface(const InstanceSymbol& instance);
 
+    /// A scope that names a virtual interface type, and the instance that stands for that type.
+    struct VirtualIfaceUse {
+        not_null<const InstanceSymbol*> instance;
+        not_null<const Scope*> scope;
+    };
+
+    /// SVMake K-4835: who names the virtual interface types known so far. The body of such an instance
+    /// is shared by everyone who names the type, and the scope it stands in is only the first one's.
+    std::span<const VirtualIfaceUse> getVirtualIfaceUses() const { return virtualIfaceUses; }
+
+    /// Notes a use of a virtual interface type.
+    void noteVirtualIfaceUse(const InstanceSymbol& instance, const Scope& scope);
+
     /// Notes that the hierarchy above (and including) the given symbol doesn't end: every
     /// definition that occurs in it more than once is not instantiated beneath itself
     /// from here on, so that whoever walks the tree afterwards finds it finite. "Doesn't end"
@@ -1302,6 +1315,7 @@ private:
     // A map of instances that have been created by virtual interface type declarations.
     flat_hash_map<InstanceCacheKey, const InstanceSymbol*> virtualIfaceCache;
     std::vector<const InstanceSymbol*> virtualIfaceInstances;
+    std::vector<VirtualIfaceUse> virtualIfaceUses;
 
     // Interface instances within configurations that were assigned to virtual interfaces,
     // along with the scope and source range of each assignment.

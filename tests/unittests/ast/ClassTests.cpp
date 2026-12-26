@@ -7033,6 +7033,193 @@ TEST_CASE("SVMake K-1635: a specialization nobody is known to have asked for cou
     CHECK(cls.isRequestedBy([](const Symbol&) { return false; }));
 }
 
+TEST_CASE("SVMake K-4812: a request by a class in code that is not elaborated is no request by the design") {
+    const std::string pkg = R"(
+package p;
+  class R #(type T = int, int I = 0); static int s = I; endclass
+  class Q #(type T = int) extends R#(T, 10); R#(T, 20) m; class N; typedef R#(T, 30) id; endclass endclass
+  class C; endclass
+endpackage
+interface vi #(type T = int); class L; typedef p::R#(T, 40) id; endclass endinterface
+)";
+    const std::string dead[] = {
+        "class D; typedef p::R#(byte, 1) id; endclass",
+        "class D; p::R#(byte, 1) m; endclass",
+        "class D extends p::R#(byte, 1); endclass",
+        "class D; function int f(); return p::R#(byte, 1)::s; endfunction endclass",
+        "class D; extern function int f(); endclass "
+        "function int D::f(); return p::R#(byte, 1)::s; endfunction",
+        "class D; class E; typedef p::R#(byte, 1) id; endclass endclass",
+        "class D; typedef p::R#(p::C, 1) id; endclass",
+        "class D; typedef p::R#(D, 1) id; endclass",
+        "class D; typedef p::Q#(byte) id; endclass",
+        "class D; p::Q#(byte)::N m; endclass",
+        "p::Q#(byte)::N x; class D; typedef p::R#(byte, 1) id; endclass"};
+
+    // The numbers I of the specializations of R that the design asks for.
+    auto live = [](Compilation& compilation) {
+        std::function<bool(const Symbol&)> isLive = [&](const Symbol& asker) {
+            if (asker.kind == SymbolKind::InstanceBody)
+                return false;
+            return asker.kind != SymbolKind::ClassType || asker.as<ClassType>().isRequestedBy(isLive);
+        };
+        std::multiset<int> result;
+        auto& generic = compilation.getPackage("p")->find("R")->as<GenericClassDefSymbol>();
+        for (auto type : generic.specializations()) {
+            auto& cls = type->as<ClassType>();
+            if (cls.isRequestedBy(isLive))
+                result.insert(*cls.genericParameters[1]->as<ParameterSymbol>().getValue().integer().as<int>());
+        }
+        return result;
+    };
+
+    for (auto& text : dead) {
+        for (int form = 0; form < 4; form++) {
+            for (bool first : {true, false}) {
+                std::string outside = form == 0   ? "if (0) begin : g " + text + " end "
+                                      : form == 1 ? "if (1) begin : h if (0) begin : g " + text + " end end "
+                                      : form == 2 ? "module u; " + text + " endmodule"
+                                                  : "interface u; " + text + " endinterface";
+                std::string mention = "class K; typedef p::R#(shortint, 2) id; endclass ";
+                std::string source = pkg;
+                if (form < 2)
+                    source += "module t; " + (first ? outside + mention : mention + outside) + " endmodule\n";
+                else if (first)
+                    source += outside + "\nmodule t; " + mention + " endmodule\n";
+                else
+                    source += "module t; " + mention + " endmodule\n" + outside + "\n";
+
+                CompilationOptions options;
+                options.topModules.emplace("t");
+                Compilation compilation(options);
+                compilation.addSyntaxTree(SyntaxTree::fromText(source));
+                NO_COMPILATION_ERRORS;
+                CAPTURE(source);
+                CHECK(live(compilation) == std::multiset<int>{2});
+
+                // The same text in the design is a request by the design.
+                Compilation taken;
+                taken.addSyntaxTree(SyntaxTree::fromText(pkg + "module t; " + mention + text + " endmodule\n"));
+                auto& diags = taken.getAllDiagnostics();
+                CHECK(diags.empty());
+                CHECK(live(taken).size() > 1);
+            }
+        }
+    }
+
+    // Both ask: the design or a package wins, whoever is first. A body of an interface that a virtual interface
+    // type makes belongs to the design, whoever names it.
+    for (auto& [text, expected] :
+         {std::pair<std::string, std::multiset<int>>{
+              "if (0) begin : g class D; typedef p::R#(byte, 1) id; endclass end "
+              "class K; typedef p::R#(byte, 1) id; endclass", {1}},
+          {"class K; typedef p::R#(byte, 1) id; endclass "
+           "if (0) begin : g class D; typedef p::R#(byte, 1) id; endclass end", {1}},
+          {"endmodule package q; typedef p::R#(byte, 1) id; endpackage module t2; "
+           "if (0) begin : g class D; typedef p::R#(byte, 1) id; endclass end", {1}},
+          {"if (0) begin : g class D; virtual vi#(bit) v; endclass end virtual vi#(bit) w;", {40}}}) {
+        Compilation compilation;
+        compilation.addSyntaxTree(SyntaxTree::fromText(pkg + "module t; " + text + " endmodule\n"));
+        NO_COMPILATION_ERRORS;
+        CAPTURE(text);
+        CHECK(live(compilation) == expected);
+    }
+}
+
+TEST_CASE("SVMake K-4835: the unused body of an interface that asks, and who names a virtual interface type") {
+    auto tree = SyntaxTree::fromText(R"(
+package p;
+  class R #(type T = int); endclass
+endpackage
+interface vi #(type T = int); class L; typedef p::R#(T) id; endclass endinterface
+interface wi; class L; typedef p::R#(byte) id; endclass endinterface
+module u; class L; typedef p::R#(shortint) id; endclass endmodule
+module t;
+  if (0) begin : g class D; virtual vi#(bit) v; endclass virtual vi#(logic) w; end
+  if (1) begin : h class D; virtual vi#(bit) v; endclass end
+  wi i();
+endmodule
+)");
+    CompilationOptions options;
+    options.topModules.emplace("t");
+    Compilation compilation(options);
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    // Which interfaces' unused bodies asked for a specialization that nothing else asked for.
+    std::multiset<std::string_view> unused;
+    auto& generic = compilation.getPackage("p")->find("R")->as<GenericClassDefSymbol>();
+    for (auto type : generic.specializations()) {
+        type->as<ClassType>().isRequestedBy([&](const Symbol& asker) {
+            REQUIRE(asker.kind == SymbolKind::InstanceBody);
+            CHECK(asker.as<InstanceBodySymbol>().flags.has(InstanceFlags::Uninstantiated));
+            CHECK(type->as<ClassType>().isRequestedOutside());
+            unused.insert(asker.name);
+            return false;
+        });
+    }
+    CHECK(unused == std::multiset<std::string_view>{"vi"});
+
+    // One instance for vi#(bit), named in two scopes; another for vi#(logic).
+    std::map<const InstanceSymbol*, std::multiset<std::string_view>> uses;
+    for (auto& use : compilation.getVirtualIfaceUses())
+        uses[use.instance].insert(use.scope->asSymbol().name);
+    std::multiset<std::multiset<std::string_view>> scopes;
+    for (auto& [_, names] : uses)
+        scopes.insert(names);
+    CHECK(scopes == std::multiset<std::multiset<std::string_view>>{{"D", "D"}, {"g"}});
+}
+
+TEST_CASE("SVMake K-4812: an excluded specialization is visited by no one, and a late request takes it back") {
+    auto tree = SyntaxTree::fromText(R"(
+package p;
+  class R #(int I = 0); static int s = I; endclass
+endpackage
+module t;
+  if (0) begin : g class D; typedef p::R#(1) id; endclass end
+  if (1) begin : h class E; typedef p::R#(2) id; endclass end
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& generic = compilation.getPackage("p")->find("R")->as<GenericClassDefSymbol>();
+    auto specs = generic.specializations();
+    REQUIRE(specs.size() == 2);
+    auto isOut = [](const Type* type) { return type->as<ClassType>().isRequestedOutside(); };
+    REQUIRE(isOut(specs[0]) != isOut(specs[1]));
+    auto& out = (isOut(specs[0]) ? specs[0] : specs[1])->as<ClassType>();
+    CHECK(!out.isRequestedBy([](const Symbol&) { return true; }));
+
+    auto visited = [&] {
+        int count = 0;
+        compilation.getRoot().visit(makeVisitor([&](auto& v, const ClassPropertySymbol& p) {
+            count += p.name == "s";
+            v.visitDefault(p);
+        }));
+        return count;
+    };
+    CHECK(visited() == 2);
+    out.excludeFromDesign();
+    CHECK(visited() == 1);
+    CHECK(out.toString() == "p::R#(1)");
+
+    // Outside code asks again: nothing changes. The design does: it is taken back.
+    auto& body = compilation.getRoot().topInstances[0]->body;
+    ASTContext inside(body.find("h")->as<GenerateBlockSymbol>(), LookupLocation::max);
+    ASTContext outside(body.find("g")->as<GenerateBlockSymbol>().find("D")->as<ClassType>(), LookupLocation::max);
+    auto name = SyntaxTree::fromText("p::R#(1) x;");
+    auto& syntax = *name->root().as<DataDeclarationSyntax>().type;
+    compilation.getType(syntax, outside);
+    CHECK(out.isExcludedFromDesign());
+    CHECK(!out.isRequestedLate());
+    CHECK(&compilation.getType(syntax, inside).getCanonicalType() == &out);
+    CHECK(!out.isExcludedFromDesign());
+    CHECK(out.isRequestedLate());
+    CHECK(visited() == 2);
+}
+
 TEST_CASE("Randomize with () restricts every name to the caller's scope (18.7)") {
     // An empty `with ()` list is a list: no name is looked up in the class
     // being randomized. SVMake RAND-j0 / D-075.

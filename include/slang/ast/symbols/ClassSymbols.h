@@ -185,15 +185,32 @@ public:
     /// Every asker is remembered, not just the first one: the innermost enclosing specialization
     /// (a ClassType), else the enclosing package (a PackageSymbol), else the design itself, which
     /// is always live. @a isLive is called for each asking specialization and package until it
-    /// returns true. Requests from uninstantiated scopes are not remembered.
+    /// returns true. Requests from uninstantiated scopes are not remembered, apart from the fact
+    /// that there was one from a class in such a scope (see isRequestedOutside), and which interface
+    /// it was if that scope lies in one: @a isLive is called for that body too (an
+    /// InstanceBodySymbol, SVMake K-4835), and should return false unless the caller has a reason to
+    /// keep what an unused interface names.
     ///
-    /// A specialization with no known asker counts as requested.
+    /// A specialization with no known asker counts as requested; one that only classes in
+    /// uninstantiated scopes asked for does not.
     bool isRequestedBy(function_ref<bool(const Symbol& asker)> isLive) const;
 
-    /// SVMake K-1635: excludes this specialization from the elaborated design. Nothing in slang
-    /// acts on this, and visitors still reach the class; it is a mark for the tool that set it.
+    /// SVMake K-4812: true if a class in an uninstantiated scope (the body of a definition that
+    /// nothing instantiates, or a generate block that is not selected) asked for this
+    /// specialization. Others may have asked for it too.
+    bool isRequestedOutside() const { return requestedOutside; }
+
+    /// SVMake K-1635, K-4812: excludes this specialization from the elaborated design. No visitor
+    /// reaches it any more (see Symbol::visit), and so the AnalysisManager doesn't either; names
+    /// still find it, and its generic class still lists it.
+    ///
+    /// Call this once all requests are known. A later request from a part of the design that isn't
+    /// excluded takes the specialization back in; isRequestedLate is true then.
+    /// Limit: only the specialization itself comes back, not the ones that its body or its
+    /// arguments asked for before; a caller that sees isRequestedLate has to look at those itself.
     void excludeFromDesign() const { excludedFromDesign = true; }
     bool isExcludedFromDesign() const { return excludedFromDesign; }
+    bool isRequestedLate() const { return requestedLate; }
 
     ConstantValue getDefaultValueImpl() const;
 
@@ -243,6 +260,8 @@ private:
 
     mutable const Request* requests = nullptr;
     mutable bool requestedByDesign = false;
+    mutable bool requestedOutside = false;
+    mutable bool requestedLate = false;
     mutable bool excludedFromDesign = false;
 
     // The specialization that is listed for this one's parameters: this one, or the one that was
