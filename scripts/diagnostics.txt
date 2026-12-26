@@ -549,6 +549,7 @@ error DefparamBadHierarchy "defparam in a hierarchy in or under a generate block
 error BindTargetPrimitive "cannot bind a primitive"
 error BindUnderBind "cannot bind an instance underneath the scope of another bind instance"
 error DuplicateBind "bind directive targeting the same scope instantiated more than once"
+error BindRefUntakenBlock "bind directive refers to '{}', but generate block '{}' is not instantiated in the target"
 error UdpWrongInputCount "incorrect number of input fields in table row; have {} but expect {}"
 error UdpAllX "primitive table row has all 'x' inputs so its output must also be 'x'"
 error UdpEdgeInComb "edge transition can only be used in a sequential primitive -- are you missing a 'reg' specifier on the output port?"

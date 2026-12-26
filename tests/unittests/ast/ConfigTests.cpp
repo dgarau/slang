@@ -4,6 +4,7 @@
 #include "Test.h"
 #include <fstream>
 
+#include "slang/ast/ASTVisitor.h"
 #include "slang/ast/symbols/CompilationUnitSymbols.h"
 #include "slang/ast/symbols/InstanceSymbols.h"
 #include "slang/ast/symbols/MemberSymbols.h"
@@ -3832,4 +3833,443 @@ endmodule
     auto j = vit.iface.body.find("j");
     REQUIRE(j);
     CHECK(j->as<InstanceSymbol>().getDefinition().sourceLibrary.name == "c");
+}
+
+TEST_CASE("Copies of a bind in designs with different configs") {
+    auto run = [](const char* hi, bool configs, size_t errors) {
+        INFO(hi << " " << configs);
+        auto tree = SyntaxTree::fromText(std::string(R"(
+config c1; design t1; endconfig
+config c2; design t2; endconfig
+module m; endmodule
+)") + hi);
+        CompilationOptions options;
+        options.topModules.emplace(configs ? "c1:config" : "t1");
+        options.topModules.emplace(configs ? "c2:config" : "t2");
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+
+        auto& diags = compilation.getAllDiagnostics();
+        size_t count = 0;
+        for (auto& diag : diags)
+            count += getDefaultSeverity(diag.code) >= DiagnosticSeverity::Error;
+        CHECK(count == errors);
+        for (auto& diag : diags) {
+            if (getDefaultSeverity(diag.code) >= DiagnosticSeverity::Error)
+                CHECK(diag.code == diag::DuplicateBind);
+        }
+        if (!errors) {
+            auto& root = compilation.getRoot();
+            CHECK(root.lookupName("t1.c.b"));
+            CHECK(root.lookupName("t2.c.b"));
+        }
+    };
+
+    // One copy in each design: by the module's own name, which binds the instance around it if
+    // there are several tops, and from another module, which is a duplicate (SVMake K-4782).
+    const char* self = R"(
+module hi; bind hi m b(); endmodule
+module t1; hi c(); endmodule
+module t2; hi c(); endmodule
+)";
+    const char* wrapper = R"(
+module hi; endmodule
+module w; bind hi m b(); endmodule
+module t1; hi c(); w x(); endmodule
+module t2; hi c(); w x(); endmodule
+)";
+    const char* selfTwice = R"(
+module hi; bind hi m b(); endmodule
+module t1; hi c(); hi d(); endmodule
+module t2; hi c(); endmodule
+)";
+    const char* wrapperTwice = R"(
+module hi; endmodule
+module w; bind hi m b(); endmodule
+module t1; hi c(); w x(); w y(); endmodule
+module t2; hi c(); w x(); endmodule
+)";
+    run(self, true, 0);
+    run(self, false, 0);
+    run(wrapper, true, 1);
+    run(wrapper, false, 1);
+    run(selfTwice, true, 0);
+    run(wrapperTwice, true, 1);
+}
+
+TEST_CASE("A bind to an enclosing module with one and with several tops") {
+    // Lists the bound instances named b, each with its parameter Q, and the errors.
+    auto run = [](std::string text, std::initializer_list<std::string_view> tops,
+                  std::string_view first) {
+        // The names of the tops must not matter, so t1 can come after t2.
+        for (size_t pos = 0; (pos = text.find("t1", pos)) != std::string::npos; pos++)
+            text.replace(pos, 2, first);
+        std::vector<std::string> names;
+        for (auto top : tops)
+            names.push_back(top == "t1" ? std::string(first) : std::string(top));
+
+        CompilationOptions options;
+        for (auto& name : names)
+            options.topModules.emplace(name);
+        Compilation compilation(options);
+        compilation.addSyntaxTree(SyntaxTree::fromText(text));
+
+        std::vector<std::string> found;
+        compilation.getRoot().visit(makeVisitor([&](auto& visitor, const InstanceSymbol& inst) {
+            if (inst.name == "b") {
+                auto path = inst.getHierarchicalPath();
+                if (path.starts_with(first))
+                    path.replace(0, 2, "t1");
+                if (auto q = inst.body.find("Q"))
+                    path += "=" + q->as<ParameterSymbol>().getValue().toString();
+                found.push_back(path);
+            }
+            visitor.visitDefault(inst);
+        }));
+        std::ranges::sort(found);
+        for (auto& diag : compilation.getAllDiagnostics().filter(DefaultIgnoreWarnings))
+            found.push_back(std::string(toString(diag.code)));
+
+        std::string result;
+        for (auto& str : found)
+            result += (result.empty() ? "" : " ") + str;
+        return result;
+    };
+
+    const std::string ck = "module ck #(int Q = 0); endmodule\n"
+                           "interface ick #(int Q = 0); int s; endinterface\n"
+                           "config both; design t1 t2; endconfig\n"
+                           "module t; t1 x(); t2 y(); endmodule\n";
+    const std::string generate = ck + R"(
+module hi #(int I = 1); if (I == 2) begin : g bind hi ck b(); end endmodule
+module t1; hi #(1) c(); hi #(2) e(); endmodule
+module t2; endmodule
+)";
+    const std::string child = ck + R"(
+module lo; bind hi ck b(); endmodule
+module hi #(int I = 1); if (I == 2) lo l(); endmodule
+module t1; hi #(1) c(); hi #(2) e(); endmodule
+module t2; endmodule
+)";
+    const std::string twice = ck + R"(
+module hi; bind hi ck b(); endmodule
+module t1; hi c(); hi e(); endmodule
+module t2; endmodule
+)";
+    const std::string onlyFirst = ck + R"(
+module hi #(int I = 1); if (I == 2) begin : g bind hi ck b(); end endmodule
+module t1; hi #(2) c(); endmodule
+module t2; hi #(1) c(); endmodule
+)";
+    const std::string eachModule = ck + R"(
+module hi #(int I = 1); localparam int L = 10 * I; bind hi ck #(L) b(); endmodule
+module t1; hi #(1) c(); endmodule
+module t2; hi #(2) c(); endmodule
+)";
+    const std::string eachIface = ck + R"(
+interface hi #(int I = 1); localparam int L = 10 * I; bind hi ick #(L) b(); endinterface
+module t1; hi #(1) c(); endmodule
+module t2; hi #(2) c(); endmodule
+)";
+    // The module around the bind is a top itself.
+    const std::string isTop = ck + R"(
+module t1 #(int I = 1); if (I == 1) begin : g bind t1 ck b(); end endmodule
+module t2; t1 #(2) i(); endmodule
+)";
+    const std::string isTopTwice = ck + R"(
+module t1; bind t1 ck b(); endmodule
+module t2; t1 i(); endmodule
+)";
+    // Nothing uses the type's member that the bind brings.
+    const std::string type = ck + R"(
+interface hi; bind hi ick b(); endinterface
+package p; class C; virtual hi v; endclass endpackage
+module t1; hi c(); p::C o; endmodule
+module t2; hi c(); p::C o; endmodule
+)";
+
+    for (auto first : {"t1"sv, "t9"sv}) {
+        INFO(first);
+        // One top: every instance is bound.
+        CHECK(run(generate, {"t1"}, first) == "t1.c.b=0 t1.e.b=0");
+        CHECK(run(child, {"t1"}, first) == "t1.c.b=0 t1.e.b=0");
+        CHECK(run(twice, {"t1"}, first) == "t1.c.b=0 t1.e.b=0 DuplicateBind");
+        CHECK(run(onlyFirst, {"t"}, first) == "t.x.c.b=0 t.y.c.b=0");
+        CHECK(run(eachModule, {"t"}, first) == "t.x.c.b=10 t.y.c.b=20 DuplicateBind");
+        CHECK(run(eachIface, {"t"}, first) == "t.x.c.b=10 t.y.c.b=20 DuplicateBind");
+        CHECK(run(isTop, {"t1"}, first) == "t1.b=0");
+
+        // Two tops, also if they come from one config: only the instance around the bind is.
+        for (auto tops : {std::initializer_list<std::string_view>{"t1", "t2"}, {"both:config"}}) {
+            CHECK(run(generate, tops, first) == "t1.e.b=0");
+            CHECK(run(child, tops, first) == "t1.e.b=0");
+            CHECK(run(twice, tops, first) == "t1.c.b=0 t1.e.b=0");
+            CHECK(run(onlyFirst, tops, first) == "t1.c.b=0");
+            CHECK(run(eachModule, tops, first) == "t1.c.b=10 t2.c.b=20");
+            CHECK(run(eachIface, tops, first) == "t1.c.b=10 t2.c.b=20");
+            CHECK(run(type, tops, first) == "t1.c.b=0 t2.c.b=0");
+            // The name of a top stands for its definition.
+            CHECK(run(isTop, tops, first) == "t1.b=0 t2.i.b=0");
+            CHECK(run(isTopTwice, tops, first) == "t1.b=0 t2.i.b=0 DuplicateBind");
+        }
+
+        // A module that nothing instantiates is a top if none is named.
+        const std::string one = R"(
+module ck; endmodule
+module hi #(int I = 1); if (I == 2) begin : g bind hi ck b(); end endmodule
+module t1; hi #(1) c(); hi #(2) e(); endmodule
+)";
+        CHECK(run(one, {}, first) == "t1.c.b t1.e.b");
+        CHECK(run(one + "module spare; endmodule\n", {}, first) == "t1.e.b");
+    }
+}
+
+// Two designs, each with a config that takes the bound cell from a library of its own.
+static std::string runTwoLibraries(std::string_view work, bool swapTops = false) {
+    SourceManager sm;
+    SourceLibrary libA("la", 1), libB("lb", 2);
+    auto cells = [](int l) {
+        auto value = std::to_string(l);
+        return "module m; localparam int L = " + value +
+               "; endmodule\ninterface ck; localparam int L = " + value +
+               "; logic s; endinterface\n";
+    };
+    auto treeA = SyntaxTree::fromText(cells(1), sm, "source", "", {}, &libA);
+    auto treeB = SyntaxTree::fromText(cells(2), sm, "source", "", {}, &libB);
+    auto tree = SyntaxTree::fromText(
+        std::string("config c1; design ") + (swapTops ? "t2" : "t1") +
+            "; default liblist " + (swapTops ? "lb" : "la") + " work; endconfig\nconfig c2; design " +
+            (swapTops ? "t1" : "t2") + "; default liblist " + (swapTops ? "la" : "lb") +
+            " work; endconfig\n" + std::string(work),
+        sm);
+
+    CompilationOptions options;
+    options.topModules.emplace("c1:config");
+    options.topModules.emplace("c2:config");
+    Compilation compilation(options);
+    compilation.addSyntaxTree(tree);
+    compilation.addSyntaxTree(treeA);
+    compilation.addSyntaxTree(treeB);
+    NO_COMPILATION_ERRORS;
+
+    std::string result;
+    for (auto name : {"t1.c.b.L", "t1.e.b.L", "t2.c.b.L", "t2.e.b.L"}) {
+        std::string_view path(name);
+        auto inst = compilation.getRoot().lookupName(path.substr(0, 4));
+        if (!inst)
+            continue;
+        result += (result.empty() ? "" : " ") + std::string(path.substr(0, 6)) + "=";
+        auto b = inst->as<InstanceSymbol>().body.find("b");
+        result += b ? b->as<InstanceSymbol>()
+                          .body.find("L")
+                          ->as<ParameterSymbol>()
+                          .getValue()
+                          .toString()
+                    : "none";
+    }
+    return result;
+}
+
+TEST_CASE("The cell of a bind to an enclosing module with two configs") {
+    const char* self = R"(
+module hi; bind hi m b(); endmodule
+module t1; hi c(); endmodule
+module t2; hi c(); endmodule
+)";
+    const char* onlyOne = R"(
+module hi; endmodule
+module w; bind hi m b(); endmodule
+module t1; hi c(); w x(); endmodule
+module t2; hi c(); endmodule
+)";
+    for (bool swap : {false, true}) {
+        CHECK(runTwoLibraries(self, swap) == "t1.c.b=1 t2.c.b=2");
+        // Without a copy of its own a design gets that of the other one, with its cell.
+        CHECK(runTwoLibraries(onlyOne, swap) == "t1.c.b=1 t2.c.b=1");
+    }
+}
+
+TEST_CASE("The config of a bind to an enclosing module selects the target") {
+    auto run = [](bool otherHi) {
+        SourceManager sm;
+        SourceLibrary libA("la", 1), libB("lb", 2);
+        auto treeA = SyntaxTree::fromText("module hi; bind hi m b(); endmodule\n", sm, "source",
+                                          "", {}, &libA);
+        auto treeB = SyntaxTree::fromText(otherHi ? "module m; endmodule module hi; endmodule\n"
+                                                  : "module m; endmodule module k; endmodule\n",
+                                          sm, "source", "", {}, &libB);
+        auto tree = SyntaxTree::fromText(std::string(R"(
+config cfg; design t; default liblist lb; instance t.e use la.hi; endconfig
+module t; )") + (otherHi ? "hi c(); " : "k c(); ") +
+                                             "hi e(); endmodule\n",
+                                         sm);
+        CompilationOptions options;
+        options.topModules.emplace("cfg:config");
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+        compilation.addSyntaxTree(treeA);
+        compilation.addSyntaxTree(treeB);
+        NO_COMPILATION_ERRORS;
+
+        auto has = [&](std::string_view path) {
+            return compilation.getRoot().lookupName<InstanceSymbol>(path).body.find("b") != nullptr;
+        };
+        return std::pair{has("t.c"), has("t.e")};
+    };
+
+    // The bind stands in la.hi, and for its config the name hi means lb.hi.
+    CHECK(run(true) == std::pair{true, false});
+    // If the name means nothing there, it is the module around the bind.
+    CHECK(run(false) == std::pair{false, true});
+}
+
+// The errors of designs t1 and t2, whose configs take the cells m and ck from libraries la and lb,
+// and of more tops, given by the text of their configs.
+static std::vector<DiagCode> errorsOfDesigns(std::string_view work,
+                                             std::initializer_list<std::string_view> tops) {
+    SourceManager sm;
+    SourceLibrary libA("la", 1), libB("lb", 2);
+    auto treeA = SyntaxTree::fromText("module m; endmodule interface ck; int z; endinterface\n",
+                                      sm, "source", "", {}, &libA);
+    auto treeB = SyntaxTree::fromText(
+        "module m; endmodule interface ck; int z; int y; endinterface\n", sm, "source", "", {},
+        &libB);
+    auto tree = SyntaxTree::fromText(R"(
+config c1; design t1; default liblist la work; endconfig
+config c2; design t2; default liblist lb work; endconfig
+config c3; design t3; default liblist work la; endconfig
+config c9; design t9; default liblist la work; endconfig
+)" + std::string(work),
+                                     sm);
+    CompilationOptions options;
+    for (auto top : tops)
+        options.topModules.emplace(top);
+    Compilation compilation(options);
+    compilation.addSyntaxTree(tree);
+    compilation.addSyntaxTree(treeA);
+    compilation.addSyntaxTree(treeB);
+
+    std::vector<DiagCode> result;
+    for (auto& diag : compilation.getAllDiagnostics().filter(DefaultIgnoreWarnings))
+        result.push_back(diag.code);
+    return result;
+}
+
+TEST_CASE("A bind that two designs bring from outside of its target is refused") {
+    // The configs take different cells from the same bind. The body behind a virtual interface
+    // type and a class specialization are shared by the designs, so one of them would get the
+    // cell of the other (SVMake K-4782).
+    auto run = [](std::string_view decls, std::string_view members, size_t binds = 1) {
+        std::string text = "interface hi; endinterface\nmodule w; bind hi ck b(); endmodule\n" +
+                           std::string(decls) + "\n";
+        for (auto top : {"t1", "t2", "t9"}) {
+            text += "module " + std::string(top) + "; hi c(); w x(); int n; " +
+                    std::string(members) + " endmodule\n";
+        }
+
+        // One error for each directive.
+        const std::vector<DiagCode> duplicate(binds, diag::DuplicateBind);
+        INFO(text);
+        CHECK(errorsOfDesigns(text, {"c1:config", "c2:config"}) == duplicate);
+        CHECK(errorsOfDesigns(text, {"c9:config", "c2:config"}) == duplicate);
+        CHECK(errorsOfDesigns(text, {"c1:config"}).empty());
+        CHECK(errorsOfDesigns(text, {"c2:config"}).empty());
+        CHECK(errorsOfDesigns(text, {"c9:config"}).empty());
+    };
+
+    run("", "");
+    run("", "virtual hi v; initial n = $bits(v.b.z);");
+    run("module k; virtual hi v; int n; initial n = $bits(v.b.z); endmodule", "k y();");
+    run("class Q #(type T = int); static function int f(); T v; return $bits(v.b.z); "
+        "endfunction endclass",
+        "initial n = Q#(virtual hi)::f();");
+    run("interface hh; hi i(); endinterface", "virtual hh v; initial n = $bits(v.i.b.z);");
+
+    // Types with a child of their own. Their cells are found without a config if the designs
+    // differ in it, which is silent where no bind is refused (SVMake K-4788).
+    const std::string hj = "interface hj; ck b(); endinterface\n";
+    run(hj, "virtual hj v; initial n = $bits(v.b.z);");
+    run(hj + "module w2; bind hi hj d(); endmodule",
+        "w2 y(); virtual hj v; initial n = $bits(v.b.z) + $bits(c.d.b.z);", 2);
+    run(hj + "module w2; bind hi hj d(); endmodule",
+        "w2 y(); virtual hj v; initial n = $bits(v.b.z);", 2);
+    run(hj + "module k; endmodule module mk; virtual hj v; int n; initial n = $bits(v.b.z); "
+             "endmodule module w2; bind k mk d(); endmodule",
+        "k y(); w2 z();", 2);
+}
+
+TEST_CASE("A virtual interface type in a package takes no bind that two designs bring") {
+    // The type is never assigned, so nothing else tells that the designs differ in v.b.
+    const char* outside = R"(
+interface hi; endinterface
+module w; bind hi ck b(); endmodule
+package p; class C; virtual hi v; function int f(); return $bits(v.b.z); endfunction
+endclass endpackage
+module t1; hi c(); w x(); p::C o; endmodule
+module t2; hi c(); w x(); p::C o; endmodule
+module t9; hi c(); w x(); p::C o; endmodule
+)";
+    const std::vector<DiagCode> duplicate{diag::DuplicateBind};
+    CHECK(errorsOfDesigns(outside, {"c1:config", "c2:config"}) == duplicate);
+    CHECK(errorsOfDesigns(outside, {"c9:config", "c2:config"}) == duplicate);
+    CHECK(errorsOfDesigns(outside, {"c1:config"}).empty());
+    CHECK(errorsOfDesigns(outside, {"c2:config"}).empty());
+
+    // A bind to an enclosing module is not in the type if there are several tops, so nothing
+    // can be read there, and the type differs from the instances.
+    auto self = [](std::string_view function, std::string_view assignment) {
+        return "interface hi; bind hi ck b(); endinterface\npackage p; class C; virtual hi v; " +
+               std::string(function) + " endclass endpackage\nmodule t1; hi c(); p::C o; " +
+               std::string(assignment) + " endmodule\nmodule t2; hi c(); p::C o; " +
+               std::string(assignment) + " endmodule\nmodule t9; hi c(); p::C o; endmodule\n";
+    };
+    auto unused = self("", "");
+    auto read = self("function int f(); return v.b.z; endfunction", "");
+    auto assigned = self("", "initial begin o = new; o.v = c; end");
+    for (auto top : {"c1:config"sv, "c9:config"sv, "t1"sv, "t9"sv}) {
+        CHECK(errorsOfDesigns(unused, {top, "c2:config"}).empty());
+        CHECK(errorsOfDesigns(read, {top, "c2:config"}) ==
+              std::vector<DiagCode>{diag::CouldNotResolveHierarchicalPath});
+    }
+    CHECK(errorsOfDesigns(assigned, {"c1:config", "c2:config"}) ==
+          std::vector<DiagCode>{diag::VirtualIfaceConfigNested, diag::VirtualIfaceDefparam,
+                                diag::VirtualIfaceConfigNested, diag::VirtualIfaceDefparam});
+    CHECK(errorsOfDesigns(read, {"c1:config"}).empty());
+    CHECK(errorsOfDesigns(assigned, {"c1:config"}).empty());
+}
+
+TEST_CASE("A bind to an enclosing module with a config for some of the tops") {
+    const char* text = R"(
+module hi; bind hi m b(); endmodule
+module t1; hi c(); endmodule
+module t2; hi c(); endmodule
+module t3; hi c(); endmodule
+)";
+    CHECK(errorsOfDesigns(text, {"c1:config", "c2:config"}).empty());
+    CHECK(errorsOfDesigns(text, {"c1:config", "t3"}).empty());
+}
+
+TEST_CASE("A virtual interface type in a package is compared but for the binds of one design") {
+    const std::string iface = "interface hi #(int P = 1); ";
+    const std::string bind = "if (P == 2) begin : g bind hi ck b(); end endinterface\n";
+    const std::string tops = R"(
+module t1; hi #(2) e(); endmodule
+module t2; hi #(1) c(); p::C o; initial begin o = new; o.v = c; end endmodule
+module t3; hi #(1) c(); hi #(2) e(); p::C o; initial begin o = new; o.v = c; end endmodule
+)";
+    const std::string package = "package p; class C; virtual hi v; endclass endpackage\n";
+
+    // Runs right without the rule for binds to an enclosing module.
+    CHECK(errorsOfDesigns(iface + bind + package + tops, {"c1:config", "c2:config"}).empty());
+    CHECK(errorsOfDesigns(iface + bind + package + tops, {"c2:config", "c3:config"}).empty());
+
+    // Another child that the configs bind differently.
+    CHECK(errorsOfDesigns(iface + "ck k(); " + bind + package + tops,
+                          {"c1:config", "c2:config"}) ==
+          std::vector<DiagCode>{diag::VirtualIfaceConfigNested});
+
+    // The type has no member that only some of the designs have.
+    const std::string reads = "package p; class C; virtual hi v; function int f(); "
+                              "return v.b.z; endfunction endclass endpackage\n";
+    CHECK(!errorsOfDesigns(iface + bind + reads + tops, {"c1:config", "c2:config"}).empty());
 }

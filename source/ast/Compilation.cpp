@@ -681,6 +681,11 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
         }
     }
 
+    // Binds depend on this number, so it has to be the same here as in the compilations that
+    // they were resolved in.
+    SLANG_ASSERT(numTopDefs == 0 || numTopDefs == topDefs.size());
+    numTopDefs = topDefs.size();
+
     // SVMake FIELD-d2: a virtual interface type's body is bound under the design's
     // configuration, so its nested instances bind as the configuration binds them by
     // default. Taken from the top definitions BEFORE any top is created: creating a top
@@ -735,6 +740,7 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
             root->addMember(InstanceSymbol::createInvalid(*this, *def));
     }
 
+    SLANG_ASSERT(topList.size() == numTopDefs);
     root->topInstances = topList.copy(*this);
     root->compilationUnits = compilationUnits;
     finalizing = false;
@@ -1013,6 +1019,38 @@ const InstanceSymbol* BindDirectiveInfo::findConfigRoot(const Scope& startScope)
             sym = inst;
         }
         scope = sym->getParentScope();
+    }
+    return nullptr;
+}
+
+const BindDirectiveInfo* BindDirectiveInfo::findFromOtherInstance(const InstanceBodySymbol& target,
+                                                                  SourceLocation location) {
+    auto& directives = target.getDefinition().bindDirectives;
+    if (!target.parentInstance)
+        return nullptr;
+
+    if (std::ranges::none_of(directives, [](auto& info) { return bool(info.enclosingTarget); }))
+        return nullptr;
+
+    auto sm = target.getCompilation().getSourceManager();
+    auto expanded = [&](SourceLocation loc) { return sm ? sm->getFullyExpandedLoc(loc) : loc; };
+
+    location = expanded(location);
+    std::optional<std::string> targetPath;
+    for (auto& info : directives) {
+        if (!info.enclosingTarget)
+            continue;
+
+        auto range = info.bindSyntax->sourceRange();
+        auto start = expanded(range.start());
+        auto end = expanded(range.end());
+        if (location.buffer() != start.buffer() || location < start || end < location)
+            continue;
+
+        if (!targetPath)
+            targetPath = target.parentInstance->getHierarchicalPath();
+        if (info.enclosingTarget->instancePath != *targetPath)
+            return &info;
     }
     return nullptr;
 }
@@ -2124,9 +2162,19 @@ void Compilation::elaborate() {
     // Double check any bind directives for correctness. These were already
     // resolved prior to full elaboration but their diagnostics were not
     // issued so we need to check again.
+    flat_hash_set<BindCopyKey> seenBinds;
     for (auto [directive, scope] : bindDirectives) {
         ResolvedBind resolvedBind;
         resolveBindTargets(*directive, *scope, resolvedBind);
+        if (resolvedBind.isInVirtualIface)
+            continue;
+
+        // Another copy of the directive for the same module is an error that is reported
+        // where it is applied, and checking all of them would take quadratic time.
+        if (resolvedBind.defTarget &&
+            !seenBinds.emplace(directive, resolvedBind.defTarget).second) {
+            continue;
+        }
         checkBindTargetParams(*directive, *scope, resolvedBind);
     }
 
@@ -2873,6 +2921,35 @@ void Compilation::checkElemTimeScale(std::optional<TimeScale> timeScale, SourceR
     }
 }
 
+static bool isInsideInstance(const Scope& scope, const InstanceSymbol& inst) {
+    auto body = scope.getContainingInstance();
+    while (body && body->parentInstance) {
+        if (body->parentInstance == &inst)
+            return true;
+
+        auto parent = body->parentInstance->getParentScope();
+        body = parent ? parent->getContainingInstance() : nullptr;
+    }
+    return false;
+}
+
+static bool isInsideVirtualIface(const Scope& scope) {
+    auto body = scope.getContainingInstance();
+    while (body && body->parentInstance) {
+        if (body->flags.has(InstanceFlags::Virtual))
+            return true;
+
+        auto parent = body->parentInstance->getParentScope();
+        body = parent ? parent->getContainingInstance() : nullptr;
+    }
+    return false;
+}
+
+static bool isInCompilationUnit(const DefinitionSymbol& definition) {
+    auto parent = definition.getParentScope();
+    return parent && parent->asSymbol().kind == SymbolKind::CompilationUnit;
+}
+
 void Compilation::resolveBindTargets(const BindDirectiveSyntax& syntax, const Scope& scope,
                                      ResolvedBind& resolvedBind) {
     auto checkValidTarget = [&](const Symbol& symbol, const SyntaxNode& nameSyntax) {
@@ -2928,6 +3005,38 @@ void Compilation::resolveBindTargets(const BindDirectiveSyntax& syntax, const Sc
         LookupResult result;
         Lookup::name(*syntax.target, context, flags, result);
 
+        // The upward lookup asks each scope for the names declared in it and then for the name
+        // of its module [23.8]. If a simple name was found in the latter way it names the module
+        // and not one instance, so the bind reaches all of them [23.11]. If there are several
+        // tops only the instance found is bound, as what applies below each can differ.
+        if (numTopDefs < 2 && result.found && syntax.target->kind == SyntaxKind::IdentifierName &&
+            result.found->kind == SymbolKind::Instance) {
+            auto name = syntax.target->as<IdentifierNameSyntax>().identifier.valueText();
+            auto& inst = result.found->as<InstanceSymbol>();
+            auto& enclosingDef = inst.getDefinition();
+            if (enclosingDef.name == name && isInsideInstance(scope, inst)) {
+                if (!checkValidTarget(inst, *syntax.target))
+                    return;
+
+                // The config of the directive decides which cell the name stands for. A nested
+                // module is taken as it was found: the name can mean another one here.
+                resolvedBind.enclosingInst = &inst;
+                resolvedBind.isInVirtualIface = isInsideVirtualIface(scope);
+                resolvedBind.defTarget = &enclosingDef;
+                if (isInCompilationUnit(enclosingDef)) {
+                    auto def = tryGetDefinition(name, scope).definition;
+                    if (def && def->kind == SymbolKind::Definition) {
+                        auto& defSym = def->as<DefinitionSymbol>();
+                        if (isInCompilationUnit(defSym) &&
+                            (defSym.definitionKind == DefinitionKind::Module ||
+                             defSym.definitionKind == DefinitionKind::Interface)) {
+                            resolvedBind.defTarget = &defSym;
+                        }
+                    }
+                }
+            }
+        }
+
         // A simple name that only matches a top-level instance names its definition
         // instead, which binds that instance along with any others of the same module.
         if (result.found && syntax.target->kind == SyntaxKind::IdentifierName) {
@@ -2936,7 +3045,10 @@ void Compilation::resolveBindTargets(const BindDirectiveSyntax& syntax, const Sc
                 result.clear();
         }
 
-        if (result.found) {
+        if (resolvedBind.defTarget) {
+            // Already found, by the name of the module around the directive.
+        }
+        else if (result.found) {
             if (checkValidTarget(*result.found, *syntax.target))
                 resolvedBind.instTargets.push_back(result.found);
         }

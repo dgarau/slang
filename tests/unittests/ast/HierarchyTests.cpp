@@ -9,9 +9,11 @@
 #include "slang/ast/symbols/InstanceSymbols.h"
 #include "slang/ast/symbols/MemberSymbols.h"
 #include "slang/ast/symbols/ParameterSymbols.h"
+#include "slang/ast/types/AllTypes.h"
 #include "slang/syntax/AllSyntax.h"
 #include "slang/text/SourceManager.h"
 #include <map>
+#include <set>
 
 // Walks up from a generate block to the enclosing if/case/loop-generate node.
 // Needed because if-else and case arms sit under an intermediate
@@ -2933,8 +2935,9 @@ endmodule
     compilation.addSyntaxTree(tree);
 
     auto& diags = compilation.getAllDiagnostics();
-    REQUIRE(diags.size() == 1);
+    REQUIRE(diags.size() == 2);
     CHECK(diags[0].code == diag::DuplicateBind);
+    CHECK(diags[1].code == diag::BindUnderBind);
 }
 
 TEST_CASE("Nested modules with binds, parameterized, info task") {
@@ -4659,4 +4662,161 @@ endmodule
     NO_COMPILATION_ERRORS;
     CHECK(compilation.getRoot().lookupName<ParameterSymbol>("top.m.i.sub.P").getValue().integer() ==
           5);
+}
+
+// Elaborates the text and returns the paths of all instances of module m, sorted.
+static std::string pathsOfM(Compilation& compilation) {
+    std::set<std::string> paths;
+    compilation.getRoot().visit(makeVisitor([&](auto& visitor, const InstanceSymbol& inst) {
+        if (inst.getDefinition().name == "m")
+            paths.insert(inst.getHierarchicalPath());
+        visitor.visitDefault(inst);
+    }));
+
+    std::string result;
+    for (auto& path : paths)
+        result += (result.empty() ? "" : " ") + path;
+    return result;
+}
+
+TEST_CASE("Bind to the name of an enclosing module reaches every instance") {
+    const std::string branch =
+        "module hi #(int P = 1); if (P == 2) begin : g bind hi m b(); end endmodule\n";
+    const std::string lo = "module lo #(int P = 1); if (P == 2) begin : g bind hi m b(); end "
+                           "endmodule\n";
+    const std::string two = "module t; hi #(1) c(); hi #(2) e(); endmodule\n";
+
+    const std::pair<std::string, std::string> cases[] = {
+        {branch + two, "t.c.b t.e.b"},
+        {lo + "module hi #(int P = 1); lo #(P) l(); endmodule\n" + two, "t.c.b t.e.b"},
+        {"module hi; bind hi m b(); endmodule module t; hi c(); endmodule", "t.c.b"},
+        {"module t; bind t m b(); endmodule", "t.b"},
+        {branch + "module t; hi #(1) c(); hi #(3) e(); endmodule", ""},
+        // The instance around the bind, or one next to it, is named like the module.
+        {branch + "module t; hi #(1) hi(); hi #(2) e(); endmodule", "t.e.b t.hi.b"},
+        {branch + "module t; hi #(2) hi(); hi #(1) e(); endmodule", "t.e.b t.hi.b"},
+        {branch + "module s; endmodule module t; s hi(); hi #(1) c(); hi #(2) e(); endmodule",
+         "t.c.b t.e.b"},
+        // An instance name that is met first is that instance.
+        {"module s; endmodule module hi #(int P = 1); s hi(); if (P == 2) begin : g "
+         "bind hi m b(); end endmodule\n" +
+             two,
+         "t.e.hi.b"},
+        {lo + "module s; endmodule module foo #(int P = 1); s hi(); lo #(P) l(); endmodule "
+              "module hi #(int P = 1); foo #(P) f(); endmodule\n" +
+             two,
+         "t.e.f.hi.b"},
+        // Forms that name one instance.
+        {"module hi #(int P = 1); if (P == 2) begin : g bind t.c m b(); end endmodule\n" + two,
+         "t.c.b"},
+        {"module hi #(int P = 1); bind hi: hi m b(); endmodule\n" + two, "t.c.b t.e.b"},
+        {"module s; endmodule module hi #(int P = 1); s u(); bind u m b(); endmodule\n" + two,
+         "t.c.u.b t.e.u.b"},
+        {"module hi; endmodule module t; hi hi(); hi e(); bind hi m b(); endmodule", "t.hi.b"},
+        // The module that was found is meant, not one of that name that is declared in it.
+        {"module hi; module hi; endmodule hi x(); bind hi m b(); endmodule "
+         "module t; hi c(); endmodule",
+         "t.c.b"},
+        // Copies that aren't elaborated, or go away when the defparams settle.
+        {"module hi; bind hi m b(); endmodule module t; hi c(); if (0) begin : z hi y(); end "
+         "endmodule",
+         "t.c.b"},
+        {"module hi #(int P = 1); if (P == 1) begin : g bind hi m b(); end endmodule "
+         "module t; hi c(); hi e(); defparam c.P = 3; endmodule",
+         "t.c.b t.e.b"},
+    };
+
+    for (auto& [text, paths] : cases) {
+        INFO(text);
+        auto tree = SyntaxTree::fromText("module m; endmodule\n" + text);
+        CompilationOptions options;
+        options.topModules.emplace("t");
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+        NO_COMPILATION_ERRORS;
+        CHECK(pathsOfM(compilation) == paths);
+    }
+}
+
+TEST_CASE("Bind to the name of an enclosing module, errors in the instances it reaches") {
+    const std::string two = "module t; hi #(1) c(); hi #(2) e(); endmodule\n";
+    const std::string g = "module hi #(int P = 1); if (P == 2) begin : g ";
+    struct Case {
+        std::string text;
+        DiagCode code;
+    };
+
+    const Case cases[] = {
+        {"module hi #(int P = 1); bind hi m b(); endmodule\n" + two, diag::DuplicateBind},
+        {"module hi; bind hi m b(); endmodule module foo; hi hi(); endmodule "
+         "module t; foo x(); foo y(); endmodule",
+         diag::DuplicateBind},
+        {"module hi #(int P = 1); if (P == 1) begin : g bind hi m b(); end else begin : h "
+         "bind hi m b(); end endmodule\n" +
+             two,
+         diag::Redefinition},
+        {g + "bind hi m b(); end endmodule module m3; hi #(1) h(); endmodule "
+             "module t; hi #(2) e(); bind t m3 z(); endmodule",
+         diag::BindUnderBind},
+        {g + "bind hi mg #(P) b(); end endmodule "
+             "module mg #(int P = 1); if (P != 2) $error(\"K\"); endmodule\n" +
+             two,
+         diag::ErrorTask},
+        {"module hi #(int P = 1); typedef logic [P:0] w; w q; if (P == 2) begin : g "
+         "bind hi mt #(.T(w)) b(.x(q)); end endmodule "
+         "module mt #(type T = int)(input T x); endmodule\n" +
+             two,
+         diag::BindTypeParamMismatch},
+        {g + "logic s; bind hi mx b(.x(g.s)); end endmodule "
+             "module mx(input x); endmodule\n" +
+             two,
+         diag::BindRefUntakenBlock},
+    };
+
+    for (auto& c : cases) {
+        INFO(c.text);
+        auto tree = SyntaxTree::fromText("module m; endmodule\n" + c.text);
+        CompilationOptions options;
+        options.topModules.emplace("t");
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+
+        auto diags = compilation.getAllDiagnostics().filter(DefaultIgnoreWarnings);
+        REQUIRE(diags.size() == 1);
+        CHECK(diags[0].code == c.code);
+    }
+}
+
+TEST_CASE("Bind to an enclosing module, errors that need no note") {
+    // The same errors by a bind from outside keep their messages.
+    auto tree = SyntaxTree::fromText(R"(
+module m; endmodule
+module hi; endmodule
+module w; bind hi m b(); endmodule
+module t; hi c(); w x(); w y(); endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    auto& diags = compilation.getAllDiagnostics();
+    REQUIRE(diags.size() == 1);
+    CHECK(diags[0].code == diag::DuplicateBind);
+    CHECK(diags[0].notes.empty());
+}
+
+TEST_CASE("An interface that binds to itself and its virtual interface type") {
+    auto tree = SyntaxTree::fromText(R"(
+interface ck; endinterface
+interface hi #(int P = 1); if (P == 1) begin : g bind hi ck b(); end endinterface
+module t;
+    hi c();
+    virtual hi v = c;
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& root = compilation.getRoot();
+    auto& v = root.lookupName<VariableSymbol>("t.v");
+    CHECK(v.getType().getCanonicalType().as<VirtualInterfaceType>().iface.body.find("b"));
 }

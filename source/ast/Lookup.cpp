@@ -24,6 +24,7 @@
 #include "slang/diagnostics/CompilationDiags.h"
 #include "slang/diagnostics/ExpressionsDiags.h"
 #include "slang/diagnostics/GeneralDiags.h"
+#include "slang/diagnostics/DeclarationsDiags.h"
 #include "slang/diagnostics/LookupDiags.h"
 #include "slang/diagnostics/NumericDiags.h"
 #include "slang/diagnostics/ParserDiags.h"
@@ -651,6 +652,41 @@ void reportVirtualIfaceHierRef(const InstanceSymbol& virtualInst, SourceRange na
     diag.addNote(diag::NoteHierarchicalRef, nameRange);
 }
 
+// A name that leads into a generate block that isn't instantiated finds nothing and is no
+// error by itself. If the name is in a bind directive that stands in another instance of the
+// target's module, though, the block exists there and not here, so the bind can't be done.
+void reportUntakenBindName(std::span<const NamePlusLoc> nameParts, const NameComponents& name,
+                           const Symbol& firstMatch, const ASTContext& context,
+                           bitmask<LookupFlags> flags, LookupResult& result) {
+    auto& scope = *context.scope;
+    auto body = scope.getContainingInstance();
+    if (!body || flags.has(LookupFlags::NoUndeclaredError) || scope.isUninstantiated() ||
+        !BindDirectiveInfo::findFromOtherInstance(*body, name.range.start())) {
+        return;
+    }
+
+    // Find the block that is to blame.
+    std::string path(name.text);
+    const Symbol* block = &firstMatch;
+    for (auto it = nameParts.rbegin(); it != nameParts.rend(); it++) {
+        path += '.';
+        path += it->name.text;
+        if (block && (block->kind != SymbolKind::GenerateBlock ||
+                      !block->as<GenerateBlockSymbol>().isUninstantiated)) {
+            if (block->kind == SymbolKind::Instance)
+                block = &block->as<InstanceSymbol>().body;
+            block = block->isScope() ? block->as<Scope>().find(it->name.text) : nullptr;
+        }
+    }
+
+    if (!block || block->kind != SymbolKind::GenerateBlock)
+        return;
+
+    auto& diag = result.addDiag(scope, diag::BindRefUntakenBlock, name.range);
+    diag << path << block->name;
+    diag.addNote(diag::NoteDeclarationHere, block->location);
+}
+
 // Returns true if the lookup was ok, or if it failed in a way that allows us to continue
 // looking up in other ways. Returns false if the entire lookup has failed and should be
 // aborted.
@@ -759,6 +795,8 @@ bool lookupUpward(std::span<const NamePlusLoc> nameParts, const NameComponents& 
         // lookup to provide a real error message.
         result.found = firstMatch;
         lookupDownward(nameParts, name, context, flags, result);
+        if (!result.found && !result.hasError())
+            reportUntakenBindName(nameParts, name, *firstMatch, context, flags, result);
         return false;
     }
 
