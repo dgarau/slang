@@ -8,6 +8,7 @@
 #include "slang/util/String.h"
 
 #include <charconv>
+#include <cmath>
 #include <string>
 
 #include "slang/text/CharInfo.h"
@@ -63,7 +64,9 @@ std::optional<double> strToDouble(std::string_view str, size_t* pos) {
     errno = 0;
     double val = strtod(start, &end);
 
-    if (start == end || errno == ERANGE)
+    // A subnormal result is also reported as ERANGE, though it is the correctly rounded
+    // value (SVMake K-4428).
+    if (start == end || (errno == ERANGE && (val == 0 || !std::isfinite(val))))
         return std::nullopt;
 
     if (pos)

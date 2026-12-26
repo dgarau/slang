@@ -715,6 +715,24 @@ TEST_CASE("Real literal (underflow)") {
     CHECK_DIAGNOSTICS_EMPTY;
 }
 
+TEST_CASE("Real literal (subnormal is in range)") {
+    // SVMake K-4428: strtod reports ERANGE for a subnormal result, which is still the
+    // correctly rounded value; it used to be flagged as out of range.
+    for (auto text : {"4.9406564584124654e-324", "1.0e-308", "2.2250738585072011e-308"}) {
+        Token token = lexToken(text);
+        CHECK(token.kind == TokenKind::RealLiteral);
+        CHECK(token.realValue() == strtod(text, nullptr));
+        CHECK(token.realValue() > 0);
+        CHECK(!token.numericFlags().outOfRange());
+        CHECK_DIAGNOSTICS_EMPTY;
+    }
+
+    // Half of the smallest subnormal rounds to zero, which is out of range.
+    Token token = lexToken("2.4703282292062327e-324");
+    CHECK(token.realValue() == 0);
+    CHECK(token.numericFlags().outOfRange());
+}
+
 TEST_CASE("Real literal (bad exponent)") {
     auto& text = "32.234e";
     Token token = lexToken(text);
