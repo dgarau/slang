@@ -2248,3 +2248,142 @@ TEST_CASE("SVMake K-2450: the codes reported do not depend on the textual order 
         } while (std::ranges::next_permutation(stmts).found);
     }
 }
+
+namespace {
+
+// Each analysis diagnostic as "Code@line name", with the text of the note that says for which
+// other names it stands.
+std::vector<std::string> namedOverlaps(const std::string& code) {
+    Compilation compilation;
+    AnalysisManager analysisManager;
+    auto diags = analyze(code, compilation, analysisManager);
+    std::vector<std::string> result;
+    for (auto& d : diags) {
+        auto line = fmt::format("{}@{} {}", toString(d.code),
+                                compilation.getSourceManager()->getLineNumber(d.location),
+                                d.args.empty() ? "" : std::get<std::string>(d.args[0]));
+        for (auto& note : d.notes) {
+            if (note.code == diag::NoteAlsoReportedFor)
+                line += " also " + std::get<std::string>(note.args[0]);
+        }
+        result.push_back(line);
+    }
+    return result;
+}
+
+} // namespace
+
+TEST_CASE("SVMake K-3006: one conflict at one place names all the variables it is for") {
+    // The always_comb of an iteration meets the initial, in both orders of the source.
+    CHECK(namedOverlaps(R"(
+module t;
+  logic [2:0] v;
+  for (genvar i = 0; i < 3; i++) always_comb v[i] = 1;
+  initial v = 0;
+endmodule
+)") == std::vector<std::string>{"MultipleAlwaysAssigns@4 v[0] also 'v[1]', 'v[2]'"});
+
+    CHECK(namedOverlaps(R"(
+module t;
+  logic [2:0] v;
+  initial v = 0;
+  for (genvar i = 0; i < 3; i++) always_comb v[i] = 1;
+endmodule
+)") == std::vector<std::string>{"MultipleAlwaysAssigns@5 v[0] also 'v[1]', 'v[2]'"});
+
+    // Up to four names, in natural order, and each once however many processes meet it.
+    CHECK(namedOverlaps(R"(
+module t;
+  logic [11:0] v;
+  for (genvar i = 0; i < 12; i++) if (i != 1) always_comb v[i] = 1;
+  initial v = 0;
+  initial v = 1;
+endmodule
+)") == std::vector<std::string>{
+               "MultipleAlwaysAssigns@4 v[0] also 'v[2]', 'v[3]', 'v[4]', 'v[5]' and 6 more"});
+
+    // One name, no note.
+    CHECK(namedOverlaps(R"(
+module t;
+  logic v;
+  always_comb v = 1;
+  initial v = 0;
+  initial v = 1;
+endmodule
+)") == std::vector<std::string>{"MultipleAlwaysAssigns@4 v"});
+}
+
+TEST_CASE("SVMake K-3006: a conflict for the variables of several instances has a stable name") {
+    const std::string code = R"(
+module leaf #(int P = 0)(output logic [3:0] v);
+  always_comb v[P] = 1;
+  initial v = 0;
+endmodule
+module t;
+  logic [3:0] x[4];
+  for (genvar i = 0; i < 4; i++) begin : g
+    leaf #(i) u(x[i]);
+  end
+endmodule
+)";
+    // The set of the symbols with a conflict is ordered by address, so try a few times.
+    auto first = namedOverlaps(code);
+    REQUIRE(first.size() == 1);
+    CHECK(first[0].starts_with("MultipleAlwaysAssigns@3 v["));
+    CHECK(std::ranges::count(first[0], '\'') == 6);
+    for (int i = 0; i < 10; i++)
+        CHECK(namedOverlaps(code) == first);
+}
+
+TEST_CASE("SVMake K-3006: several iterations of one body count as one instance") {
+    auto& code = R"(
+module leaf #(int P = 0)();
+  logic [3:0] v;
+  if (P == 1) begin
+    for (genvar i = 0; i < 2; i++) always_comb v[i] = 1;
+    initial v = 0;
+  end
+endmodule
+module mid;
+  leaf #(0) a();
+  leaf #(1) b();
+  leaf #(2) c();
+endmodule
+module t;
+  mid m();
+endmodule
+)";
+    Compilation compilation;
+    AnalysisManager analysisManager;
+    auto diags = analyze(code, compilation, analysisManager);
+    REQUIRE(diags.size() == 1);
+    CHECK(diags[0].coalesceCount == 1u);
+}
+
+TEST_CASE("SVMake K-3005: N earlier drivers and M later ones build N diagnostics, not N * M") {
+    // The report is at the earlier driver, where it is the same for each of the later ones.
+    // What is shown is the same either way. The cost is measured from outside: 1000 by 1000 took
+    // 870 MB (svmake, attack set ext17, k3005.*).
+    auto check = [](std::string code, DiagCode expected) {
+        Compilation compilation;
+        AnalysisManager analysisManager;
+        auto diags = analyze(code, compilation, analysisManager);
+        CHECK(diags.size() == 400);
+        for (auto& d : diags)
+            CHECK(d.code == expected);
+    };
+
+    std::string procedural = "module t;\n  logic [399:0] v;\n";
+    std::string ports = "module s(output o); assign o = 1; endmodule\n"
+                        "module t;\n  wire [399:0] v;\n";
+    for (int i = 0; i < 400; i++) {
+        procedural += fmt::format("  always_comb v[{}] = 1;\n", i);
+        ports += fmt::format("  s u{0}(v[{0}]);\n", i);
+    }
+    for (int i = 0; i < 400; i++) {
+        procedural += "  initial v = '0;\n";
+        ports += "  assign v = '1;\n";
+    }
+    check(procedural + "endmodule\n", diag::MultipleAlwaysAssigns);
+    check(ports + "endmodule\n", diag::OutputPortCoercion);
+}
