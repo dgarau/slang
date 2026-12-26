@@ -159,12 +159,13 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
         if (symbol.flags.has(MethodFlags::InterfaceExtern)) {
             // The synthetic example instance of a virtual interface type is never connected to a
             // modport's implementer, so it has no implementation to check (1800-2023 25.7: the
-            // implementation is required in the instance a modport is connected to).
-            if (!visitingVirtualIfaceExample)
-                externIfaceProtos.push_back(&symbol);
-
+            // implementation is required in the instance a modport is connected to). Neither has
+            // the body of an interface that nothing instantiates (SVMake K-4426).
             auto scope = symbol.getParentScope();
             SLANG_ASSERT(scope);
+            if (!visitingVirtualIfaceExample && !scope->isUninstantiated())
+                externIfaceProtos.push_back(&symbol);
+
             compilation.noteCannotCache(*scope);
         }
     }

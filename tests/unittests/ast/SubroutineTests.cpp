@@ -1248,6 +1248,45 @@ endmodule
     CHECK(engine.findFromOptionName("deferred-event-call").size() == 1);
 }
 
+// 25.7 asks an implementation of a module that is connected to the interface. An interface that
+// nothing instantiates has none, with or without a module that has it as a port.
+TEST_CASE("SVMake K-4426: an extern method of an interface that nothing instantiates") {
+    auto check = [](std::string_view text, size_t expected) {
+        INFO(text);
+        std::string source = R"(
+interface I(input logic clk);
+    extern task put(input logic d);
+endinterface
+)";
+        source += text;
+        auto tree = SyntaxTree::fromText(source);
+
+        CompilationOptions options;
+        options.topModules.emplace("top");
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+
+        auto& diags = compilation.getAllDiagnostics();
+        size_t count = 0;
+        for (auto& diag : diags) {
+            if (diag.code == diag::MissingExternImpl)
+                count++;
+        }
+        CHECK(count == expected);
+    };
+
+    check("module top; endmodule", 0);
+    check("module m(I b); endmodule module top; endmodule", 0);
+    check("module m(I b); task b.put(input logic d); endtask endmodule module top; endmodule", 0);
+    check("module dead; I b(1'b0); endmodule module top; endmodule", 0);
+
+    // An instance still does, also the second one beside an instance that has it.
+    check("module top; I b(1'b0); endmodule", 1);
+    check("module m(I b); task b.put(input logic d); endtask endmodule "
+          "module top; I b1(1'b0); I b2(1'b0); m u(b1); endmodule",
+          1);
+}
+
 // svmake makes an instance of every definition, in no scope, so that its body is elaborated. The
 // extern interface methods in such a body ask it for the connection of an interface port.
 TEST_CASE("SVMake K-4415: an extern interface method in an instance without a scope") {
@@ -1286,9 +1325,8 @@ endinterface
             CHECK(diags[0].code == diag::UnknownMember);
         }
         else {
-            // An interface that nothing instantiates is asked for its implementations all the same.
-            for (auto& diag : compilation.getAllDiagnostics().filter(DefaultIgnoreWarnings))
-                CHECK(diag.code == diag::MissingExternImpl);
+            // An interface that nothing instantiates owes no implementation (K-4426).
+            CHECK(compilation.getAllDiagnostics().filter(DefaultIgnoreWarnings).empty());
         }
     };
 
