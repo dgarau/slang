@@ -3358,6 +3358,48 @@ module top; mid a(); endmodule
     CHECK(diags[0].code == diag::DefParamCycle);
 }
 
+TEST_CASE("As many defparams, with the same text and value, in other instances (23.10.1) "
+          "(SVMake K-4780)") {
+    // Each size moves one instance from s2 to s1, in hh and one level above in h.
+    checkDefparams(R"(
+module leaf #(parameter P = 1); endmodule
+module hh; leaf l(); defparam l.P = 7; endmodule
+module w2 #(parameter A = 1); hh s1[A-1:0](); hh s2[2-A:0](); endmodule
+module h; w2 k(); defparam k.A = 2; endmodule
+module w #(parameter A = 1); h s1[A-1:0](); h s2[2-A:0](); endmodule
+module top; w a(); defparam a.A = 2; endmodule
+)",
+                   {{"top.a.s1[0].k.s1[0].l", 7},
+                    {"top.a.s1[0].k.s1[1].l", 7},
+                    {"top.a.s1[0].k.s2[0].l", 7},
+                    {"top.a.s1[1].k.s1[0].l", 7},
+                    {"top.a.s1[1].k.s1[1].l", 7},
+                    {"top.a.s1[1].k.s2[0].l", 7},
+                    {"top.a.s2[0].k.s1[0].l", 7},
+                    {"top.a.s2[0].k.s1[1].l", 7},
+                    {"top.a.s2[0].k.s2[0].l", 7}});
+
+    // A defparam taken for settled in an instance that is gone lets the number of
+    // blocks fall from one level to the next, which an assertion forbids.
+    checkDefparams(R"(
+module none; endmodule
+module nn; none e(); if (0) defparam e.X = 1; endmodule
+module arr #(parameter N = 9); nn s[N-1:0](); endmodule
+module hh; arr l(); defparam l.N = 1; endmodule
+module w2 #(parameter A = 1); hh s1[A-1:0](); hh s2[2-A:0](); endmodule
+module h; w2 k(); defparam k.A = 2; endmodule
+module w #(parameter A = 1); h s1[A-1:0](); h s2[2-A:0](); endmodule
+module leaf #(parameter P = 1); endmodule
+module deep; if (1) begin : h leaf l(); defparam l.P = 9; end endmodule
+module top;
+    w a();
+    defparam a.A = 2;
+    if (1) begin : g deep d(); end
+endmodule
+)",
+                   {{"top.g.d.h.l", 9}});
+}
+
 TEST_CASE("Defparams and binds that come in with a bind below a generate block (23.11) "
           "(SVMake K-4780)") {
     const std::string top = R"(

@@ -980,18 +980,19 @@ void Compilation::resolveDefParamsAndBinds() {
                 };
 
                 auto& prevEntry = overrides[j];
-                if (prevEntry.targetSyntax && targetNode && prevEntry.targetSyntax != targetNode) {
-                    // Another defparam can also have taken this place, with as many
-                    // added as removed.
-                    if (prevEntry.defparamSyntax != v.found[j]->getSyntax() ||
-                        !std::ranges::equal(prevEntry.defparamPath.entries,
-                                            OpaqueInstancePath(*v.found[j]).entries)) {
-                        allSame = false;
-                        if (i == options.maxDefParamSteps - 1)
-                            root->addDiag(diag::DefParamCycle, getRange());
-                        break;
-                    }
+                // Another defparam can also have taken this place, with as many
+                // added as removed.
+                if (prevEntry.targetSyntax &&
+                    (prevEntry.defparamSyntax != v.found[j]->getSyntax() ||
+                     !std::ranges::equal(prevEntry.defparamPath.entries,
+                                         OpaqueInstancePath(*v.found[j]).entries))) {
+                    allSame = false;
+                    if (i == options.maxDefParamSteps - 1)
+                        root->addDiag(diag::DefParamCycle, getRange());
+                    break;
+                }
 
+                if (prevEntry.targetSyntax && targetNode && prevEntry.targetSyntax != targetNode) {
                     auto& diag = root->addDiag(diag::DefParamTargetChange, getRange());
                     diag << prevEntry.pathStr;
                     diag << target->getHierarchicalPath();
