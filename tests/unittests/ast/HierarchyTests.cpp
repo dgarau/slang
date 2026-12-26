@@ -4718,6 +4718,11 @@ TEST_CASE("Bind to the name of an enclosing module reaches every instance") {
         {"module hi; module hi; endmodule hi x(); bind hi m b(); endmodule "
          "module t; hi c(); endmodule",
          "t.c.b"},
+        // Nor one of that name outside, seen from a cell below that is declared there.
+        {"module hi #(int P = 1); endmodule\n" + lo +
+             "module t; module hi #(int P = 1); lo #(P) l(); endmodule "
+             "hi #(1) c(); hi #(2) e(); endmodule\n",
+         "t.c.b t.e.b"},
         // Copies that aren't elaborated, or go away when the defparams settle.
         {"module hi; bind hi m b(); endmodule module t; hi c(); if (0) begin : z hi y(); end "
          "endmodule",
@@ -4858,4 +4863,37 @@ endmodule
     auto& root = compilation.getRoot();
     auto& v = root.lookupName<VariableSymbol>("t.v");
     CHECK(v.getType().getCanonicalType().as<VirtualInterfaceType>().iface.body.find("b"));
+}
+
+TEST_CASE("The body behind a virtual interface type is no copy of a self-bind") {
+    auto tree = SyntaxTree::fromText(R"(
+interface ck; endinterface
+interface hi; bind hi ck b(); endinterface
+module t;
+    hi c();
+    localparam type T = virtual hi;
+    if (type(T) == type(virtual hi)) begin : g T v = c; end
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+}
+
+TEST_CASE("Two copies of a self-bind are kept for a module and no more") {
+    // Each instance gets all that are kept, so keeping one for each instance is quadratic.
+    auto tree = SyntaxTree::fromText(R"(
+module m; endmodule
+module hi; bind hi m b(); endmodule
+module t; hi c[49:0](); endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    auto& diags = compilation.getAllDiagnostics();
+    REQUIRE(diags.size() == 1);
+    CHECK(diags[0].code == diag::DuplicateBind);
+
+    auto def = compilation.tryGetDefinition("hi", compilation.getRoot()).definition;
+    REQUIRE(def);
+    CHECK(def->as<DefinitionSymbol>().bindDirectives.size() == 2);
 }
