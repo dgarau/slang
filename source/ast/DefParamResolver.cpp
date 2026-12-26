@@ -544,6 +544,7 @@ void Compilation::resolveDefParamsAndBinds() {
         ConstantValue value;
         std::string pathStr;
         bool isImplicitString = false;
+        OpaqueInstancePath defparamPath;
     };
     SmallVector<OverrideEntry, 4> overrides;
 
@@ -649,6 +650,7 @@ void Compilation::resolveDefParamsAndBinds() {
         copyStateInto(c, false);
     };
 
+    size_t numBindsSaved = 0;
     auto saveState = [&](DefParamVisitor& visitor, Compilation& c) {
         overrides.clear();
         for (auto defparam : visitor.found) {
@@ -660,7 +662,8 @@ void Compilation::resolveDefParamsAndBinds() {
                 overrides.push_back({OpaqueInstancePath(*target), target->getSyntax(),
                                      defparam->getSyntax(), defparam->getValue(),
                                      target->getHierarchicalPath(),
-                                     defparam->getInitializer().isImplicitString()});
+                                     defparam->getInitializer().isImplicitString(),
+                                     OpaqueInstancePath(*defparam)});
             }
         }
 
@@ -669,6 +672,7 @@ void Compilation::resolveDefParamsAndBinds() {
         // module instantiations).
         binds.clear();
         auto bindDirs = c.bindDirectives;
+        numBindsSaved = bindDirs.size();
 
         flat_hash_map<const ConfigBlockSymbol*, RulesByName> configRules;
         auto getRulesByName = [&](const ConfigBlockSymbol& config) -> const RulesByName& {
@@ -912,11 +916,13 @@ void Compilation::resolveDefParamsAndBinds() {
 
             // If we have found more binds, do another visit to let them be applied
             // and potentially add blocks and defparams to our set for this level.
-            if (initialClone.bindDirectives.size() > numBindsSeen) {
+            // Only the binds we saved count: looking up their targets can elaborate deeper
+            // blocks and so register more of them, which still have to be found (SVMake K-4780).
+            if (numBindsSaved > numBindsSeen) {
                 // Reset the number of defparams seen to ensure that
                 // we re-resolve everything after the next iteration.
                 numDefParamsSeen = 0;
-                numBindsSeen = initialClone.bindDirectives.size();
+                numBindsSeen = numBindsSaved;
                 continue;
             }
         } // initialClone freed here
@@ -941,10 +947,24 @@ void Compilation::resolveDefParamsAndBinds() {
             if (checkProblem(v))
                 return;
 
+            // The next level starts from the hierarchy that the settled values give.
+            currBlocksSeen = v.numBlocksSeen;
+
             // We're only done if we have the same set of defparams with the same set of values.
-            allSame = true;
-            SLANG_ASSERT(v.found.size() == overrides.size());
-            for (size_t j = 0; j < v.found.size(); j++) {
+            // A new value or bind can also add or remove some of them, in which case the
+            // entries can't be compared and we need another step (SVMake K-4780).
+            allSame = v.found.size() == overrides.size();
+            if (!allSame) {
+                numDefParamsSeen = v.found.size();
+                if (i == options.maxDefParamSteps - 1) {
+                    auto syntax = v.found.empty() ? overrides.back().defparamSyntax
+                                                  : v.found.back()->getSyntax();
+                    if (syntax)
+                        root->addDiag(diag::DefParamCycle, syntax->sourceRange());
+                }
+            }
+
+            for (size_t j = 0; allSame && j < v.found.size(); j++) {
                 // Check that the defparam resolved to the same target we saw previously.
                 // The spec declares it to be an error if a defparam target changes based
                 // on elaboration of other defparam values.
@@ -961,6 +981,17 @@ void Compilation::resolveDefParamsAndBinds() {
 
                 auto& prevEntry = overrides[j];
                 if (prevEntry.targetSyntax && targetNode && prevEntry.targetSyntax != targetNode) {
+                    // Another defparam can also have taken this place, with as many
+                    // added as removed.
+                    if (prevEntry.defparamSyntax != v.found[j]->getSyntax() ||
+                        !std::ranges::equal(prevEntry.defparamPath.entries,
+                                            OpaqueInstancePath(*v.found[j]).entries)) {
+                        allSame = false;
+                        if (i == options.maxDefParamSteps - 1)
+                            root->addDiag(diag::DefParamCycle, getRange());
+                        break;
+                    }
+
                     auto& diag = root->addDiag(diag::DefParamTargetChange, getRange());
                     diag << prevEntry.pathStr;
                     diag << target->getHierarchicalPath();

@@ -3276,3 +3276,122 @@ module t; w w1(); w w2(); endmodule
     INFO(p1 << " / " << p2);
     CHECK(p1 != p2);
 }
+
+// Elaborates the design and checks the value of the parameter P at each path.
+static void checkDefparams(std::string_view text,
+                           std::initializer_list<std::pair<std::string_view, int>> expected) {
+    CAPTURE(text);
+    Compilation compilation;
+    compilation.addSyntaxTree(SyntaxTree::fromText(text));
+    NO_COMPILATION_ERRORS;
+
+    for (auto& [path, value] : expected) {
+        CAPTURE(path);
+        auto sym = compilation.getRoot().lookupName(std::string(path) + ".P");
+        REQUIRE(sym);
+        CHECK(sym->as<ParameterSymbol>().getValue().integer() == value);
+    }
+}
+
+TEST_CASE("Defparams that a defparam adds or removes (23.10.1, 23.10.4.1) (SVMake K-4780)") {
+    const std::string cells = R"(
+module leaf #(parameter P = 1); endmodule
+module leaf2 #(parameter P = 1); endmodule
+module sub; leaf l(); defparam l.P = 5; endmodule
+module sub2; leaf2 l(); defparam l.P = 6; endmodule
+)";
+
+    // The length of an instance array depends on a defparam, and its elements have their own.
+    checkDefparams(cells + R"(
+module mid #(parameter N = 1); sub s[N-1:0](); endmodule
+module top; mid a(); defparam a.N = 3; endmodule
+)",
+                   {{"top.a.s[0].l", 5}, {"top.a.s[1].l", 5}, {"top.a.s[2].l", 5}});
+    checkDefparams(cells + R"(
+module mid #(parameter N = 3); sub s[N-1:0](); endmodule
+module top; mid a(); defparam a.N = 1; endmodule
+)",
+                   {{"top.a.s[0].l", 5}});
+
+    // As many are added as removed.
+    checkDefparams(cells + R"(
+module mid #(parameter N = 1, M = 2); sub s[N-1:0](); sub2 t[M-1:0](); endmodule
+module top; mid a(); defparam a.N = 2; defparam a.M = 1; endmodule
+)",
+                   {{"top.a.s[0].l", 5}, {"top.a.s[1].l", 5}, {"top.a.t[0].l", 6}});
+
+    // More of them with each step.
+    checkDefparams(cells + R"(
+module c2 #(parameter N = 1); sub u[N-1:0](); endmodule
+module c1 #(parameter N = 1); c2 u[N-1:0](); defparam u[0].N = N; endmodule
+module top; c1 a(); defparam a.N = 2; endmodule
+)",
+                   {{"top.a.u[0].u[0].l", 5}, {"top.a.u[0].u[1].l", 5}, {"top.a.u[1].u[0].l", 5}});
+
+    // The blocks that go away must not hide those of the next levels.
+    for (auto count : {"2", "3", "4"}) {
+        checkDefparams(cells + R"(
+module empty; endmodule
+module none; empty e(); if (0) defparam e.X = 1; endmodule
+module deep; if (1) begin : h leaf l(); defparam l.P = 9; end endmodule
+module mid #(parameter N = )" + count +
+                           R"(); none s[N-1:0](); endmodule
+module top;
+    mid a();
+    defparam a.N = 1;
+    if (1) begin : g deep w(); end
+endmodule
+)",
+                       {{"top.g.w.h.l", 9}});
+    }
+
+    // They never settle.
+    CompilationOptions options;
+    options.maxDefParamSteps = 32;
+    Compilation compilation(options);
+    compilation.addSyntaxTree(SyntaxTree::fromText(cells + R"(
+module mid #(parameter N = 1); sub s[N-1:0](); defparam N = 3 - N; endmodule
+module top; mid a(); endmodule
+)"));
+    auto& diags = compilation.getAllDiagnostics();
+    REQUIRE(diags.size() == 1);
+    CHECK(diags[0].code == diag::DefParamCycle);
+}
+
+TEST_CASE("Defparams and binds that come in with a bind below a generate block (23.11) "
+          "(SVMake K-4780)") {
+    const std::string top = R"(
+module m #(parameter P = 1); endmodule
+module top;
+    if (1) begin : gc
+        hi c();
+    end
+    bind top.gc.c.q mb b2();
+endmodule
+)";
+
+    // Both the target and what is bound to it have a defparam.
+    checkDefparams(top + R"(
+module mb; m q(); defparam q.P = 27; endmodule
+module hi; mb q(); bind top.gc.c.q mb x(); endmodule
+)",
+                   {{"top.gc.c.q.q", 27}, {"top.gc.c.q.b2.q", 27}, {"top.gc.c.q.x.q", 27}});
+
+    // Only the second bind brings one.
+    checkDefparams(top + R"(
+module mb; m q(); endmodule
+module mid; m q(); endmodule
+module mx; m q(); defparam q.P = 9; endmodule
+module hi; mid q(); bind top.gc.c.q mx x(); endmodule
+)",
+                   {{"top.gc.c.q.q", 1}, {"top.gc.c.q.b2.q", 1}, {"top.gc.c.q.x.q", 9}});
+
+    // The second bind brings a third.
+    checkDefparams(top + R"(
+module mb; m q(); endmodule
+module mid; m q(); endmodule
+module mx; m q(); bind top.gc.c.q m #(.P(3)) z(); endmodule
+module hi; mid q(); bind top.gc.c.q mx x(); endmodule
+)",
+                   {{"top.gc.c.q.b2.q", 1}, {"top.gc.c.q.x.q", 1}, {"top.gc.c.q.z", 3}});
+}

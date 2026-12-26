@@ -1654,6 +1654,32 @@ module top; mu a(); mu c(); endmodule
                   {diag::UpwardHierarchicalName});
 }
 
+TEST_CASE("Binds that bring defparams under a configuration (23.11) (SVMake K-4780)") {
+    auto check = [](std::string_view rules, std::string_view bound,
+                    std::initializer_list<std::pair<std::string_view, std::string>> expected) {
+        checkBindings("config cfg; design top; default liblist lib1 work; " + std::string(rules) +
+                          " endconfig",
+                      "module md; m q(); defparam q.Q = 27; endmodule\n"
+                      "module hi; md q(); bind top.gc.c.q " +
+                          std::string(bound) +
+                          " x(); endmodule\n"
+                          "module top; if (1) begin : gc hi c(); end bind top.gc.c.q md b2(); "
+                          "endmodule",
+                      expected, {diag::UpwardHierarchicalName});
+    };
+
+    check("", "md",
+          {{"top.gc.c.q.q", "lib1.m 1 27 1"},
+           {"top.gc.c.q.b2.q", "lib1.m 1 27 1"},
+           {"top.gc.c.q.x.q", "lib1.m 1 27 1"}});
+
+    // The clause gives the module with the defparam, by its path in the design.
+    check("instance top.gc.c.q.x use work.md; instance top.gc.c.q.x.q use #(.P(4));", "m",
+          {{"top.gc.c.q.q", "lib1.m 1 27 1"},
+           {"top.gc.c.q.b2.q", "lib1.m 1 27 1"},
+           {"top.gc.c.q.x.q", "lib1.m 4 27 1"}});
+}
+
 TEST_CASE("A nested configuration for a bound instance (33.4.2) (SVMake K-3748, K-4777)") {
     auto check = [](std::string_view rules, std::string_view sub,
                     std::initializer_list<std::pair<std::string_view, std::string>> expected,
