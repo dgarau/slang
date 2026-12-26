@@ -3069,27 +3069,164 @@ TEST_CASE("Duplicate module with no library map stays an error (3.13 a)") {
     CHECK(codes[0] == diag::DuplicateDefinition);
 }
 
-TEST_CASE("Cells of different kinds with one name in a library map's library stay an error") {
-    auto guard = OS::captureOutput();
-    DupCellRun run("--libmap \"{0}kinds.map\" --top tb");
-    auto codes = run.codes();
-    // A module and an interface are both definitions: slang's existing duplicate error.
-    CHECK_FALSE(run.reportOk);
-    CHECK(std::ranges::find(codes, diag::DuplicateDefinition) != codes.end());
-    CHECK(std::ranges::find(codes, diag::DuplicateLibraryCell) == codes.end());
+TEST_CASE("Cells of different kinds in a library map's library: the last wins (33.3.1)") {
+    // A library holds one cell of a name (33.2.1), of whatever kind: the last one encountered,
+    // with a warning (SVMake K-1554).
+    for (auto args : {"--libmap \"{0}kinds.map\" --top tb",
+                      "--libmap \"{0}kinds.map\" --top tb --allow-lib-module-redef"}) {
+        auto guard = OS::captureOutput();
+        INFO(args);
+        DupCellRun run(args);
+        CHECK(run.reportOk);
+        auto codes = run.codes();
+        REQUIRE(codes.size() == 1);
+        CHECK(codes[0] == diag::DuplicateLibraryCell);
+        CHECK(run.fileOf("tb.h") == "iface.sv");
+    }
 }
 
-TEST_CASE("Cells of different kinds in a library map's library stay an error under "
-          "--allow-lib-module-redef") {
-    // The keep-first shortcut of --allow-lib-module-redef is for -v / -y library files; a
-    // library map's library is not one, whatever the kinds (SVMake FRONT-D065 closing review
-    // LOW-1: it used to keep the module silently).
-    auto guard = OS::captureOutput();
-    DupCellRun run("--libmap \"{0}kinds.map\" --top tb --allow-lib-module-redef");
-    auto codes = run.codes();
-    CHECK_FALSE(run.reportOk);
-    CHECK(std::ranges::find(codes, diag::DuplicateDefinition) != codes.end());
-    CHECK(std::ranges::find(codes, diag::DuplicateLibraryCell) == codes.end());
+namespace {
+
+// Compiles each text as one file of a library that a library map declares, in this order.
+struct MapLibraryRun {
+    SourceLibrary lib{"cells", 0};
+    std::unique_ptr<Compilation> compilation;
+
+    explicit MapLibraryRun(std::span<const std::string_view> files, bool isDefault = true,
+                           std::string_view top = "") {
+        lib.fromLibraryMap = true;
+        lib.isDefault = isDefault;
+
+        CompilationOptions options;
+        if (!top.empty())
+            options.topModules.emplace(top);
+        compilation = std::make_unique<Compilation>(options, isDefault ? &lib : nullptr);
+        for (auto file : files) {
+            auto tree = SyntaxTree::fromText(file, SyntaxTree::getDefaultSourceManager(), "source",
+                                             "", {}, &lib);
+            compilation->addSyntaxTree(tree);
+        }
+    }
+
+    size_t count(DiagCode code) const {
+        size_t result = 0;
+        for (auto& diag : compilation->getAllDiagnostics())
+            result += diag.code == code ? 1 : 0;
+        return result;
+    }
+
+    size_t errors() const {
+        size_t result = 0;
+        for (auto& diag : compilation->getAllDiagnostics())
+            result += diag.isError() ? 1 : 0;
+        return result;
+    }
+
+    std::string tops() const {
+        std::string result;
+        for (auto inst : compilation->getRoot().topInstances)
+            result += std::string(inst->name) + " ";
+        return result;
+    }
+};
+
+} // namespace
+
+TEST_CASE("SVMake K-1554: a replaced cell is no top and its body is not checked") {
+    const std::string_view top = "module top; endmodule";
+    const std::string_view shadowed = "module c; initial nosuch = 1; endmodule";
+    const std::string_view winners[] = {
+        "interface c; endinterface",
+        "module c #(parameter P); endmodule",
+        "primitive c(output o, input i); table 0 : 1; 1 : 0; endtable endprimitive",
+    };
+
+    for (auto winner : winners) {
+        INFO(winner);
+        std::string_view files[] = {shadowed, winner, top};
+
+        // Found as a top by itself, and as code that nothing uses.
+        MapLibraryRun open(files);
+        CHECK(open.tops() == "top ");
+        CHECK(open.errors() == 0);
+        CHECK(open.count(diag::DuplicateLibraryCell) == 1);
+
+        MapLibraryRun named(files, true, "top");
+        CHECK(named.tops() == "top ");
+        CHECK(named.errors() == 0);
+
+        // The name asked for as the top is the later cell, which cannot be one.
+        MapLibraryRun asked(files, true, "c");
+        CHECK(asked.tops() == "");
+        CHECK(asked.count(diag::InvalidTopModule) == 1);
+        CHECK(asked.count(diag::UndeclaredIdentifier) == 0);
+
+        // The same with the library named and from the design statement of a configuration.
+        MapLibraryRun lib(files, false, "cells.c");
+        CHECK(lib.tops() == "");
+        CHECK(lib.count(diag::InvalidTopModule) == 1);
+
+        std::string_view withConfig[] = {shadowed, winner, "config cfg; design c; endconfig"};
+        MapLibraryRun config(withConfig, true, "cfg");
+        CHECK(config.errors() > 0);
+        CHECK(config.count(diag::UndeclaredIdentifier) == 0);
+    }
+
+    // The cell the library holds is checked like any other.
+    std::string_view files[] = {"interface c; endinterface", shadowed, top};
+    MapLibraryRun last(files);
+    CHECK(last.tops() == "c top ");
+    CHECK(last.count(diag::UndeclaredIdentifier) == 1);
+}
+
+TEST_CASE("SVMake K-1554: a cell that is not found is noted where its library holds it") {
+    // The configuration does not search the library "other", which holds one cell c: the last.
+    SourceLibrary other("other", 1), work("work", 0);
+    other.fromLibraryMap = true;
+    work.fromLibraryMap = work.isDefault = true;
+
+    CompilationOptions options;
+    options.topModules.emplace("cfg");
+    Compilation compilation(options, &work);
+    auto add = [&](std::string_view text, SourceLibrary& lib) {
+        compilation.addSyntaxTree(SyntaxTree::fromText(
+            text, SyntaxTree::getDefaultSourceManager(), "source", "", {}, &lib));
+    };
+    add("module c; endmodule", other);
+    add("\n\ninterface c; endinterface", other);
+    add("module top; c u(); endmodule\n"
+        "config cfg; design top; default liblist work; endconfig",
+        work);
+
+    size_t found = 0;
+    for (auto& diag : compilation.getAllDiagnostics()) {
+        if (diag.code != diag::UnknownModule)
+            continue;
+        found++;
+        REQUIRE(diag.notes.size() == 1);
+        CHECK(diag.notes[0].code == diag::NoteDefInUnsearchedLib);
+        CHECK(compilation.getSourceManager()->getLineNumber(diag.notes[0].location) == 3);
+    }
+    CHECK(found == 1);
+}
+
+TEST_CASE("SVMake K-1554: the time scale of a replaced cell counts for nothing") {
+    std::string_view without[] = {"module c; endmodule",
+                                  "module c; timeunit 1ns; timeprecision 1ns; endmodule",
+                                  "module top; timeunit 1ns; timeprecision 1ns; endmodule"};
+    MapLibraryRun first(without);
+    CHECK(first.count(diag::MissingTimeScale) == 0);
+
+    std::string_view with[] = {"module c; timeunit 1ps; timeprecision 1fs; endmodule",
+                               "module c; endmodule", "module top; endmodule"};
+    MapLibraryRun second(with);
+    CHECK(second.count(diag::MissingTimeScale) == 0);
+    CHECK(second.compilation->getSimulationTimeUnit() == TimeScale().precision);
+
+    std::string_view mixed[] = {"module c; endmodule", "module c; endmodule",
+                                "module top; timeunit 1ns; endmodule"};
+    MapLibraryRun third(mixed);
+    CHECK(third.count(diag::MissingTimeScale) == 1);
 }
 
 TEST_CASE("Duplicate cells under one wildcard file spec: the lexically last wins (33.3.1)") {

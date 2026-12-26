@@ -1214,7 +1214,7 @@ private:
     void checkExternIfaceMethods(std::span<const MethodPrototypeSymbol* const> protos);
     void checkModportExports(
         std::span<const std::pair<const InterfacePortSymbol*, const ModportSymbol*>> modports);
-    void checkElemTimeScale(std::optional<TimeScale> timeScale, SourceRange sourceRange);
+    void checkElemTimeScales();
     void resolveDefParamsAndBinds();
     const ResolvedConfig* getUnitBindConfig(const Scope& scope);
     void resolveBindTargets(const syntax::BindDirectiveSyntax& syntax, const Scope& scope,
@@ -1382,7 +1382,6 @@ private:
     size_t numErrors = 0; // total number of errors inserted into the diagMap
     bool finalized = false;
     bool finalizing = false; // to prevent reentrant calls to getRoot()
-    bool anyElemsWithTimescales = false;
     bool diagsDisabled = false;
     bool sawFatalError = false;
     uint32_t typoCorrections = 0;
