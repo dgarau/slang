@@ -309,7 +309,19 @@ decltype(auto) Symbol::visit(TVisitor&& visitor, Args&&... args) const {
         TYPE(UnpackedStructType);
         TYPE(PackedUnionType);
         TYPE(UnpackedUnionType);
-        TYPE(ClassType);
+        // SVMake K-4812: nor is a class specialization the tool excluded. A visitor that takes an
+        // argument isn't a walk over the design but asks about one type (its name, its value).
+        case SymbolKind::ClassType:
+            if constexpr (sizeof...(Args) == 0) {
+                if (static_cast<const ClassType*>(this)->isExcludedFromDesign()) {
+                    using TResult = decltype(visitor.visit(*static_cast<const ClassType*>(this)));
+                    if constexpr (std::is_void_v<TResult>)
+                        return;
+                    else
+                        return TResult{};
+                }
+            }
+            return visitor.visit(*static_cast<const ClassType*>(this), std::forward<Args>(args)...);
         TYPE(CovergroupType);
         TYPE(VoidType);
         TYPE(NullType);

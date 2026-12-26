@@ -2015,6 +2015,14 @@ const InstanceSymbol& Compilation::getOrAddVirtualIface(const InstanceSymbol& sy
     return *it->second;
 }
 
+void Compilation::noteVirtualIfaceUse(const InstanceSymbol& instance, const Scope& scope) {
+    // Most uses repeat the last one.
+    if (virtualIfaceUses.empty() || virtualIfaceUses.back().instance != &instance ||
+        virtualIfaceUses.back().scope != &scope) {
+        virtualIfaceUses.push_back({&instance, &scope});
+    }
+}
+
 // The definition or checker that the given body is an instance of, or null.
 static const SyntaxNode* getInstantiatedSyntax(const Symbol& symbol) {
     if (symbol.kind == SymbolKind::InstanceBody)

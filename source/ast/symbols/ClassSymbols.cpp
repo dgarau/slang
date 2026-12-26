@@ -1053,17 +1053,70 @@ void ClassType::computeCycles() const {
 }
 
 void ClassType::noteRequest(const Scope& scope) const {
-    if (requestedByDesign || scope.isUninstantiated())
+    if ((requestedByDesign && !excludedFromDesign) || scope.isUninstantiated())
         return;
 
+    // Scope::isUninstantiated answers for the innermost class, and a class that isn't a
+    // specialization doesn't know that the block or body around it is uninstantiated, so
+    // look at every enclosing scope (SVMake K-4812).
+    auto isOutside = [](const Symbol& sym) {
+        switch (sym.kind) {
+            case SymbolKind::InstanceBody:
+                return sym.as<InstanceBodySymbol>().flags.has(InstanceFlags::Uninstantiated);
+            case SymbolKind::CheckerInstanceBody:
+                return sym.as<CheckerInstanceBodySymbol>().flags.has(InstanceFlags::Uninstantiated);
+            case SymbolKind::GenerateBlock:
+                return sym.as<GenerateBlockSymbol>().isUninstantiated;
+            case SymbolKind::ClassType:
+                return sym.as<ClassType>().isUninstantiated;
+            default:
+                return false;
+        }
+    };
+
     const Symbol* asker = nullptr;
-    for (const Scope* s = &scope; s && !asker;) {
+    for (const Scope* s = &scope; s;) {
         auto& sym = s->asSymbol();
-        if (sym.kind == SymbolKind::Package ||
-            (sym.kind == SymbolKind::ClassType && sym.as<ClassType>().genericClass)) {
+        if (isOutside(sym)) {
+            if (!requestedOutside) {
+                SLANG_ASSERT(!scope.getCompilation().isFrozen());
+                requestedOutside = true;
+            }
+
+            // The unused body of an interface is remembered by name (SVMake K-4835).
+            auto body = scope.getContainingInstance();
+            if (body && body->getDefinition().definitionKind == DefinitionKind::Interface &&
+                genericClass->knownRequests.emplace(this, body).second) {
+                SLANG_ASSERT(!scope.getCompilation().isFrozen());
+                requests = scope.getCompilation().emplace<Request>(body, requests);
+            }
+            return;
+        }
+        if (!asker && (sym.kind == SymbolKind::Package ||
+                       (sym.kind == SymbolKind::ClassType && sym.as<ClassType>().genericClass))) {
             asker = &sym;
         }
         s = sym.getParentScope();
+    }
+
+    // A tool excluded this specialization before all requests were made, and now something that
+    // is not excluded asks for it: it is part of the design after all.
+    if (excludedFromDesign) {
+        bool isLive = true;
+        if (asker && asker->kind == SymbolKind::Package) {
+            isLive = !asker->as<PackageSymbol>().isExcludedFromDesign();
+        }
+        else if (asker) {
+            auto listed = asker->as<ClassType>().listedAs;
+            isLive = !listed || !listed->excludedFromDesign;
+        }
+        if (isLive) {
+            SLANG_ASSERT(!scope.getCompilation().isFrozen());
+            excludedFromDesign = false;
+            requestedLate = true;
+        }
+        if (requestedByDesign)
+            return;
     }
 
     // Most requests repeat the last one.
@@ -1083,8 +1136,10 @@ void ClassType::noteRequest(const Scope& scope) const {
 }
 
 bool ClassType::isRequestedBy(function_ref<bool(const Symbol& asker)> isLive) const {
-    if (requestedByDesign || !requests)
+    if (requestedByDesign)
         return true;
+    if (!requests)
+        return !requestedOutside;
 
     for (auto request = requests; request; request = request->next) {
         auto asker = request->asker;
