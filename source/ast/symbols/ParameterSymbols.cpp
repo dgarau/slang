@@ -171,6 +171,43 @@ void ParameterSymbol::fromSyntax(const Scope& scope, const ParameterDeclarationS
     }
 }
 
+// Checks whether the value of an expression could be `$`, going by its syntax alone. That
+// value can only be written, named or selected; no operator or call has it as a result.
+static bool couldBeUnbounded(const ExpressionSyntax& syntax) {
+    switch (syntax.kind) {
+        case SyntaxKind::ParenthesizedExpression:
+            return couldBeUnbounded(*syntax.as<ParenthesizedExpressionSyntax>().expression);
+        case SyntaxKind::ConditionalExpression: {
+            auto& cond = syntax.as<ConditionalExpressionSyntax>();
+            return couldBeUnbounded(*cond.left) || couldBeUnbounded(*cond.right);
+        }
+        case SyntaxKind::MinTypMaxExpression: {
+            auto& mtm = syntax.as<MinTypMaxExpressionSyntax>();
+            return couldBeUnbounded(*mtm.min) || couldBeUnbounded(*mtm.typ) ||
+                   couldBeUnbounded(*mtm.max);
+        }
+        case SyntaxKind::InvocationExpression:
+        case SyntaxKind::ArrayOrRandomizeMethodExpression:
+        case SyntaxKind::CastExpression:
+        case SyntaxKind::SignedCastExpression:
+        case SyntaxKind::ConcatenationExpression:
+        case SyntaxKind::MultipleConcatenationExpression:
+            return false;
+        default:
+            return !BinaryExpressionSyntax::isKind(syntax.kind) &&
+                   !PrefixUnaryExpressionSyntax::isKind(syntax.kind);
+    }
+}
+
+bool ParameterSymbol::isUnbounded(SourceRange referencingRange) const {
+    if (!value) {
+        auto init = getDeclaredType()->getInitializerSyntax();
+        if (init && !couldBeUnbounded(*init))
+            return false;
+    }
+    return getValue(referencingRange).isUnbounded();
+}
+
 const ConstantValue& ParameterSymbol::getValue(SourceRange referencingRange) const {
     if (!value) {
         auto scope = getParentScope();

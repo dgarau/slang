@@ -1741,8 +1741,15 @@ bool ConditionalExpression::propagateType(const ASTContext& context, const Type&
         contextDetermined(context.resetFlags(flags), expr, this, newType, opRange);
     };
 
-    auto leftEffectiveWidth = left().getEffectiveWidth();
-    auto rightEffectiveWidth = right().getEffectiveWidth();
+    // The effective widths only serve the check above, which has nothing to say if no type
+    // changes. They need the value of a parameter, which may depend on the function that this
+    // expression is in, so don't ask without need.
+    std::optional<bitwidth_t> leftEffectiveWidth, rightEffectiveWidth;
+    if (!newType.isIntegral() || !newType.isMatching(*left().type) ||
+        !newType.isMatching(*right().type)) {
+        leftEffectiveWidth = left().getEffectiveWidth();
+        rightEffectiveWidth = right().getEffectiveWidth();
+    }
     handleBranch(left_, leftFlags, rightEffectiveWidth);
     handleBranch(right_, rightFlags, leftEffectiveWidth);
 

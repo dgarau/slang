@@ -912,6 +912,10 @@ void ConversionExpression::checkImplicitConversions(
     auto& lt = unwrapType(targetType);
     auto& rt = unwrapType(sourceType);
     if (lt.isIntegral() && rt.isIntegral()) {
+        // Nothing to say about matching types, so don't evaluate the expression for it.
+        if (lt.isMatching(rt))
+            return;
+
         // Warn for conversions between different enums/structs/unions.
         if (isStructUnionEnum(lt) && isStructUnionEnum(rt) && !lt.isMatching(rt)) {
             if (!lt.isIdenticalStructUnion(rt) && !isUnionMemberType(lt, rt))

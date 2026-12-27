@@ -168,7 +168,7 @@ Expression& ValueExpressionBase::fromSymbol(const ASTContext& context, const Sym
         // A note on the flags check: parameters with an unbounded value are allowed
         // anywhere that an unbounded literal is allowed, *except* for queue expressions,
         // which is indicated here by the AllowUnboundedLiteralArithmetic flag.
-        isUnbounded = symbol.as<ParameterSymbol>().getValue(sourceRange).isUnbounded();
+        isUnbounded = symbol.as<ParameterSymbol>().isUnbounded(sourceRange);
         if ((!flags.has(ASTFlags::AllowUnboundedLiteral) ||
              flags.has(ASTFlags::AllowUnboundedLiteralArithmetic)) &&
             isUnbounded && !context.inUnevaluatedBranch()) {
@@ -554,8 +554,7 @@ bool NamedValueExpression::checkConstant(EvalContext& context) const {
     if (!context.inFunction())
         return true;
 
-    const EvalContext::Frame& frame = context.topFrame();
-    const SubroutineSymbol* subroutine = frame.subroutine;
+    const SubroutineSymbol* subroutine = context.topFrame().subroutine;
     if (!subroutine)
         return true;
 
@@ -582,16 +581,23 @@ bool NamedValueExpression::checkConstant(EvalContext& context) const {
         // unit, assume that it's ok. Also if the reference is via a package import
         // that's fine too.
         //
-        // For the outermost call this makes the evaluation depend on where the function
-        // was called from, which affects memoization (see CallExpression::canMemoize).
-        if (context.getCallDepth() == 1 && !symbol.getDeclaringPackage())
+        // A use of a parameter in a function that is called by another one is a use at the
+        // site of the original call as well [13.4.3]. This makes the evaluation depend on where
+        // the original call is, which affects memoization (see CallExpression::canMemoize).
+        if (!symbol.getDeclaringPackage())
             context.preventMemoization();
 
-        auto compare = symbol.isDeclaredBefore(frame.lookupLocation);
+        // If the parameter is being evaluated right now then its own initializer makes the
+        // original call. Reading the value reports that, which says more than its location.
+        if (symbol.kind == SymbolKind::Parameter && symbol.as<ParameterSymbol>().isEvaluating())
+            return true;
+
+        auto location = context.originalCall()->lookupLocation;
+        auto compare = symbol.isDeclaredBefore(location);
         if (!compare.value_or(true)) {
             auto scope = symbol.getParentScope();
             if (!scope || scope->asSymbol().kind != SymbolKind::Package ||
-                scope == frame.lookupLocation.getScope()) {
+                scope == location.getScope()) {
 
                 auto& diag = context.addDiag(diag::ConstEvalIdUsedInCEBeforeDecl, sourceRange)
                              << symbol.name;

@@ -125,6 +125,10 @@ public:
     /// Returns true if the subroutine has output, inout, or non-const ref arguments.
     bool hasOutputArgs() const;
 
+    /// Returns true if the body is being bound right now, in which case getBody()
+    /// gives an invalid statement.
+    bool isBindingBody() const { return isConstructing; }
+
     const Statement& getBody() const;
     const Type& getReturnType() const { return declaredReturnType.getType(); }
 

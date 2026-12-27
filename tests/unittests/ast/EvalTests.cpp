@@ -5057,3 +5057,132 @@ TEST_CASE("A string literal into a fixed unpacked byte array keeps every charact
     CHECK(session.eval("d[2]").integer() == 0);
     NO_SESSION_ERRORS;
 }
+
+TEST_CASE("SVMake K-5124: a constant that needs a function whose body needs that constant") {
+    auto tree = SyntaxTree::fromText(R"(
+class width;
+    extern static function int f(int k);
+    localparam int N = f(0);
+endclass
+function int width::f(int k);
+    bit [N:0] y;
+    return 1;
+endfunction
+
+class value;
+    extern static function int f(int k);
+    localparam int N = f(0);
+endclass
+function int value::f(int k);
+    return N;
+endfunction
+
+class item;
+    extern static function int f(int k);
+    localparam int N = f(0);
+endclass
+function int item::f(int k);
+    case (k)
+        N: return 2;
+        default: return 1;
+    endcase
+endfunction
+
+module top;
+    localparam int A = width::N;
+    localparam int B = value::N;
+    localparam int C = item::N;
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    // Each class has its error, whichever of the two is asked for first.
+    size_t errors[3] = {};
+    auto sm = compilation.getSourceManager();
+    for (auto& diag : compilation.getAllDiagnostics()) {
+        CHECK((diag.code == diag::ConstEvalFunctionCycle ||
+               diag.code == diag::ConstEvalParamCycle || diag.code == diag::RecursiveDefinition));
+        auto line = sm->getLineNumber(diag.location);
+        errors[line < 11 ? 0 : line < 19 ? 1 : 2]++;
+    }
+    CHECK(errors[0] > 0);
+    CHECK(errors[1] > 0);
+    CHECK(errors[2] > 0);
+}
+
+TEST_CASE("SVMake K-5124: a function that names a parameter without reading it") {
+    auto tree = SyntaxTree::fromText(R"(
+class c;
+    extern static function int f(int k);
+    localparam int N = f(0);
+endclass
+function int c::f(int k);
+    if (k != 0)
+        return N;
+    return 1;
+endfunction
+
+class d;
+    extern static function int f(int k);
+    localparam int N = f(0);
+endclass
+function int d::f(int k);
+    return k != 0 ? N : 1;
+endfunction
+
+module top;
+    localparam int A = c::N;
+    localparam int B = d::N;
+endmodule
+
+module unbounded #(parameter P = $, parameter Q = 1 ? (P) : 2);
+    int i = Q + 1;
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    // `$` still is found through names, parentheses and conditionals.
+    auto& diags = compilation.getAllDiagnostics();
+    REQUIRE(diags.size() == 1);
+    CHECK(diags[0].code == diag::UnboundedNotAllowed);
+    CHECK(compilation.getRoot().lookupName<ParameterSymbol>("top.A").getValue().integer() == 1);
+    CHECK(compilation.getRoot().lookupName<ParameterSymbol>("top.B").getValue().integer() == 1);
+}
+
+TEST_CASE("SVMake K-5057: a parameter is used at the site of the original call") {
+    auto tree = SyntaxTree::fromText(R"(
+class c;
+    static function int f(); return g(); endfunction
+    extern static function int g();
+    localparam int N = 3;
+endclass
+function int c::g(); return N; endfunction
+
+module top;
+    localparam int A = c::f();
+endmodule
+
+module bad;
+    localparam int A = f();
+    localparam int N = 3;
+    function automatic int f(); return g(); endfunction
+    function automatic int g(); return N; endfunction
+    localparam int B = f();
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    auto& diags = compilation.getAllDiagnostics();
+    REQUIRE(diags.size() == 1);
+    CHECK(diags[0].code == diag::ConstEvalIdUsedInCEBeforeDecl);
+
+    auto& root = compilation.getRoot();
+    CHECK(root.lookupName<ParameterSymbol>("top.A").getValue().integer() == 3);
+    CHECK(root.lookupName<ParameterSymbol>("bad.B").getValue().integer() == 3);
+}

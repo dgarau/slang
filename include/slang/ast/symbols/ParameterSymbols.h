@@ -61,6 +61,11 @@ public:
     const ConstantValue& getValue(SourceRange referencingRange = {}) const;
     void setValue(Compilation& compilation, ConstantValue value, bool needsCoercion);
 
+    /// Returns true if the value of the parameter is `$`. The initializer is evaluated
+    /// only if its syntax could give that value, so merely naming a parameter in the body
+    /// of a function doesn't need a value that may depend on that same function.
+    bool isUnbounded(SourceRange referencingRange) const;
+
     /// Sets the value of this parameter from a pre-evaluated defparam override.
     /// If the parameter is declared without a type, its type is inferred from the
     /// value, as it would have been from an initializer expression [6.20.2].

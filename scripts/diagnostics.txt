@@ -1246,6 +1246,7 @@ error ConstEvalProceduralAssign "procedural assign and deassign statements are n
 error ConstEvalTaggedUnion "cannot access '{}' because it is not the currently active member of the tagged union"
 error ConstEvalRandValue "random value statements are not allowed in constant functions"
 error ConstEvalParamCycle "cyclic dependency found when determining value of '{}'"
+error ConstEvalFunctionCycle "cyclic dependency: the body of constant function '{}' depends on the result of this call"
 error ConstEvalNoIfItemsMatched "no condition matched in {} if statement in constant function"
 error ConstEvalIfItemsNotUnique "more than one condition matched in {} if statement in constant function"
 error ConstEvalCheckers "checkers are not allowed in constant functions"

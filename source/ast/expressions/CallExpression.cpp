@@ -951,6 +951,14 @@ bool CallExpression::evalDefaultArgs(EvalContext& context, const SubroutineSymbo
 
 ConstantValue CallExpression::invokeSubroutine(EvalContext& context, const SubroutineSymbol& symbol,
                                                std::span<const ConstantValue> args) const {
+    // Binding the body can need a constant (a width, a case item) that depends on
+    // calling this same function. There is no body to run yet; say so, since the
+    // constant would otherwise end up without a value and without an error.
+    if (symbol.isBindingBody()) {
+        context.addDiag(diag::ConstEvalFunctionCycle, sourceRange) << symbol.name;
+        return nullptr;
+    }
+
     // Push a new stack frame, push argument values as locals.
     if (!context.pushFrame(symbol, sourceRange.start(), lookupLocation))
         return nullptr;
