@@ -57,6 +57,10 @@ public:
     NamedValueExpression(const ValueSymbol& symbol, SourceRange sourceRange) :
         ValueExpressionBase(ExpressionKind::NamedValue, symbol, sourceRange) {}
 
+    /// Checks whether a constant function that uses the given parameter or enum value
+    /// can be called from the given location [13.4.3].
+    static bool isUsableFromCall(const Symbol& symbol, LookupLocation location);
+
     ConstantValue evalImpl(EvalContext& context) const;
     LValue evalLValueImpl(EvalContext& context) const;
     bool isEquivalentImpl(const NamedValueExpression& rhs) const;

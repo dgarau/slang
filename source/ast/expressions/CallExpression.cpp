@@ -863,6 +863,12 @@ ConstantValue CallExpression::evalImpl(EvalContext& context) const {
     const Compilation::ConstantCallKey key{&symbol, args};
 
     if (auto memo = comp.findConstantCall(key)) {
+        // Where one of the parameters can't be used, a normal evaluation reports it.
+        for (auto param : memo->usedParams) {
+            if (!NamedValueExpression::isUsableFromCall(*param, lookupLocation))
+                return invokeSubroutine(context, symbol, args);
+        }
+
         // Account for the steps the original evaluation took so that the step limit
         // applies exactly as it would without memoization. If the limit would be
         // reached, evaluate the call normally so that it fails in the usual way.
@@ -881,9 +887,11 @@ ConstantValue CallExpression::evalImpl(EvalContext& context) const {
     // issues one can't be memoized. Trivial calls aren't worth memoizing.
     static constexpr uint32_t MinMemoizedSteps = 64;
     const uint32_t steps = context.getSteps() - stepsBefore;
+    auto params = context.getUsedParams();
+    std::vector<const Symbol*> usedParams(params.begin(), params.end());
     if (!context.takeMemoizationPrevented() && context.getDiagCount() == diagsBefore && result &&
         steps >= MinMemoizedSteps) {
-        comp.addConstantCall(key, {result, steps});
+        comp.addConstantCall(key, {result, steps, std::move(usedParams)});
     }
 
     return result;
@@ -918,8 +926,9 @@ bool CallExpression::canMemoize(const EvalContext& context) const {
 
     // Parameters referenced by a constant function must be declared before the
     // call site, which NamedValueExpression::checkConstant verifies, and which
-    // makes the evaluation depend on the call site. It prevents memoization for
-    // any parameter not declared within a package. For parameters that are within
+    // makes the evaluation depend on the call site. It notes any parameter not
+    // declared within a package, and those are checked again at every call site that
+    // a memoized result is used for. For parameters that are within
     // a package the check always passes as long as the call site is not also
     // within a package (the call site's scope chain can't reach the parameter's).
     auto scope = lookupLocation.getScope();

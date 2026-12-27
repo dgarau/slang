@@ -7,7 +7,9 @@
 //------------------------------------------------------------------------------
 #pragma once
 
+#include <algorithm>
 #include <map>
+#include <span>
 
 #include "slang/ast/ASTContext.h"
 #include "slang/numeric/ConstantValue.h"
@@ -234,8 +236,27 @@ public:
     /// can't be memoized.
     void preventMemoization() { memoizationPrevented = true; }
 
-    /// Returns whether @a preventMemoization has been called and clears the flag.
-    bool takeMemoizationPrevented() { return std::exchange(memoizationPrevented, false); }
+    /// Returns whether @a preventMemoization has been called and clears the flag,
+    /// along with the parameters that have been noted.
+    bool takeMemoizationPrevented() {
+        usedParams.clear();
+        return std::exchange(memoizationPrevented, false);
+    }
+
+    /// Records the use of a parameter or enum value that has to be declared before the original
+    /// call [13.4.3]. A memoized result can only be used where that holds for each of them.
+    void noteUsedParam(const Symbol& symbol) {
+        if (memoizationPrevented || std::ranges::find(usedParams, &symbol) != usedParams.end())
+            return;
+        if (usedParams.size() == MaxUsedParams)
+            memoizationPrevented = true;
+        else
+            usedParams.push_back(&symbol);
+    }
+
+    /// Gets the symbols passed to @a noteUsedParam since the last call of
+    /// @a takeMemoizationPrevented.
+    std::span<const Symbol* const> getUsedParams() const { return usedParams; }
 
     /// Gets the number of diagnostics currently recorded by this context.
     size_t getDiagCount() const { return diags.size() + warnings.size(); }
@@ -276,6 +297,9 @@ private:
     SourceRange disableRange;
     bool backtraceReported = false;
     bool memoizationPrevented = false;
+
+    static constexpr size_t MaxUsedParams = 16;
+    SmallVector<const Symbol*, 4> usedParams;
 
     // Set when a speculative evaluation (one without EvalFlags::RequireConstant)
     // issues a diagnostic from within a function call. See noteDiagIssued.

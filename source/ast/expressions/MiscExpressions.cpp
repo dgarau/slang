@@ -544,6 +544,17 @@ bool NamedValueExpression::isEquivalentImpl(const NamedValueExpression& rhs) con
     return &symbol == &rhs.symbol;
 }
 
+bool NamedValueExpression::isUsableFromCall(const Symbol& symbol, LookupLocation location) {
+    // If the two locations are not in the same compilation unit, assume that it's ok. Also
+    // if the reference is via a package import that's fine too.
+    if (symbol.isDeclaredBefore(location).value_or(true))
+        return true;
+
+    auto scope = symbol.getParentScope();
+    return scope && scope->asSymbol().kind == SymbolKind::Package &&
+           scope != location.getScope();
+}
+
 bool NamedValueExpression::checkConstant(EvalContext& context) const {
     if (context.flags.has(EvalFlags::IsScript))
         return true;
@@ -577,33 +588,24 @@ bool NamedValueExpression::checkConstant(EvalContext& context) const {
     }
     else {
         // Check whether the referenced parameter is declared prior to the invocation
-        // of the constant function. If the two locations are not in the same compilation
-        // unit, assume that it's ok. Also if the reference is via a package import
-        // that's fine too.
+        // of the constant function.
         //
         // A use of a parameter in a function that is called by another one is a use at the
         // site of the original call as well [13.4.3]. This makes the evaluation depend on where
         // the original call is, which affects memoization (see CallExpression::canMemoize).
         if (!symbol.getDeclaringPackage())
-            context.preventMemoization();
+            context.noteUsedParam(symbol);
 
         // If the parameter is being evaluated right now then its own initializer makes the
         // original call. Reading the value reports that, which says more than its location.
         if (symbol.kind == SymbolKind::Parameter && symbol.as<ParameterSymbol>().isEvaluating())
             return true;
 
-        auto location = context.originalCall()->lookupLocation;
-        auto compare = symbol.isDeclaredBefore(location);
-        if (!compare.value_or(true)) {
-            auto scope = symbol.getParentScope();
-            if (!scope || scope->asSymbol().kind != SymbolKind::Package ||
-                scope == location.getScope()) {
-
-                auto& diag = context.addDiag(diag::ConstEvalIdUsedInCEBeforeDecl, sourceRange)
-                             << symbol.name;
-                diag.addNote(diag::NoteDeclarationHere, symbol.location);
-                return false;
-            }
+        if (!isUsableFromCall(symbol, context.originalCall()->lookupLocation)) {
+            auto& diag = context.addDiag(diag::ConstEvalIdUsedInCEBeforeDecl, sourceRange)
+                         << symbol.name;
+            diag.addNote(diag::NoteDeclarationHere, symbol.location);
+            return false;
         }
     }
 

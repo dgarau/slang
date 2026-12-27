@@ -1103,6 +1103,10 @@ public:
 
         /// The number of evaluation steps the call took.
         uint32_t steps = 0;
+
+        /// The parameters and enum values that the evaluation used and that have to be
+        /// declared before the call for the result to be valid there.
+        std::vector<const Symbol*> usedParams;
     };
 
     /// Looks up the memoized result of an earlier constant function call
@@ -1112,7 +1116,7 @@ public:
     /// Memoizes the result of a constant function call. The caller is responsible
     /// for ensuring that the result is fully determined by @a key; in particular
     /// that the evaluation issued no diagnostics and didn't depend on the location
-    /// from which the call was made.
+    /// from which the call was made, other than through the parameters it used.
     void addConstantCall(const ConstantCallKey& key, const ConstantCallResult& result);
 
     /// @}
