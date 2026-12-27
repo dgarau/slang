@@ -187,6 +187,16 @@ public:
         return guard;
     }
 
+    /// Gets the frame of the original call, i.e. the outermost one that is executing
+    /// a function, or nullptr if no function is being executed.
+    const Frame* originalCall() const {
+        for (auto& frame : stack) {
+            if (frame.subroutine)
+                return &frame;
+        }
+        return nullptr;
+    }
+
     /// Gets the top of the call stack.
     const Frame& topFrame() const { return stack.back(); }
 

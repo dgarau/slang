@@ -90,7 +90,15 @@ void DeclaredType::resolveType(const ASTContext& typeContext,
         return;
     }
 
-    SLANG_ASSERT(!evaluating);
+    // We can get back here if the type depends on a constant function that uses the
+    // symbol, e.g. a local variable whose width is the result of its own function.
+    if (evaluating) {
+        if (!parent.name.empty())
+            typeContext.addDiag(diag::RecursiveDefinition, parent.location) << parent.name;
+        type = &comp.getErrorType();
+        return;
+    }
+
     evaluating = true;
     auto guard = ScopeGuard([this] { evaluating = false; });
 
