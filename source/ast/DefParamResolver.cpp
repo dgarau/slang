@@ -751,6 +751,17 @@ void Compilation::resolveDefParamsAndBinds() {
                 targetLib = &resolvedBind.defTarget->sourceLibrary;
             }
 
+            // A cell that the design's config doesn't know is not an error for a bind in a
+            // compilation unit, unless a rule names it. It is found as it is without a config.
+            auto findUnitDef = [&](DefinitionLookupResult& def, const BindLookup& lookup,
+                                   const ConfigRule* rule) {
+                auto& unitDef = resolvedBind.instanceDef;
+                if (!def.definition && !lookup.reportRule && unitDef.definition) {
+                    def = unitDef;
+                    def.configRule = rule;
+                }
+            };
+
             // What a rule of the bind directive's config selects depends on that config
             // and on the library of the target, never on the target's config (23.11).
             auto addRule = [&](BindInstanceRules& table, const ConfigRule& rule) {
@@ -765,6 +776,7 @@ void Compilation::resolveDefParamsAndBinds() {
                 auto def = c.resolveConfigRules(name, *scope, bindConfig, &rule,
                                                 defs ? *defs : std::vector<Symbol*>{}, &lookup)
                                .first;
+                findUnitDef(def, lookup, &rule);
 
                 auto& ruleInfo = it->second;
                 fillInfo(ruleInfo, def);
@@ -778,8 +790,10 @@ void Compilation::resolveDefParamsAndBinds() {
             if (instantiation && hasConfig) {
                 BindLookup lookup;
                 lookup.targetLib = targetLib;
-                fillInfo(info, c.lookupDefinition(instantiation->type.valueText(), *scope,
-                                                  bindConfig, &lookup));
+                auto def = c.lookupDefinition(instantiation->type.valueText(), *scope, bindConfig,
+                                              &lookup);
+                findUnitDef(def, lookup, nullptr);
+                fillInfo(info, def);
                 info.usedRules = std::move(lookup.usedRules);
                 info.reportRule = std::move(lookup.reportRule);
 

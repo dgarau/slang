@@ -1216,6 +1216,7 @@ private:
         std::span<const std::pair<const InterfacePortSymbol*, const ModportSymbol*>> modports);
     void checkElemTimeScale(std::optional<TimeScale> timeScale, SourceRange sourceRange);
     void resolveDefParamsAndBinds();
+    const ResolvedConfig* getUnitBindConfig(const Scope& scope);
     void resolveBindTargets(const syntax::BindDirectiveSyntax& syntax, const Scope& scope,
                             ResolvedBind& resolvedBind);
     void checkBindTargetParams(const syntax::BindDirectiveSyntax& syntax, const Scope& scope,
@@ -1425,6 +1426,9 @@ private:
 
     // The number of top definitions, set before any instance is created.
     size_t numTopDefs = 0;
+
+    // The configuration that binds in compilation units are under, once it was asked for.
+    std::optional<const ResolvedConfig*> unitBindConfig;
 
     // A list of assignments via hierarchical reference.
     std::vector<const HierarchicalReference*> hierarchicalAssignments;
