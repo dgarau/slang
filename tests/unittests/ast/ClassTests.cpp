@@ -7538,9 +7538,63 @@ endfunction
 
     // A definition with no prototype, and one naming a class that does not exist, are errors.
     auto& diags = compilation.getAllDiagnostics();
-    REQUIRE(diags.size() == 2);
-    CHECK(diags[0].code == diag::UndeclaredIdentifier);
-    CHECK(diags[1].code == diag::UndeclaredIdentifier);
+    // The class of the first one exists, so it is the method that is reported.
+    std::string result = "\n" + report(diags);
+    CHECK(result == R"(
+source:12:14: error: out-of-block definition of 'nope' does not match any declaration in 'Cls::SubCls'
+function int Cls::SubCls::nope();
+             ^~~~~~~~~~~~~~~~~
+source:16:14: error: use of undeclared identifier 'Missing'
+function int Cls::Missing::f();
+             ^~~~~~~~~~~~
+)");
+}
+
+TEST_CASE("SVMake K-4457: an unused out-of-block definition is looked up by its whole class path") {
+    auto tree = SyntaxTree::fromText(R"(
+package p;
+    class c;
+        class i;
+            extern task t();
+        endclass
+        typedef int no;
+        class g #(int P = 1);
+            extern task t();
+        endclass
+    endclass
+    class i;
+        extern task other();
+    endclass
+    task i::other(); endtask
+    task p::c::i::t(); endtask
+    task c::g::t(); endtask
+    task p::c::i::z1(); endtask
+    task p::c::z2(); endtask
+    task c::i::other(); endtask
+    task c::i::deep::z3(); endtask
+    task c::no::z4(); endtask
+    task zip::i::z5(); endtask
+    task c::g::z6(); endtask
+endpackage
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    std::vector<std::string> found;
+    for (auto& diag : compilation.getAllDiagnostics()) {
+        std::string text(toString(diag.code));
+        for (auto& arg : diag.args) {
+            if (auto str = std::get_if<std::string>(&arg))
+                text += " " + *str;
+        }
+        found.push_back(text);
+    }
+    std::ranges::sort(found);
+    CHECK(found == std::vector<std::string>{
+                       "NoDeclInClass other c::i", "NoDeclInClass z1 c::i", "NoDeclInClass z2 c",
+                       "NoDeclInClass z6 c::g", "NotAClass c::no", "UndeclaredIdentifier deep",
+                       "UndeclaredIdentifier zip"});
 }
 
 TEST_CASE("SVMake K-376: a bare 'this' in an inline randomize-with block") {

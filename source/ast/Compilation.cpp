@@ -2301,16 +2301,47 @@ void Compilation::elaborate() {
             if (!used) {
                 auto& [fullClassName, declName, scope] = key;
 
-                // A nested class's declaration is keyed by its whole path; the last
-                // component is the name to report on.
+                // A nested class's declaration is keyed by its whole path. Resolve the first
+                // part from the scope of the declaration and every other one in the class
+                // before it; `className` is the part of the path that has been resolved.
                 std::string_view className = fullClassName;
-                if (auto pos = className.rfind("::"); pos != std::string_view::npos)
-                    className = className.substr(pos + 2);
+                auto partEnd = [&](size_t from) {
+                    return std::min(fullClassName.find("::", from), fullClassName.size());
+                };
+                size_t start = 0;
+                size_t end = partEnd(0);
+
+                // Inside a package the path may start with the package's own name.
+                if (end < fullClassName.size() &&
+                    scope->asSymbol().kind == SymbolKind::Package &&
+                    scope->asSymbol().name == fullClassName.substr(0, end) &&
+                    !scope->find(fullClassName.substr(0, end))) {
+                    start = end + 2;
+                    end = partEnd(start);
+                }
+                const size_t pathStart = start;
 
                 auto classRange = name->left->sourceRange();
-                auto sym = Lookup::unqualifiedAt(*scope, className,
+                auto sym = Lookup::unqualifiedAt(*scope,
+                                                 fullClassName.substr(start, end - start),
                                                  LookupLocation(scope, uint32_t(index)),
                                                  classRange);
+                while (sym && sym->kind == SymbolKind::ClassType && end < fullClassName.size()) {
+                    start = end + 2;
+                    end = partEnd(start);
+
+                    auto part = fullClassName.substr(start, end - start);
+                    sym = sym->as<ClassType>().find(part);
+                    if (!sym)
+                        scope->addDiag(diag::UndeclaredIdentifier, classRange) << part;
+                }
+
+                // What is nested in a generic class depends on the specialization, so
+                // the walk stops there and the report names the whole path.
+                if (!sym || sym->kind != SymbolKind::GenericClassDef)
+                    className = fullClassName.substr(pathStart, end - pathStart);
+                else
+                    className = fullClassName.substr(pathStart);
 
                 if (sym && !declName.empty() && !className.empty()) {
                     // If we're ignoring unused code, generic classes that were never
