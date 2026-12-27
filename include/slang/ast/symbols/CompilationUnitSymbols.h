@@ -422,6 +422,10 @@ public:
         return instanceOverrides;
     }
 
+    /// Returns true if the cell rules of the other block select the same cells and libraries.
+    /// Parameter overrides are never the same in two blocks, as each block evaluates its own.
+    bool hasSameCellRules(const ConfigBlockSymbol& other) const;
+
     const ConfigRule* findRuleFromSyntax(const syntax::SyntaxNode& syntax) const;
 
     /// Finds the node of the instance rules for the given scope, with @a root as the instance
