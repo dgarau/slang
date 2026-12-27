@@ -227,14 +227,13 @@ decltype(auto) Symbol::visit(TVisitor&& visitor, Args&&... args) const {
         SYMBOL(Instance);
         SYMBOL(InstanceBody);
         SYMBOL(InstanceArray);
-        // SVMake K-1236: a package the tool excluded from the design is visited by no one.
+        // SVMake K-1236: a package the tool excluded from the design is visited by no one. A visitor
+        // that returns a value isn't a walk over the design but asks about one symbol (its scope,
+        // its default value), and always gets its answer (SVMake K-4897).
         case SymbolKind::Package:
-            if (static_cast<const PackageSymbol*>(this)->isExcludedFromDesign()) {
-                using TResult = decltype(visitor.visit(*static_cast<const PackageSymbol*>(this), std::forward<Args>(args)...));
-                if constexpr (std::is_void_v<TResult>)
+            if constexpr (std::is_void_v<decltype(visitor.visit(*static_cast<const PackageSymbol*>(this), std::forward<Args>(args)...))>) {
+                if (static_cast<const PackageSymbol*>(this)->isExcludedFromDesign())
                     return;
-                else
-                    return TResult{};
             }
             return visitor.visit(*static_cast<const PackageSymbol*>(this), std::forward<Args>(args)...);
         SYMBOL(ExplicitImport);
@@ -303,16 +302,13 @@ decltype(auto) Symbol::visit(TVisitor&& visitor, Args&&... args) const {
         TYPE(UnpackedStructType);
         TYPE(PackedUnionType);
         TYPE(UnpackedUnionType);
-        // SVMake K-4812: nor is a class specialization the tool excluded. A visitor that takes an
-        // argument isn't a walk over the design but asks about one type (its name, its value).
+        // SVMake K-4812: nor is a class specialization the tool excluded. Neither a visitor that takes
+        // an argument nor one that returns a value is a walk: they ask about one type (its name, its scope).
         case SymbolKind::ClassType:
             if constexpr (sizeof...(Args) == 0) {
-                if (static_cast<const ClassType*>(this)->isExcludedFromDesign()) {
-                    using TResult = decltype(visitor.visit(*static_cast<const ClassType*>(this)));
-                    if constexpr (std::is_void_v<TResult>)
+                if constexpr (std::is_void_v<decltype(visitor.visit(*static_cast<const ClassType*>(this)))>) {
+                    if (static_cast<const ClassType*>(this)->isExcludedFromDesign())
                         return;
-                    else
-                        return TResult{};
                 }
             }
             return visitor.visit(*static_cast<const ClassType*>(this), std::forward<Args>(args)...);
