@@ -723,18 +723,27 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
             return r.configRoot->getDefaultLiblist();
         };
 
+        // Config blocks that say the same are as good as one. Their instance rules can differ, as
+        // these never apply in the body of a virtual interface type (SVMake K-4788). But a type
+        // in an instance that has another library list than its top needs a body of its own
+        // (SVMake K-4941), so blocks that give such a list are only the same as themselves.
         bool same = true;
         auto& first = topDefs[0].first;
         for (auto& [result, _] : topDefs) {
-            if (!result.configRoot || result.configRoot != first.configRoot ||
-                !std::ranges::equal(liblistOf(result), liblistOf(first))) {
+            if (!result.configRoot || !first.configRoot ||
+                !std::ranges::equal(liblistOf(result), liblistOf(first)) ||
+                !result.configRoot->hasSameCellRules(*first.configRoot) ||
+                (result.configRoot != first.configRoot &&
+                 (canChangeLiblist(*result.configRoot, liblistOf(first)) ||
+                  canChangeLiblist(*first.configRoot, liblistOf(first))))) {
                 same = false;
                 break;
             }
         }
 
         if (same) {
-            virtualIfaceConfigBlock = first.configRoot;
+            for (auto& [result, _] : topDefs)
+                virtualIfaceConfigBlocks.push_back(result.configRoot);
             virtualIfaceLiblist = liblistOf(first);
         }
     }
@@ -918,11 +927,82 @@ Compilation::DefinitionLookupResult Compilation::getDefinitionIgnoringConfig(
         }
     }
 
+    else if (!inst && !virtualIfaceConfigBlocks.empty() && !isInNestedConfig(scope)) {
+        // A package or a compilation unit is in no instance, but the instances that its types
+        // stand for are in the design, so the library list of the design counts here too, or
+        // the library of the package if there is none (SVMake K-4923). Modules share the names
+        // of interfaces and can't be meant.
+        auto findInterface = [&](const SourceLibrary& lib) -> const Symbol* {
+            if (auto defs = findDefinitions(name, scope)) {
+                auto def = findDefByLib(*defs, lib);
+                if (def && def->kind == SymbolKind::Definition &&
+                    def->as<DefinitionSymbol>().definitionKind ==
+                        DefinitionKind::Interface) {
+                    return def;
+                }
+            }
+            return nullptr;
+        };
+
+        for (auto lib : virtualIfaceLiblist) {
+            if (auto def = findInterface(*lib))
+                return def;
+        }
+
+        if (auto lib = scope.asSymbol().getSourceLibrary(); lib && virtualIfaceLiblist.empty()) {
+            if (auto def = findInterface(*lib))
+                return def;
+        }
+    }
+
     if (auto result = lookupDefinition(name, scope, nullptr); result.definition)
         return result;
 
     errorMissingDef(name, scope, sourceRange, code);
     return {};
+}
+
+bool Compilation::isFoundInOwnLibrary(const DefinitionSymbol& definition,
+                                      const Scope& scope) const {
+    return !virtualIfaceConfigBlocks.empty() && virtualIfaceLiblist.empty() &&
+           !scope.getContainingInstance() && !isInNestedConfig(scope) &&
+           scope.asSymbol().getSourceLibrary() == &definition.sourceLibrary;
+}
+
+bool Compilation::canChangeLiblist(const ConfigBlockSymbol& config,
+                                   std::span<const SourceLibrary* const> liblist) const {
+    // A use clause can name a nested config without saying so (33.4.1.6), so any config of
+    // that name counts, in whichever library it is.
+    auto changes = [&](const ConfigRule* rule) {
+        return rule && ((rule->liblist && !std::ranges::equal(*rule->liblist, liblist)) ||
+                        rule->useCell.targetConfig || configBlocks.contains(rule->useCell.name));
+    };
+
+    auto anyInstance = [&](auto&& self, auto& nodes) -> bool {
+        return std::ranges::any_of(nodes, [&](auto& entry) {
+            return changes(entry.second.rule) || self(self, entry.second.childNodes);
+        });
+    };
+
+    return anyInstance(anyInstance, config.getInstanceOverrides()) ||
+           std::ranges::any_of(config.getCellOverrides(), [&](auto& entry) {
+               return changes(entry.second.defaultRule) ||
+                      std::ranges::any_of(entry.second.specificLibRules,
+                                          [&](auto& rule) { return changes(rule.second); });
+           });
+}
+
+// A type in a parameter override of a nested config belongs to the instance that this config is
+// for, and the list of the design says nothing about that.
+bool Compilation::isInNestedConfig(const Scope& scope) const {
+    for (auto curr = &scope; curr; curr = curr->asSymbol().getParentScope()) {
+        auto& sym = curr->asSymbol();
+        if (sym.kind == SymbolKind::ConfigBlock) {
+            return std::ranges::find(virtualIfaceConfigBlocks, &sym.as<ConfigBlockSymbol>()) ==
+                   virtualIfaceConfigBlocks.end();
+        }
+    }
+    return false;
 }
 
 Compilation::DefinitionLookupResult Compilation::getDefinition(std::string_view lookupName,
@@ -2056,7 +2136,11 @@ const InstanceSymbol& Compilation::getOrAddVirtualIface(const InstanceSymbol& sy
     SmallSet<const InstanceSymbol*, 2> visited;
     InstanceCacheKey key(symbol, valid, visited, /* strict */ true);
 
-    auto [it, inserted] = virtualIfaceCache.try_emplace(std::move(key), &symbol);
+    // The bodies that createVirtualIfaceConfig keeps out of the design have cells of their own.
+    auto& cache = !symbol.resolvedConfig && !virtualIfaceConfigBlocks.empty()
+                      ? undesignedVirtualIfaceCache
+                      : virtualIfaceCache;
+    auto [it, inserted] = cache.try_emplace(std::move(key), &symbol);
     if (inserted)
         virtualIfaceInstances.push_back(it->second);
 
@@ -2128,10 +2212,21 @@ void Compilation::noteConfiguredVirtualIfaceAssignment(const InstanceBodySymbol&
 }
 
 const ResolvedConfig* Compilation::createVirtualIfaceConfig(const InstanceSymbol& virtualInstance) {
-    if (!virtualIfaceConfigBlock)
+    if (virtualIfaceConfigBlocks.empty())
         return nullptr;
 
-    auto rc = emplace<ResolvedConfig>(*virtualIfaceConfigBlock, virtualInstance);
+    // A module that no top instantiates is in no design, and the names in it are found without a
+    // config. One config block has always given the bodies of its types a config nevertheless;
+    // several blocks don't (SVMake K-4788).
+    auto isOtherBlock = [&](auto config) { return config != virtualIfaceConfigBlocks[0]; };
+    auto body = virtualInstance.getParentScope()->getContainingInstance();
+    if (body && std::ranges::any_of(virtualIfaceConfigBlocks, isOtherBlock) &&
+        (body->flags.has(InstanceFlags::Uninstantiated) ||
+         (body->parentInstance && !body->parentInstance->resolvedConfig))) {
+        return nullptr;
+    }
+
+    auto rc = emplace<ResolvedConfig>(*virtualIfaceConfigBlocks[0], virtualInstance);
     rc->liblist = virtualIfaceLiblist;
     rc->isVirtualIface = true;
     return rc;
@@ -3534,8 +3629,10 @@ static bool isHierarchyMember(const Symbol& member) {
 // Walks a real interface body and a virtual interface body of the same definition and
 // parameters in lockstep, through every pair that agrees, and returns the first real member
 // where they stop agreeing: a nested instance bound to another definition or other
-// parameters, a cell one side could not bind, or a hierarchy of another shape.
-static const Symbol* findBindingMismatch(const Scope& real, const Scope& virt) {
+// parameters, a cell one side could not bind, or a hierarchy of another shape. If that is an
+// instance on both sides, @a virtInst is set to the one in the virtual interface body.
+static const Symbol* findBindingMismatch(const Scope& real, const Scope& virt,
+                                         const InstanceSymbol*& virtInst) {
     auto rr = real.members() | std::views::filter(isHierarchyMember);
     auto vr = virt.members() | std::views::filter(isHierarchyMember);
     auto r = rr.begin();
@@ -3549,14 +3646,16 @@ static const Symbol* findBindingMismatch(const Scope& real, const Scope& virt) {
             case SymbolKind::Instance: {
                 auto& ri = r->as<InstanceSymbol>();
                 auto& vi = v->as<InstanceSymbol>();
-                if (!ri.body.hasSameType(vi.body))
+                if (!ri.body.hasSameType(vi.body)) {
+                    virtInst = &vi;
                     return &ri;
-                result = findBindingMismatch(ri.body, vi.body);
+                }
+                result = findBindingMismatch(ri.body, vi.body, virtInst);
                 break;
             }
             case SymbolKind::InstanceArray:
                 result = findBindingMismatch(r->as<InstanceArraySymbol>(),
-                                             v->as<InstanceArraySymbol>());
+                                             v->as<InstanceArraySymbol>(), virtInst);
                 break;
             case SymbolKind::GenerateBlock: {
                 auto& rb = r->as<GenerateBlockSymbol>();
@@ -3564,12 +3663,12 @@ static const Symbol* findBindingMismatch(const Scope& real, const Scope& virt) {
                 if (rb.isUninstantiated != vb.isUninstantiated)
                     return &rb;
                 if (!rb.isUninstantiated)
-                    result = findBindingMismatch(rb, vb);
+                    result = findBindingMismatch(rb, vb, virtInst);
                 break;
             }
             case SymbolKind::GenerateBlockArray:
                 result = findBindingMismatch(r->as<GenerateBlockArraySymbol>(),
-                                             v->as<GenerateBlockArraySymbol>());
+                                             v->as<GenerateBlockArraySymbol>(), virtInst);
                 break;
             default:
                 // An UninstantiatedDef: a cell one side could not bind. It counts as a mismatch
@@ -3613,14 +3712,24 @@ void Compilation::checkConfiguredVirtualIfaceAssignments() {
         }
         else {
             const Symbol* nested = nullptr;
+            const InstanceSymbol* virtInst = nullptr;
             if (assignment.target && iface.hasSameType(*assignment.target))
-                nested = findBindingMismatch(iface, *assignment.target);
+                nested = findBindingMismatch(iface, *assignment.target, virtInst);
             if (!nested)
                 continue;
 
             auto& diag = scope->addDiag(diag::VirtualIfaceConfigNested, assignment.range);
             diag.addNote(diag::NoteDeclarationHere, nested->location);
             diag.addNote(diag::NoteVirtualIfaceConfigNested, nested->location);
+            if (virtInst) {
+                auto& real = nested->as<InstanceSymbol>().getDefinition();
+                auto& virt = virtInst->getDefinition();
+                if (&real.sourceLibrary != &virt.sourceLibrary) {
+                    diag.addNote(diag::NoteVirtualIfaceNestedLibraries, nested->location)
+                        << real.name << real.sourceLibrary.name << virt.name
+                        << virt.sourceLibrary.name;
+                }
+            }
         }
 
         lastScope = scope;

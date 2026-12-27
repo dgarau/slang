@@ -4663,3 +4663,431 @@ module t; endmodule
     CHECK(errors("cell mid use nosuch;", "bind mid m b();") == 1);
     CHECK(errors("") == 0);
 }
+
+// What a virtual interface type in a package and one in a compilation unit mean, as library of
+// the interface / library of its child, and the errors. Libraries la and lb have the interfaces
+// hi and ck, with other members; the text is in library work. Both orders of la and lb have to
+// give the same.
+static std::string designOfVirtualIface(const std::string& text,
+                                        std::initializer_list<std::string_view> tops,
+                                        const std::string& inLibB = "") {
+    std::string result;
+    for (bool swap : {false, true}) {
+        SourceManager sm;
+        SourceLibrary libA("la", swap ? 2 : 1), libB("lb", swap ? 1 : 2);
+        auto treeA = SyntaxTree::fromText(R"(
+interface ck; logic [7:0] s; endinterface
+interface hi; ck b(); logic [7:0] s; modport m(input s); endinterface
+interface oa; endinterface
+interface mi; endinterface
+)",
+                                          sm, "source", "", {}, &libA);
+        auto treeB = SyntaxTree::fromText(inLibB + R"(
+interface ck; logic [15:0] s; endinterface
+interface hi; ck b(); logic [15:0] s; modport m(input s); endinterface
+module mi; endmodule
+)",
+                                          sm, "source", "", {}, &libB);
+        auto tree = SyntaxTree::fromText(text, sm);
+
+        CompilationOptions options;
+        for (auto top : tops)
+            options.topModules.emplace(top);
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+        compilation.addSyntaxTree(treeA);
+        compilation.addSyntaxTree(treeB);
+
+        std::string found;
+        auto describe = [&](const Symbol* symbol) {
+            if (!symbol)
+                return;
+            auto& ct = symbol->as<Type>().getCanonicalType();
+            if (!ct.isVirtualInterface()) {
+                found += " error";
+                return;
+            }
+            auto& body = ct.as<VirtualInterfaceType>().iface.body;
+            found += " " + std::string(body.getDefinition().sourceLibrary.name);
+            if (auto b = body.find("b")) {
+                auto& def = b->as<InstanceSymbol>().getDefinition();
+                found += "/" + std::string(def.sourceLibrary.name);
+            }
+        };
+
+        auto diags = compilation.getAllDiagnostics().filter(DefaultIgnoreWarnings);
+        for (auto name : {"p", "pb"}) {
+            if (auto package = compilation.getPackage(name))
+                describe(package->find("V"));
+        }
+        for (auto unit : compilation.getCompilationUnits())
+            describe(unit->find("U"));
+        for (auto& diag : diags) {
+            if (getDefaultSeverity(diag.code) < DiagnosticSeverity::Error)
+                continue;
+
+            found += " " + std::string(toString(diag.code));
+            for (auto& note : diag.notes) {
+                if (note.code == diag::NoteVirtualIfaceLibraries ||
+                    note.code == diag::NoteVirtualIfaceNoLiblist ||
+                    note.code == diag::NoteVirtualIfaceNestedLibraries) {
+                    for (auto& arg : note.args)
+                        found += "," + std::get<std::string>(arg);
+                }
+            }
+        }
+
+        if (swap && found != result)
+            return "la first:" + result + ", lb first:" + found;
+        result = found;
+    }
+    return result.empty() ? result : result.substr(1);
+}
+
+TEST_CASE("The design's library list chooses the interface of a type outside any instance") {
+    // SVMake K-4923. The type was taken in the order in which the libraries are declared.
+    const std::string decls = R"(
+package p; typedef virtual hi V;
+class db #(type T = int); static T q; endclass
+class Q; virtual hi v; virtual hi.m w; function void f(); v = db#(virtual hi)::q; endfunction
+endclass endpackage
+typedef virtual hi U;
+)";
+    const std::string top = R"(; hi c(); p::Q o; U u;
+initial begin o = new; o.v = c; o.w = c; u = c; p::db#(virtual hi)::q = c; o.f(); end endmodule
+)";
+    const std::string t = decls + "module t" + top;
+
+    struct Case {
+        const char* config;
+        const char* due;
+    };
+    const Case cases[] = {
+        {"design t; default liblist la lb;", "la/la la/la"},
+        {"design t; default liblist lb la;", "lb/lb lb/lb"},
+        {"design t; default liblist work lb la;", "lb/lb lb/lb"},
+        // The list that a clause gives the top comes before the default list.
+        {"design t; default liblist la; instance t liblist lb work;", "lb/lb lb/lb"},
+        // A clause for the child applies in the type as well, one for an instance doesn't.
+        {"design t; default liblist la; cell ck use lb.ck;", "la/lb la/lb"},
+        {"design t; default liblist la lb; instance t.n liblist lb;", "la/la la/la"},
+    };
+    for (auto& c : cases) {
+        INFO(c.config);
+        CHECK(designOfVirtualIface("config c; " + std::string(c.config) + " endconfig\n" + t,
+                                   {"c:config"}) == c.due);
+    }
+
+    // No list: the library of the package or the compilation unit. If it has no such interface
+    // the type is found as without a config.
+    const std::string noList = "config c; design t; endconfig\n";
+    const std::string own = "interface hi; ck b(); endinterface interface ck; endinterface\n";
+    const std::string plain = "typedef virtual hi U; package p; typedef virtual hi V; endpackage ";
+    CHECK(designOfVirtualIface(noList + own + plain + "module t; hi c(); U u = c; endmodule",
+                               {"c:config"}) == "work/work work/work");
+    CHECK(designOfVirtualIface(noList + "module t; endmodule", {"c:config"},
+                               "package pb; typedef virtual hi V; endpackage ") == "lb/lb");
+    CHECK(designOfVirtualIface("config c; design t; default liblist work; endconfig "
+                               "typedef virtual oa U; module t; endmodule",
+                               {"c:config"}) == "la");
+    CHECK(designOfVirtualIface(noList + "typedef virtual oa U; module t; endmodule",
+                               {"c:config"}) == "la");
+
+    // A module of the same name in an earlier library of the list can't be meant.
+    CHECK(designOfVirtualIface("config c; design t; default liblist lb la; endconfig "
+                               "typedef virtual mi U; module t; endmodule",
+                               {"c:config"}) == "la");
+
+    // A nested module of that name elsewhere hides nothing here.
+    CHECK(designOfVirtualIface("config c; design t; default liblist lb la work; endconfig "
+                               "typedef virtual hi U; module t; "
+                               "module hi; endmodule endmodule",
+                               {"c:config"}) == "lb/lb");
+}
+
+TEST_CASE("Designs with one library list share the virtual interface types outside of them") {
+    // SVMake K-4788. Each config block was taken for a design of its own, though all say the same.
+    const std::string decls = "package p; typedef virtual hi V; class Q; virtual hi v; endclass "
+                              "endpackage\ntypedef virtual hi U;\n";
+    std::string text = decls;
+    for (auto top : {"t1", "t2", "t9"}) {
+        text += "module " + std::string(top) +
+                "; hi c(); p::Q o; U u; virtual hi w; "
+                "initial begin o = new; o.v = c; u = c; w = c; end endmodule\n";
+    }
+
+    auto run = [&](std::string_view first, std::string_view second) {
+        const std::string configs = "config c1; design t1; " + std::string(first) +
+                                    " endconfig\nconfig c9; design t9; " + std::string(first) +
+                                    " endconfig\nconfig c2; design t2; " + std::string(second) +
+                                    " endconfig\n";
+        INFO(configs);
+        auto result = designOfVirtualIface(configs + text, {"c1:config", "c2:config"});
+        CHECK(designOfVirtualIface(configs + text, {"c9:config", "c2:config"}) == result);
+        return result;
+    };
+
+    CHECK(run("default liblist la;", "default liblist la;") == "la/la la/la");
+    CHECK(run("default liblist lb la;", "default liblist lb la;") == "lb/lb lb/lb");
+    CHECK(run("default liblist lb;", "default liblist la; instance t2 liblist lb;") ==
+          "lb/lb lb/lb");
+
+    // Cell clauses count: what they name, and for which cell they are.
+    const std::string la = "default liblist la; ";
+    const std::string laLb = "la/lb la/lb";
+    auto same = [&](std::string clauses) { return run(la + clauses, la + clauses); };
+    CHECK(same("cell ck use lb.ck;") == laLb);
+    CHECK(same("cell la.ck use lb.ck;") == laLb);
+    CHECK(same("cell x use lb.ck; cell ck use lb.ck;") == laLb);
+
+    // An instance clause never applies in the type, so it makes no other design. Nor does a
+    // clause with the list that is in force anyway.
+    CHECK(run("default liblist lb;", "default liblist lb; instance t2.n use la.ck;") ==
+          "lb/lb lb/lb");
+    CHECK(run("default liblist lb;", "default liblist lb; instance t2.n liblist lb;") ==
+          "lb/lb lb/lb");
+    CHECK(same("cell ck liblist la;") == "la/la la/la");
+
+    // What is not the same leaves the types as they are without a config, in the order in which
+    // the libraries are declared.
+    auto undecided = [&](std::string_view first, std::string_view second) {
+        const std::string configs = "config c1; design t1; " + std::string(first) +
+                                    " endconfig\nconfig c2; design t2; " + std::string(second) +
+                                    " endconfig\nconfig c3; design t1; endconfig "
+                                    "module t1; endmodule module t2; endmodule\n";
+        INFO(configs);
+        CHECK(designOfVirtualIface(configs + decls, {"c1:config", "c2:config"}) ==
+              "la first: la/la la/la, lb first: lb/lb lb/lb");
+    };
+    undecided("default liblist la;", "default liblist lb;");
+    undecided("default liblist la;", "default liblist la lb;");
+    undecided(la, la + "cell ck use lb.ck;");
+    undecided(la + "cell ck use lb.ck;", la);
+    undecided(la + "cell ck use lb.ck;", la + "cell ck use la.ck;");
+    undecided(la + "cell ck use lb.ck;", la + "cell ck use lb.hi;");
+    undecided(la + "cell ck use lb.ck;", la + "cell ck use lb.ck:config;");
+    undecided(la + "cell ck liblist lb;", la + "cell ck liblist la;");
+    undecided(la + "cell ck liblist lb;", la + "cell ck use lb.ck;");
+    undecided(la + "cell la.ck use lb.ck;", la + "cell ck use lb.ck;");
+    undecided(la + "cell la.ck use lb.ck;", la + "cell lb.ck use lb.ck;");
+    undecided(la + "cell ck use lb.ck;", la + "cell x use lb.ck;");
+    undecided(la + "cell x use #(.P(1));", la + "cell x use #(.P(1));");
+
+    // Blocks that can give an instance another list: a type in there would have its children
+    // from the wrong one. That is so for each kind of clause, in either block.
+    for (auto clause : {"cell ck liblist lb;", "cell x use c3:config;", "cell la.x use c3:config;",
+                        "cell x use work.c3;"}) {
+        undecided(la + clause, la + clause);
+    }
+    for (std::string clause : {".n liblist lb;", ".n.g[1].m liblist lb;", ".n use c3:config;",
+                               ".n use c3;"}) {
+        undecided(la + "instance t1" + clause, la);
+        undecided(la, la + "instance t2" + clause);
+    }
+
+    // So does a top without a config.
+    CHECK(designOfVirtualIface("config c1; design t1; default liblist lb; endconfig "
+                               "module t1; endmodule module t2; endmodule " +
+                                   decls,
+                               {"c1:config", "t2"}) ==
+          "la first: la/la la/la, lb first: lb/lb lb/lb");
+}
+
+TEST_CASE("An interface from another library than the list is not of a type in a package") {
+    // The type follows the list of the design alone, the instance its clauses, as for a type in
+    // a module ("Config cell rules don't apply to virtual interface types").
+    const std::string text = R"(
+package p; class Q; virtual hi v; endclass endpackage
+module k; hi c(); p::Q o; initial begin o = new; o.v = c; end endmodule
+module t; k y(); endmodule
+config n; design k; default liblist lb work; endconfig
+)";
+    for (auto clause : {"instance t.y liblist lb work;", "instance t.y.c liblist lb;",
+                        "instance t.y.c use lb.hi;", "cell hi use lb.hi;", "cell hi liblist lb;",
+                        "instance t.y use work.n:config;"}) {
+        INFO(clause);
+        CHECK(designOfVirtualIface("config c; design t; default liblist la work lb; " +
+                                       std::string(clause) + " endconfig\n" + text,
+                                   {"c:config"}) == "BadAssignment,hi,la,hi,lb");
+    }
+
+    // Without a list the type has the interface of the library that it is written in, and the
+    // message says so. The first runs with a list, or with a clause for the instance.
+    const std::string fromB = "package pb; class Q; virtual hi v; endclass endpackage ";
+    const std::string assignB = "module t; hi c(); pb::Q o; initial o.v = c; endmodule "
+                                "interface hi; endinterface";
+    CHECK(designOfVirtualIface("config c; design t; endconfig " + assignB, {"c:config"},
+                               fromB) == "BadAssignment,hi,lb,hi,work,lb");
+    CHECK(designOfVirtualIface("config c; design t; default liblist work lb; endconfig " + assignB,
+                               {"c:config"}, fromB) == "");
+    CHECK(designOfVirtualIface("config c; design t; instance t.c use lb.hi; endconfig " + assignB,
+                               {"c:config"}, fromB) == "");
+
+    // A clause that changes only a child, with one config. Two of them share no configuration,
+    // as one of the clauses has a list, so the type is found as without a config.
+    std::string child = "package p; class Q; virtual hi v; endclass endpackage ";
+    for (std::string n : {"1", "2"}) {
+        child += "module t" + n + "; hi c(); p::Q o; initial o.v = c; endmodule config c" + n +
+                 "; design t" + n + "; default liblist la work; instance t" + n +
+                 ".c liblist la work; instance t" + n + ".c.b liblist lb; endconfig ";
+    }
+    CHECK(designOfVirtualIface(child, {"c1:config"}) == "VirtualIfaceConfigNested,ck,lb,ck,la");
+    CHECK(designOfVirtualIface(child, {"c1:config", "c2:config"}) ==
+          "la first: VirtualIfaceConfigNested,ck,lb,ck,la VirtualIfaceConfigNested,ck,lb,ck,la, "
+          "lb first: BadAssignment,hi,lb,hi,la BadAssignment,hi,lb,hi,la");
+
+    // So it is for a type in a module, where the list always counted.
+    CHECK(designOfVirtualIface("config c; design t; default liblist la work; "
+                               "instance t.c use lb.hi; endconfig "
+                               "module t; hi c(); virtual hi v; initial v = c; endmodule",
+                               {"c:config"}) == "BadAssignment,hi,la,hi,lb");
+
+    // Interfaces with other names need no such note, nor do those from one library.
+    CHECK(designOfVirtualIface("config c; design t; default liblist la work; endconfig "
+                               "package p; class Q; virtual oa v; endclass endpackage "
+                               "module t; hi c(); p::Q o; initial o.v = c; endmodule",
+                               {"c:config"}) == "BadAssignment");
+    CHECK(designOfVirtualIface("config c; design t; default liblist la work; endconfig "
+                               "interface pi #(int P = 1); endinterface "
+                               "package p; class Q; virtual pi v; endclass endpackage "
+                               "module t; pi #(2) c(); p::Q o; initial o.v = c; endmodule",
+                               {"c:config"}) == "BadAssignment");
+
+    // An array of them says it too.
+    CHECK(designOfVirtualIface("config c; design t; default liblist la work; "
+                               "instance t.c liblist lb; endconfig "
+                               "package p; class Q; virtual hi v[2]; endclass endpackage "
+                               "module t; hi c[2](); p::Q o; initial o.v = c; endmodule",
+                               {"c:config"}) == "BadAssignment,hi,la,hi,lb");
+}
+
+TEST_CASE("A type in an instance with a library list of its own, below two config blocks") {
+    // The body of a type is under the list of the design (SVMake K-4941). Before the blocks were
+    // compared by what they say this ran in one order of the libraries, and it still has to.
+    auto run = [](std::string_view clause, bool swap) {
+        SourceManager sm;
+        SourceLibrary libA("la", swap ? 2 : 1), libB("lb", swap ? 1 : 2);
+        auto source = [&](const char* width, SourceLibrary& lib) {
+            return SyntaxTree::fromText("interface ck; logic [" + std::string(width) +
+                                            ":0] s; endinterface interface hi; ck b(); "
+                                            "endinterface",
+                                        sm, "source", "", {}, &lib);
+        };
+
+        std::string text = "module k; hi c(); virtual hi v; initial v = c; "
+                           "endmodule "
+                           "config e; design k; default liblist lb work; endconfig ";
+        for (std::string n : {"1", "2"}) {
+            std::string rule(clause);
+            if (auto pos = rule.find('@'); pos != std::string::npos)
+                rule.replace(pos, 1, "t" + n);
+            text += "module t" + n + "; k y(); endmodule config c" + n + "; design t" + n +
+                    "; default liblist la work; " + rule + " endconfig ";
+        }
+
+        CompilationOptions options;
+        options.topModules.emplace("c1:config");
+        options.topModules.emplace("c2:config");
+        Compilation compilation(options);
+        compilation.addSyntaxTree(SyntaxTree::fromText(text, sm));
+        compilation.addSyntaxTree(source("7", libA));
+        compilation.addSyntaxTree(source("15", libB));
+
+        std::string result;
+        for (auto& diag : compilation.getAllDiagnostics()) {
+            if (getDefaultSeverity(diag.code) >= DiagnosticSeverity::Error)
+                result += std::string(toString(diag.code)) + " ";
+        }
+        for (auto top : {"t1.y.v", "t2.y.v"}) {
+            auto& type = compilation.getRoot().lookupName<VariableSymbol>(top).getType();
+            auto& body = type.getCanonicalType().as<VirtualInterfaceType>().iface.body;
+            auto& child = body.find("b")->as<InstanceSymbol>();
+            result += std::string(body.getDefinition().sourceLibrary.name) + "/" +
+                      std::string(child.getDefinition().sourceLibrary.name) + " ";
+        }
+        return result;
+    };
+
+    for (auto clause : {"instance @.y liblist lb work;", "cell k liblist lb work;",
+                        "instance @.y use work.e:config;", "instance @.y use work.e;",
+                        "cell k use work.e:config;"}) {
+        INFO(clause);
+        CHECK(run(clause, true) == "lb/lb lb/lb ");
+        CHECK(run(clause, false) != "lb/lb lb/lb ");
+    }
+
+    // Without such a clause the order of the libraries has no say.
+    for (bool swap : {false, true})
+        CHECK(run("", swap) == "la/la la/la ");
+}
+
+TEST_CASE("A virtual interface type in a module outside of two designs that agree") {
+    // The names in such a module are found without a config, and so are the cells in its types,
+    // whichever type is seen first. Only the interfaces of lb have a member z.
+    auto run = [](bool swap, std::string_view name, std::string_view second) {
+        SourceManager sm;
+        SourceLibrary libA("la", swap ? 2 : 1), libB("lb", swap ? 1 : 2);
+        const std::string unused = "module " + std::string(name) +
+                                   "; virtual lb_only y; virtual hi v; virtual hh w; class C; virtual hi x; "
+                                   "function int f(); return x.b.z; endfunction endclass "
+                                   "int n; initial n = v.b.z + w.i.b.z + y.b.z; endmodule ";
+        const std::string text = unused + R"(
+interface hh; hi i(); endinterface
+package p; typedef virtual lb_only V; endpackage
+module t1; p::V v; initial $display($bits(v.b.s)); endmodule
+module t2; endmodule
+config c1; design t1; default liblist la work; endconfig
+config c2; design t2; default liblist la work; )" +
+                                 std::string(second) + " endconfig";
+        CompilationOptions options;
+        options.topModules.emplace("c1:config");
+        options.topModules.emplace("c2:config");
+        Compilation compilation(options);
+        compilation.addSyntaxTree(SyntaxTree::fromText(text, sm));
+        compilation.addSyntaxTree(SyntaxTree::fromText(
+            "interface ck; logic [7:0] s; endinterface interface hi; ck b(); endinterface", sm,
+            "source", "", {}, &libA));
+        compilation.addSyntaxTree(SyntaxTree::fromText(
+            "interface ck; logic [15:0] s; int z; endinterface interface hi; ck b(); "
+            "endinterface interface lb_only; ck b(); endinterface",
+            sm, "source", "", {}, &libB));
+
+        size_t errors = 0;
+        for (auto& diag : compilation.getAllDiagnostics())
+            errors += getDefaultSeverity(diag.code) >= DiagnosticSeverity::Error;
+
+        auto& type = compilation.getPackage("p")->find("V")->as<Type>().getCanonicalType();
+        auto& child = type.as<VirtualInterfaceType>().iface.body.find("b")->as<InstanceSymbol>();
+        CHECK(child.getDefinition().sourceLibrary.name == "la");
+        return errors;
+    };
+
+    for (auto name : {"a_unused", "z_unused"}) {
+        CHECK(run(true, name, "") == 0);
+        CHECK(run(true, name, "instance t2 liblist la work;") == 0);
+        CHECK(run(false, name, "") > 0);
+    }
+}
+
+TEST_CASE("The interface of a type in the parameter override of a config") {
+    // The override of the design's config is under the list of the design. That of a nested config
+    // is not, and the interface is found as without a config; its child still has the list of the
+    // design (SVMake K-4941).
+    const std::string text = R"(
+module k #(type T = int); hi c(); T v; initial v = c; endmodule
+module m; k #(virtual hi) y(); endmodule
+module t; k y(); m n(); endmodule
+)";
+    CHECK(designOfVirtualIface("config c; design t; default liblist lb work la; "
+                               "instance t.y use #(.T(virtual hi)); endconfig " +
+                                   text,
+                               {"c:config"}) == "");
+    CHECK(designOfVirtualIface("config e; design m; default liblist lb work; "
+                               "instance m.y use #(.T(virtual hi)); endconfig "
+                               "config c; design t; default liblist la work; "
+                               "instance t.y use #(.T(virtual hi)); "
+                               "instance t.n use work.e:config; endconfig " +
+                                   text,
+                               {"c:config"}) == "la first: BadAssignment,hi,la,hi,lb, "
+                             "lb first: VirtualIfaceConfigNested,ck,lb,ck,la");
+}

@@ -735,6 +735,40 @@ void ConfigBlockSymbol::checkUnusedRules() const {
         checkNodeUnused(*this, instOverride);
 }
 
+static bool isSameCellRule(const ConfigRule* a, const ConfigRule* b) {
+    if (!a || !b)
+        return a == b;
+
+    if (a->paramOverrides || b->paramOverrides || a->liblist.has_value() != b->liblist.has_value())
+        return false;
+
+    return a->useCell.lib == b->useCell.lib && a->useCell.name == b->useCell.name &&
+           a->useCell.targetConfig == b->useCell.targetConfig &&
+           (!a->liblist || std::ranges::equal(*a->liblist, *b->liblist));
+}
+
+bool ConfigBlockSymbol::hasSameCellRules(const ConfigBlockSymbol& other) const {
+    if (this == &other)
+        return true;
+
+    auto& theirs = other.getCellOverrides();
+    return getCellOverrides().size() == theirs.size() &&
+           std::ranges::all_of(getCellOverrides(), [&](auto& entry) {
+               auto it = theirs.find(entry.first);
+               if (it == theirs.end() ||
+                   !isSameCellRule(entry.second.defaultRule, it->second.defaultRule) ||
+                   entry.second.specificLibRules.size() != it->second.specificLibRules.size()) {
+                   return false;
+               }
+
+               return std::ranges::all_of(entry.second.specificLibRules, [&](auto& rule) {
+                   auto ruleIt = it->second.specificLibRules.find(rule.first);
+                   return ruleIt != it->second.specificLibRules.end() &&
+                          isSameCellRule(rule.second, ruleIt->second);
+               });
+           });
+}
+
 const ConfigRule* ConfigBlockSymbol::findRuleFromSyntax(const syntax::SyntaxNode& syntax) const {
     if (!resolved)
         resolve();

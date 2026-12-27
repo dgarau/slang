@@ -575,11 +575,17 @@ public:
     /// or nullptr if there is no such definition. This is for references to definitions
     /// that aren't instantiations, such as the interface named by a virtual interface type,
     /// since config rules only choose definitions for instances. The library list of the
-    /// scope's configuration still orders the libraries that are searched.
+    /// scope's configuration still orders the libraries that are searched, and that of the
+    /// design's configuration does so for a scope outside of any instance.
     /// If no definition is found an appropriate diagnostic will be issued.
     DefinitionLookupResult getDefinitionIgnoringConfig(std::string_view name, const Scope& scope,
                                                        SourceRange sourceRange,
                                                        DiagCode code) const;
+
+    /// Returns true if a virtual interface type in the given scope, which is outside of any
+    /// instance, has its definition from the library that the scope is in, because the
+    /// configuration of the design has no library list.
+    bool isFoundInOwnLibrary(const DefinitionSymbol& definition, const Scope& scope) const;
 
     /// Gets the definition indicated by the given config rule, or nullptr if it does not exist.
     /// If no definition is found an appropriate diagnostic will be issued.
@@ -933,7 +939,7 @@ public:
 
     /// Creates the configuration a virtual interface type's body is bound under
     /// (SVMake FIELD-d2): the design's configuration when every top instance is bound
-    /// under the same config block with the same library list, otherwise nullptr.
+    /// under a config block with the same library list and cell rules, otherwise nullptr.
     /// The result's root instance is @a virtualInstance itself.
     const ResolvedConfig* createVirtualIfaceConfig(const InstanceSymbol& virtualInstance);
 
@@ -1217,6 +1223,14 @@ private:
     void checkElemTimeScales();
     void resolveDefParamsAndBinds();
     const ResolvedConfig* getUnitBindConfig(const Scope& scope);
+
+    // Returns true if a rule of the config block can give an instance another library list
+    // than the given one: a liblist clause, or a use clause that names a nested config.
+    bool canChangeLiblist(const ConfigBlockSymbol& config,
+                          std::span<const SourceLibrary* const> liblist) const;
+
+    // Returns true if the scope is in a config block that isn't the one of a top.
+    bool isInNestedConfig(const Scope& scope) const;
     void resolveBindTargets(const syntax::BindDirectiveSyntax& syntax, const Scope& scope,
                             ResolvedBind& resolvedBind);
     void checkBindTargetParams(const syntax::BindDirectiveSyntax& syntax, const Scope& scope,
@@ -1401,6 +1415,10 @@ private:
 
     // A map of instances that have been created by virtual interface type declarations.
     flat_hash_map<InstanceCacheKey, const InstanceSymbol*> virtualIfaceCache;
+
+    // The same for types in modules outside of a design that has several config blocks.
+    flat_hash_map<InstanceCacheKey, const InstanceSymbol*> undesignedVirtualIfaceCache;
+
     std::vector<const InstanceSymbol*> virtualIfaceInstances;
     std::vector<VirtualIfaceUse> virtualIfaceUses;
 
@@ -1419,8 +1437,9 @@ private:
     flat_hash_map<const InstanceBodySymbol*, const ConfigRule*> nestedConfigRules;
 
     // The design's configuration for virtual interface bodies (SVMake FIELD-d2),
-    // set from the top definitions before any top instance is created.
-    const ConfigBlockSymbol* virtualIfaceConfigBlock = nullptr;
+    // set from the top definitions before any top instance is created: the config block
+    // of each top if all of them say the same, otherwise empty.
+    std::vector<const ConfigBlockSymbol*> virtualIfaceConfigBlocks;
     std::span<const SourceLibrary* const> virtualIfaceLiblist;
 
     // The number of top definitions, set before any instance is created.

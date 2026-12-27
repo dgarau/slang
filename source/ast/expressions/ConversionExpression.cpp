@@ -223,6 +223,32 @@ static void noteDifferingIfaceParam(Diagnostic& diag, const Symbol& value, const
     }
 }
 
+// Interfaces of one name from two libraries look the same in the message of a bad assignment,
+// so say which is which.
+static void noteInterfaceLibraries(Diagnostic& diag, const Type& target, const Type& source) {
+    auto getInterface = [](const Type& type) -> const VirtualInterfaceType* {
+        auto curr = &type.getCanonicalType();
+        while (curr->isUnpackedArray())
+            curr = &curr->getArrayElementType()->getCanonicalType();
+        return curr->as_if<VirtualInterfaceType>();
+    };
+
+    auto to = getInterface(target);
+    auto from = getInterface(source);
+    if (!to || !from)
+        return;
+
+    auto& toDef = to->iface.getDefinition();
+    auto& fromDef = from->iface.getDefinition();
+    if (toDef.name != fromDef.name || &toDef.sourceLibrary == &fromDef.sourceLibrary)
+        return;
+
+    auto& note = diag.addNote(diag::NoteVirtualIfaceLibraries, to->location);
+    note << toDef.name << toDef.sourceLibrary.name << fromDef.name << fromDef.sourceLibrary.name;
+    if (to->isFromOwnLibrary)
+        diag.addNote(diag::NoteVirtualIfaceNoLiblist, to->location) << toDef.sourceLibrary.name;
+}
+
 Expression& Expression::convertAssignment(const ASTContext& context, const Type& type,
                                           Expression& expr, SourceRange assignmentRange,
                                           Expression** lhsExpr) {
@@ -327,6 +353,7 @@ Expression& Expression::convertAssignment(const ASTContext& context, const Type&
             diag << (*lhsExpr)->sourceRange;
 
         diag << expr.sourceRange;
+        noteInterfaceLibraries(diag, type, *rt);
         if (valueParam)
             noteDifferingIfaceParam(diag, *valueParam, *targetParam);
         return badExpr(comp, &expr);

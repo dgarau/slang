@@ -1397,7 +1397,10 @@ const Type& VirtualInterfaceType::fromSyntax(const ASTContext& context,
         }
     }
 
-    return *comp.emplace<VirtualInterfaceType>(*iface, modport, /* isRealIface */ false, loc);
+    auto result = comp.emplace<VirtualInterfaceType>(*iface, modport, /* isRealIface */ false, loc);
+    result->isFromOwnLibrary = comp.isFoundInOwnLibrary(def->as<DefinitionSymbol>(),
+                                                        *context.scope);
+    return *result;
 }
 
 ConstantValue VirtualInterfaceType::getDefaultValueImpl() const {

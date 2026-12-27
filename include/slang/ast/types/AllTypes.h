@@ -557,6 +557,10 @@ public:
     /// if it's declared as an actual virtual interface type.
     bool isRealIface;
 
+    /// True if the interface was looked up in the library that the type is written in,
+    /// because the configuration of the design has no library list.
+    bool isFromOwnLibrary = false;
+
     VirtualInterfaceType(const InstanceSymbol& iface, const ModportSymbol* modport,
                          bool isRealIface, SourceLocation loc) :
         Type(SymbolKind::VirtualInterfaceType, "", loc), iface(iface), modport(modport),
