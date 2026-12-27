@@ -5186,3 +5186,42 @@ endmodule
     CHECK(root.lookupName<ParameterSymbol>("top.A").getValue().integer() == 3);
     CHECK(root.lookupName<ParameterSymbol>("bad.B").getValue().integer() == 3);
 }
+
+TEST_CASE("SVMake K-5146: calls that use parameters are memoized for the sites that they are valid at") {
+    auto tree = SyntaxTree::fromText(R"(
+module m;
+    localparam int A = f(10);
+    localparam int B = 5;
+    localparam int C = f(10);
+    localparam int D = f(10);
+
+    function automatic int f(int n);
+        int s = 0;
+        for (int i = 0; i < n * 10; i++) s += g();
+        return s;
+    endfunction
+    function automatic int g(); return B; endfunction
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    auto& root = compilation.getRoot();
+    CHECK(root.lookupName<ParameterSymbol>("m.C").getValue().integer() == 500);
+
+    ConstantValue arg = SVInt(32, 10, true);
+    auto result = compilation.findConstantCall(
+        {&root.lookupName<SubroutineSymbol>("m.f"), std::span(&arg, 1)});
+    REQUIRE(result);
+    CHECK(result->value.integer() == 500);
+    REQUIRE(result->usedParams.size() == 1);
+    CHECK(result->usedParams[0]->name == "B");
+    CHECK(root.lookupName<ParameterSymbol>("m.D").getValue().integer() == 500);
+
+    // The stored result doesn't hide the error of the call above the parameter.
+    auto& diags = compilation.getAllDiagnostics();
+    REQUIRE(diags.size() == 1);
+    CHECK(diags[0].code == diag::ConstEvalIdUsedInCEBeforeDecl);
+    CHECK(root.lookupName<ParameterSymbol>("m.A").getValue().bad());
+}

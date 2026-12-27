@@ -2550,7 +2550,7 @@ std::optional<Compilation::ConstantCallResult> Compilation::findConstantCall(
 
 void Compilation::addConstantCall(const ConstantCallKey& key, const ConstantCallResult& result) {
     auto& cache = *constantCallCache;
-    if (cache.map.size() < ConstantCallCache::MaxEntries)
+    if (!isFrozen() && cache.map.size() < ConstantCallCache::MaxEntries)
         cache.map.try_emplace(ConstantCallCache::StoredKey(key), result);
 }
 

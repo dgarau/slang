@@ -30,6 +30,7 @@ void EvalContext::reset() {
     disableRange = {};
     backtraceReported = false;
     memoizationPrevented = false;
+    usedParams.clear();
     speculativeCallDiags = false;
 }
 
