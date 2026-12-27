@@ -1112,6 +1112,15 @@ Expression& Expression::bindName(Compilation& comp, const NameSyntax& syntax,
     if (comp.hasFlag(CompilationFlags::AllowUseBeforeDeclare))
         flags |= LookupFlags::AllowDeclaredAfter;
 
+    if (auto parent = syntax.parent) {
+        if ((parent->kind == SyntaxKind::CastExpression &&
+             parent->as<CastExpressionSyntax>().left == &syntax) ||
+            (parent->kind == SyntaxKind::StreamingConcatenationExpression &&
+             parent->as<StreamingConcatenationExpressionSyntax>().sliceSize == &syntax)) {
+            flags |= LookupFlags::TypeOrConstant;
+        }
+    }
+
     if (context.flags.has(ASTFlags::StaticInitializer))
         flags |= LookupFlags::StaticInitializer;
 
