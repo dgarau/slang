@@ -2691,6 +2691,21 @@ module m;
 endmodule
 ```
 
+-Wlater-class-member
+The body of a class method uses a name that its class declares further down, and that is declared
+above the method as well: in a base class, or outside of the class. The member of the class is
+taken, as it is for a method whose body is written outside of the class. Other tools differ here,
+and the LRM can be read either way.
+```
+localparam int N = 7;
+class c;
+    static function int f();
+        return N; // 3, not 7
+    endfunction
+    localparam int N = 3;
+endclass
+```
+
 -Wambiguous-package
 A package reference names a package that several libraries declare, from code in a library that
 has none of its own. The package of the first library in priority order is taken. The mere

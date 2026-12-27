@@ -4060,3 +4060,298 @@ endmodule
     CHECK(diags[0].code == diag::UnknownPackage);
     CHECK(diags[1].code == diag::UnknownPackage);
 }
+
+TEST_CASE("SVMake K-5057: a method body takes the member that its class declares further down") {
+    auto tree = SyntaxTree::fromText(R"(
+package k;
+    localparam int V = 7;
+endpackage
+
+localparam int P = 7;
+typedef bit [6:0] T;
+typedef enum { E = 7 } outer_t;
+class I; localparam int V = 7; endclass
+function int outerValue(); return 7; endfunction
+localparam int meth = 7;
+
+class c;
+    static function automatic int param(); return P; endfunction
+    static function automatic int block(); begin for (int i = 0; i < 1; i++) return P; end endfunction
+    static function automatic int typ(); T t; return $bits(t); endfunction
+    static function automatic int enumeration(); return E; endfunction
+    static function automatic int nested(); return I::V; endfunction
+    static function automatic int pack(); return k::V; endfunction
+    static function automatic int hidesValue(); return meth; endfunction
+    static function automatic int noParens(); return outerValue; endfunction
+    static function automatic int noParensNoOuter(); return onlyMember; endfunction
+
+    localparam int P = 3;
+    typedef bit [2:0] T;
+    typedef enum { E = 3 } inner_t;
+    class I; localparam int V = 3; endclass
+    class k; localparam int V = 3; endclass
+    static function automatic int meth(); return 3; endfunction
+    static function automatic int outerValue(); return 3; endfunction
+    static function automatic int onlyMember(); return 3; endfunction
+endclass
+
+module top;
+    localparam int A = c::param();
+    localparam int B = c::block();
+    localparam int C = c::typ();
+    localparam int D = c::enumeration();
+    localparam int F = c::nested();
+    localparam int G = c::pack();
+    localparam int H = c::hidesValue();
+    localparam int J = c::noParens();
+    localparam int K = c::noParensNoOuter();
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    // One warning for each, except for the calls of a method that hides a function or nothing.
+    auto& diags = compilation.getAllDiagnostics();
+    CHECK(diags.size() == 7);
+    for (auto& diag : diags) {
+        CHECK(diag.code == diag::LaterClassMember);
+        CHECK(diag.notes.size() == 2);
+    }
+
+    auto& root = compilation.getRoot();
+    for (auto name : {"A", "B", "C", "D", "F", "G", "H", "J", "K"}) {
+        INFO(name);
+        auto& param = root.lookupName<ParameterSymbol>("top."s + name);
+        CHECK(param.getValue().integer() == 3);
+    }
+}
+
+TEST_CASE("SVMake K-5057: a member further down that hides one of the base class") {
+    auto tree = SyntaxTree::fromText(R"(
+localparam int both = 9;
+
+class base #(parameter int W = 7);
+    localparam int both = W;
+    localparam int only = W;
+endclass
+
+class c #(parameter int X = 3) extends base;
+    static function int f(); return both; endfunction
+    static function int g(); return only; endfunction
+    localparam int both = X;
+    localparam int only = X;
+endclass
+
+module top;
+    localparam int A = c#(3)::f();
+    localparam int B = c#(3)::g();
+    localparam int C = c#(4)::g();
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    // Two specializations of the class still give one warning for each place.
+    auto& diags = compilation.getAllDiagnostics();
+    REQUIRE(diags.size() == 2);
+    auto sm = compilation.getSourceManager();
+    for (size_t i = 0; i < 2; i++) {
+        CHECK(diags[i].code == diag::LaterClassMember);
+        REQUIRE(diags[i].notes.size() == 2);
+        CHECK(sm->getLineNumber(diags[i].notes[1].location) == 5 + i);
+    }
+
+    auto& root = compilation.getRoot();
+    CHECK(root.lookupName<ParameterSymbol>("top.A").getValue().integer() == 3);
+    CHECK(root.lookupName<ParameterSymbol>("top.B").getValue().integer() == 3);
+    CHECK(root.lookupName<ParameterSymbol>("top.C").getValue().integer() == 4);
+}
+
+TEST_CASE("SVMake K-5057: the header of a method sees only what is declared before it") {
+    auto tree = SyntaxTree::fromText(R"(
+localparam int N = 7;
+typedef bit [6:0] T;
+
+class c;
+    static function automatic int arg(input T a = '1); return $bits(a); endfunction
+    static function automatic int def(int a = N); return a; endfunction
+    static function automatic bit [N-1:0] ret(); return '1; endfunction
+    static function automatic int old;
+        input [N-1:0] a;
+        input T b;
+        int local_;
+        begin
+            old = $bits(a) + $bits(b);
+        end
+    endfunction
+    static function automatic int body;
+        input a;
+        bit [N-1:0] v;
+        begin
+            body = $bits(v);
+        end
+    endfunction
+    localparam int N = 3;
+    typedef bit [2:0] T;
+endclass
+
+module top;
+    localparam int A = c::arg();
+    localparam int B = c::def();
+    localparam int C = $bits(c::ret());
+    localparam int D = c::old(0, 0);
+    localparam int E = c::body(0);
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    auto& diags = compilation.getAllDiagnostics();
+    REQUIRE(diags.size() == 1);
+    CHECK(diags[0].code == diag::LaterClassMember);
+
+    auto& root = compilation.getRoot();
+    CHECK(root.lookupName<ParameterSymbol>("top.A").getValue().integer() == 7);
+    CHECK(root.lookupName<ParameterSymbol>("top.B").getValue().integer() == 7);
+    CHECK(root.lookupName<ParameterSymbol>("top.C").getValue().integer() == 7);
+    CHECK(root.lookupName<ParameterSymbol>("top.D").getValue().integer() == 14);
+    CHECK(root.lookupName<ParameterSymbol>("top.E").getValue().integer() == 3);
+}
+
+TEST_CASE("SVMake K-5057: a member further down that hides nothing is still an error") {
+    auto tree = SyntaxTree::fromText(R"(
+class c;
+    static function int f(); return N; endfunction
+    function int g(); return v; endfunction
+    localparam int N = 3;
+    int v;
+endclass
+
+module top;
+    localparam int A = c::f();
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    auto& diags = compilation.getAllDiagnostics();
+    REQUIRE(diags.size() == 2);
+    CHECK(diags[0].code == diag::UsedBeforeDeclared);
+    CHECK(diags[1].code == diag::UsedBeforeDeclared);
+}
+
+TEST_CASE("SVMake K-5057: outside of method bodies the declaration above is used") {
+    auto tree = SyntaxTree::fromText(R"(
+localparam int N = 7;
+
+class c;
+    bit [N-1:0] prop;
+    rand int r;
+    constraint k { r == N; }
+    class inner;
+        static function int f(); return N; endfunction
+    endclass
+    localparam int N = 3;
+endclass
+
+module top;
+    c obj = new;
+    localparam int A = $bits(obj.prop);
+    localparam int B = c::inner::f();
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& root = compilation.getRoot();
+    CHECK(root.lookupName<ParameterSymbol>("top.A").getValue().integer() == 7);
+    CHECK(root.lookupName<ParameterSymbol>("top.B").getValue().integer() == 7);
+}
+
+TEST_CASE("SVMake K-5057: looking for what a member hides imports nothing") {
+    auto tree = SyntaxTree::fromText(R"(
+package p; localparam int late = 7; endpackage
+package q; localparam int late = 8; endpackage
+
+module top;
+    import p::*;
+    class c;
+        static function int f(); return late; endfunction
+        localparam int late = 3;
+    endclass
+    localparam int A = c::f();
+    import q::*;
+    localparam int B = late;
+endmodule
+
+module two;
+    import p::*;
+    import q::*;
+    class c;
+        static function int f(); return late; endfunction
+        localparam int late = 3;
+    endclass
+    localparam int A = c::f();
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    // [26.3]: `late` is ambiguous in the module, unless it was imported before.
+    // An ambiguous name outside is hidden by the member like any other.
+    std::vector<DiagCode> codes;
+    for (auto& diag : compilation.getAllDiagnostics())
+        codes.push_back(diag.code);
+    CHECK(codes == std::vector<DiagCode>{diag::LaterClassMember, diag::AmbiguousWildcardImport,
+                                         diag::LaterClassMember});
+
+    auto& root = compilation.getRoot();
+    CHECK(root.lookupName<ParameterSymbol>("top.A").getValue().integer() == 3);
+    CHECK(root.lookupName<ParameterSymbol>("two.A").getValue().integer() == 3);
+}
+
+TEST_CASE("SVMake K-5057: a cycle through a later class member says where it comes from") {
+    auto tree = SyntaxTree::fromText(R"(
+localparam int N = 7;
+
+class a;
+    static function int f(); bit [N:0] v; return $bits(v); endfunction
+    localparam int N = f();
+endclass
+
+class b;
+    static function int f(); return N; endfunction
+    localparam int N = f();
+endclass
+
+module top;
+    localparam int A = a::N;
+    localparam int B = b::f();
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    size_t cycles = 0;
+    for (auto& diag : compilation.getAllDiagnostics()) {
+        if (diag.code != diag::ConstEvalFunctionCycle && diag.code != diag::ConstEvalParamCycle)
+            continue;
+
+        cycles++;
+        size_t notes = 0;
+        for (auto& note : diag.notes) {
+            notes += note.code == diag::NoteLaterClassMember;
+            notes += note.code == diag::NoteHiddenDeclaration;
+        }
+        CHECK(notes == 2);
+    }
+    CHECK(cycles >= 2);
+}

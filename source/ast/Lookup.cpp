@@ -2188,6 +2188,117 @@ static bool isBeforeInSource(const Scope& scope, SourceLocation declLoc,
     return declLoc == loc || sm->isBeforeInCompilationUnit(declLoc, loc).value_or(true);
 }
 
+// If the given scope is inside of the body of a method that is written within the class,
+// returns that method. Its header, including the port declarations of the old style that
+// follow it [13.4], doesn't count: names there mean what is declared before them [8.24].
+static const SubroutineSymbol* getMethodOfBody(const Scope& classScope, const Scope& from,
+                                               std::optional<SourceRange> sourceRange,
+                                               const SyntaxNode* originalSyntax) {
+    auto sym = &from.asSymbol();
+    while (true) {
+        auto parent = sym->getParentScope();
+        if (!parent)
+            return nullptr;
+        if (parent == &classScope)
+            break;
+        sym = &parent->asSymbol();
+    }
+
+    auto syntax = sym->getSyntax();
+    if (sym->kind != SymbolKind::Subroutine || !syntax ||
+        !FunctionDeclarationSyntax::isKind(syntax->kind)) {
+        return nullptr;
+    }
+
+    auto& method = sym->as<SubroutineSymbol>();
+    if (&from != &method)
+        return &method;
+
+    auto isAfter = [&](SourceLocation loc) {
+        return isBeforeInSource(classScope, loc, sourceRange, originalSyntax);
+    };
+
+    auto& decl = syntax->as<FunctionDeclarationSyntax>();
+    if (!isAfter(decl.prototype->getLastToken().location()))
+        return nullptr;
+
+    for (auto item : decl.items) {
+        if (item->kind == SyntaxKind::PortDeclaration && isAfter(item->getFirstToken().location()) &&
+            !isAfter(item->getLastToken().location())) {
+            return nullptr;
+        }
+    }
+    return &method;
+}
+
+// Decides about a class member that is declared after the reference to it, where the normal
+// rule would continue the search outside of the class.
+//
+// NOTE: for names other than calls [26.3] says that only what is declared before the reference
+// is visible, which would give the outer declaration. That it doesn't in the body of a method
+// is a decision for SVMake (EXT-D43), made because most tools take the member, and because
+// the same body written outside of the class sees all of the members [8.24].
+bool Lookup::takeLaterClassMember(const Scope& scope, const Symbol& member, std::string_view name,
+                                  std::optional<SourceRange> sourceRange,
+                                  bitmask<LookupFlags> flags, LookupResult& result,
+                                  const Scope& originalScope, const SyntaxNode* originalSyntax) {
+    // A forward typedef that is never completed declares nothing.
+    if (member.kind == SymbolKind::ForwardingTypedef)
+        return false;
+
+    auto method = getMethodOfBody(scope, originalScope, sourceRange, originalSyntax);
+    if (!method)
+        return false;
+
+    // See what would be found without the member. Only look, since this must not import a
+    // name that the design doesn't refer to.
+    auto& comp = scope.getCompilation();
+    const Symbol* hidden = nullptr;
+    bool hidesSomething = false;
+    auto base = scope.asSymbol().as<ClassType>().getBaseClass();
+    if (base && base->getCanonicalType().kind == SymbolKind::ClassType)
+        hidden = base->getCanonicalType().as<ClassType>().find(name);
+
+    if (!hidden) {
+        LookupLocation location = LookupLocation::after(scope.asSymbol());
+        if (location.getScope()) {
+            LookupResult outer;
+            unqualifiedImpl(*location.getScope(), name, location, sourceRange,
+                            flags | LookupFlags::Peek, {}, outer, originalScope, originalSyntax);
+            hidden = outer.found;
+            hidesSomething = outer.hasError();
+        }
+    }
+
+    if (!hidden && flags.has(LookupFlags::ScopePrefix))
+        hidden = comp.getPackage(name);
+
+    hidesSomething |= hidden != nullptr;
+
+    // A method can be called without parentheses [13.5.5], and calls see all of the
+    // class [26.3], so a method is found in any case.
+    const bool isMethod = member.kind == SymbolKind::Subroutine ||
+                          member.kind == SymbolKind::MethodPrototype;
+    if (!hidesSomething)
+        return isMethod;
+
+    if (isMethod && hidden &&
+        (hidden->kind == SymbolKind::Subroutine || hidden->kind == SymbolKind::MethodPrototype)) {
+        return true;
+    }
+
+    if (sourceRange && !flags.has(LookupFlags::Peek)) {
+        comp.noteLaterClassMember(*method, member, hidden);
+
+        auto& diag = result.addDiag(originalScope, diag::LaterClassMember, *sourceRange);
+        diag << name << scope.asSymbol().name;
+        diag.addNote(diag::NoteDeclarationHere, member.location);
+        if (hidden)
+            diag.addNote(diag::NoteHiddenByClassMember, hidden->location);
+    }
+    return true;
+}
+
 void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLocation location,
                              std::optional<SourceRange> sourceRange, bitmask<LookupFlags> flags,
                              SymbolIndex outOfBlockIndex, LookupResult& result,
@@ -2358,6 +2469,12 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
             }
         }
 
+        if (!locationGood && !flags.has(LookupFlags::AllowDeclaredAfter) &&
+            scope.asSymbol().kind == SymbolKind::ClassType) {
+            locationGood = takeLaterClassMember(scope, *symbol, name, sourceRange, flags, result,
+                                                originalScope, originalSyntax);
+        }
+
         if (locationGood || flags.has(LookupFlags::AllowDeclaredAfter)) {
             // Unwrap the symbol if it's hidden behind an import or hoisted enum member.
             if (symbol->kind == SymbolKind::TransparentMember) {
@@ -2381,7 +2498,8 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
                 case SymbolKind::ExplicitImport:
                     result.found = symbol->as<ExplicitImportSymbol>().importedSymbol();
                     result.flags |= LookupResultFlags::WasImported;
-                    scope.getCompilation().noteReference(*symbol);
+                    if (!flags.has(LookupFlags::Peek))
+                        scope.getCompilation().noteReference(*symbol);
                     break;
                 case SymbolKind::ForwardingTypedef:
                     // If we find a forwarding typedef, the actual typedef was never defined.
@@ -2453,7 +2571,7 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
             // but we can still reference any symbols that were previously imported
             // that way from some other lookup. In order to be sure we've seen all of
             // those lookups we need to force elaborate the scope first.
-            if (!wildcardImportData->hasForceElaborated) {
+            if (!wildcardImportData->hasForceElaborated && !flags.has(LookupFlags::Peek)) {
                 wildcardImportData->hasForceElaborated = true;
                 scope.getCompilation().forceElaborate(scope.asSymbol());
             }
@@ -2554,9 +2672,11 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
 
                 result.flags |= LookupResultFlags::WasImported;
                 result.found = imports[0].imported;
-                scope.getCompilation().noteReference(*imports[0].import);
-
-                wildcardImportData->importedSymbols.try_emplace(result.found->name, result.found);
+                if (!flags.has(LookupFlags::Peek)) {
+                    scope.getCompilation().noteReference(*imports[0].import);
+                    wildcardImportData->importedSymbols.try_emplace(result.found->name,
+                                                                    result.found);
+                }
                 return;
             }
         }
@@ -2687,7 +2807,8 @@ void Lookup::qualified(const ScopedNameSyntax& syntax, const ASTContext& context
         case SyntaxKind::IdentifierSelectName:
         case SyntaxKind::ClassName:
             // Start by trying to find the first name segment using normal unqualified lookup
-            unqualifiedImpl(scope, name, context.getLocation(), first.range, flags, {}, result,
+            unqualifiedImpl(scope, name, context.getLocation(), first.range,
+                            colonParts ? flags | LookupFlags::ScopePrefix : flags, {}, result,
                             scope, nullptr);
             break;
         case SyntaxKind::UnitScope: {

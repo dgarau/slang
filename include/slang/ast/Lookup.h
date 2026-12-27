@@ -100,10 +100,17 @@ enum class SLANG_EXPORT LookupFlags {
     /// to reference parameters of program instances from outside of a program.
     DefParamTarget = 1 << 17,
 
+    /// Only look; don't import what is found through a wildcard import, and don't note
+    /// it as referenced. Used internally to find out what a class member hides.
+    Peek = 1 << 18,
+
+    /// The name is the first part of a class or package scoped name, like `foo::bar`.
+    ScopePrefix = 1 << 19,
+
     /// Treat this lookup as hierarchical even if it's a simple name.
     ForceHierarchical = AllowDeclaredAfter | NoUndeclaredErrorIfUninstantiated
 };
-SLANG_BITMASK(LookupFlags, DefParamTarget)
+SLANG_BITMASK(LookupFlags, ScopePrefix)
 
 /// Flags that indicate additional details about the result of a lookup operation.
 enum class SLANG_EXPORT LookupResultFlags : uint8_t {
@@ -380,6 +387,13 @@ public:
 
 private:
     Lookup() = default;
+
+    static bool takeLaterClassMember(const Scope& scope, const Symbol& member,
+                                     std::string_view name,
+                                     std::optional<SourceRange> sourceRange,
+                                     bitmask<LookupFlags> flags, LookupResult& result,
+                                     const Scope& originalScope,
+                                     const syntax::SyntaxNode* originalSyntax);
 
     static void unqualifiedImpl(const Scope& scope, std::string_view name, LookupLocation location,
                                 std::optional<SourceRange> sourceRange, bitmask<LookupFlags> flags,

@@ -735,6 +735,7 @@ const ConstantValue& EnumValueSymbol::getValue(SourceRange referencingRange) con
 
             auto& diag = ctx.addDiag(diag::ConstEvalParamCycle, location) << name;
             diag.addNote(diag::NoteReferencedHere, referencingRange) << referencingRange;
+            scope->getCompilation().addLaterClassMemberNotes(diag, *this);
             return ConstantValue::Invalid;
         }
 
