@@ -4646,6 +4646,60 @@ endmodule
     CHECK(value("top.r1.g.d.g.d.sub.P") == 10);
 }
 
+TEST_CASE("SVMake K-4402: a bare value instance of a nested module counts as an instantiation") {
+    auto tree = SyntaxTree::fromText(R"(
+module top;
+    module n; parameter int P = 0; endmodule
+    module m; n #1 q(); endmodule
+    m mm();
+endmodule
+
+module nobody;
+    module n; parameter int P = 0; endmodule
+    module m; wire a, b, c; and #1 n(a, b, c); endmodule
+    m mm();
+endmodule
+
+module inner;
+    module n; parameter int P = 0; endmodule
+    module m;
+        module n; parameter int P = 0; endmodule
+        n #6 q();
+    endmodule
+    m mm();
+endmodule
+
+module innerParens;
+    module n; parameter int P = 0; endmodule
+    module m;
+        module n; parameter int P = 0; endmodule
+        n #(6) q();
+    endmodule
+    m mm();
+endmodule
+)");
+
+    CompilationOptions options;
+    options.flags |= CompilationFlags::AllowBareValParamAssignment;
+
+    Compilation compilation(options);
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& root = compilation.getRoot();
+    CHECK(!root.lookupName("top.n"));
+    CHECK(root.lookupName<ParameterSymbol>("top.mm.q.P").getValue().integer() == 1);
+
+    // 23.4: nothing instantiates these, so they are instantiated once by themselves.
+    for (auto path : {"nobody.n", "inner.n", "innerParens.n"}) {
+        auto sym = root.lookupName(path);
+        REQUIRE(sym);
+        CHECK(sym->kind == SymbolKind::Instance);
+    }
+    CHECK(!root.lookupName("inner.mm.n"));
+    CHECK(!root.lookupName("innerParens.mm.n"));
+}
+
 TEST_CASE("SVMake K-4400: only an instance with a bare value reaches the defparam, one level each") {
     // Every step from the top is written with a bare value.
     auto tree = SyntaxTree::fromText(R"(
