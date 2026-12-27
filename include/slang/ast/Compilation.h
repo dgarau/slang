@@ -877,6 +877,14 @@ public:
                       const Expression& firstExpr, const Symbol& secondSym,
                       AliasBitRange secondRange, const Expression& secondExpr);
 
+    /// Notes that a method uses a member that its class declares after the method, so that
+    /// an error about a cyclic dependency can say where that dependency comes from.
+    void noteLaterClassMember(const Symbol& method, const Symbol& member, const Symbol* hidden);
+
+    /// Adds notes to @a diag if @a symbol is a method or member that was previously passed
+    /// to @a noteLaterClassMember.
+    void addLaterClassMemberNotes(Diagnostic& diag, const Symbol& symbol) const;
+
     /// Notes the existence of the given upward hierarchical reference, which is used,
     /// among other things, to ensure we perform instance caching correctly.
     void noteUpwardReference(const Scope& scope, const HierarchicalReference& ref);
@@ -1447,6 +1455,10 @@ private:
 
     // The configuration that binds in compilation units are under, once it was asked for.
     std::optional<const ResolvedConfig*> unitBindConfig;
+
+    // Methods that use a member that their class declares further down, and those members.
+    // The value is the member and the declaration that it hides, which can be null.
+    flat_hash_map<const Symbol*, std::pair<const Symbol*, const Symbol*>> laterClassMembers;
 
     // A list of assignments via hierarchical reference.
     std::vector<const HierarchicalReference*> hierarchicalAssignments;

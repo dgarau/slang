@@ -2084,6 +2084,25 @@ void Compilation::noteNetAlias(const Scope& scope, const Symbol& firstSym, Alias
     }
 }
 
+void Compilation::noteLaterClassMember(const Symbol& method, const Symbol& member,
+                                       const Symbol* hidden) {
+    // These only improve an error message, and there are none of those to come once
+    // the compilation is frozen.
+    if (!isFrozen()) {
+        laterClassMembers.try_emplace(&method, &member, hidden);
+        laterClassMembers.try_emplace(&member, &member, hidden);
+    }
+}
+
+void Compilation::addLaterClassMemberNotes(Diagnostic& diag, const Symbol& symbol) const {
+    if (auto it = laterClassMembers.find(&symbol); it != laterClassMembers.end()) {
+        auto [member, hidden] = it->second;
+        diag.addNote(diag::NoteLaterClassMember, member->location) << member->name;
+        if (hidden)
+            diag.addNote(diag::NoteHiddenDeclaration, hidden->location);
+    }
+}
+
 void Compilation::noteUpwardReference(const Scope& initialScope, const HierarchicalReference& ref) {
     SLANG_ASSERT(!isFrozen());
     SLANG_ASSERT(ref.isUpward());

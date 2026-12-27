@@ -955,7 +955,8 @@ ConstantValue CallExpression::invokeSubroutine(EvalContext& context, const Subro
     // calling this same function. There is no body to run yet; say so, since the
     // constant would otherwise end up without a value and without an error.
     if (symbol.isBindingBody()) {
-        context.addDiag(diag::ConstEvalFunctionCycle, sourceRange) << symbol.name;
+        auto& diag = context.addDiag(diag::ConstEvalFunctionCycle, sourceRange) << symbol.name;
+        context.getCompilation().addLaterClassMemberNotes(diag, symbol);
         return nullptr;
     }
 

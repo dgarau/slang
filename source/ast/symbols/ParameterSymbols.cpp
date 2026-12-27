@@ -224,6 +224,7 @@ const ConstantValue& ParameterSymbol::getValue(SourceRange referencingRange) con
 
             auto& diag = ctx.addDiag(diag::ConstEvalParamCycle, location) << name;
             diag.addNote(diag::NoteReferencedHere, referencingRange);
+            scope->getCompilation().addLaterClassMemberNotes(diag, *this);
             value = &ConstantValue::Invalid;
             return *value;
         }
