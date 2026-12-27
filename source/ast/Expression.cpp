@@ -1116,7 +1116,9 @@ Expression& Expression::bindName(Compilation& comp, const NameSyntax& syntax,
         if ((parent->kind == SyntaxKind::CastExpression &&
              parent->as<CastExpressionSyntax>().left == &syntax) ||
             (parent->kind == SyntaxKind::StreamingConcatenationExpression &&
-             parent->as<StreamingConcatenationExpressionSyntax>().sliceSize == &syntax)) {
+             parent->as<StreamingConcatenationExpressionSyntax>().sliceSize == &syntax) ||
+            (parent->kind == SyntaxKind::BitSelect && parent->parent &&
+             parent->parent->kind == SyntaxKind::RangeDimensionSpecifier)) {
             flags |= LookupFlags::TypeOrConstant;
         }
     }

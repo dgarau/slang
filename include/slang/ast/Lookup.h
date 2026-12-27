@@ -110,8 +110,8 @@ enum class SLANG_EXPORT LookupFlags {
     /// The name has a parameter value assignment, like `foo #(3)`, so it names a generic class.
     GenericClass = 1 << 20,
 
-    /// The name is the target of a cast or the slice size of a streaming operator, so it
-    /// names a type or a constant.
+    /// The name is the target of a cast, the slice size of a streaming operator, or alone in
+    /// a dimension, so it names a type or a constant.
     TypeOrConstant = 1 << 21,
 
     /// Treat this lookup as hierarchical even if it's a simple name.

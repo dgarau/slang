@@ -2248,6 +2248,10 @@ static bool isPossibleTarget(const Scope& scope, const Symbol& member,
         return symbol->kind == SymbolKind::GenericClassDef;
 
     if (flags.has(LookupFlags::ScopePrefix)) {
+        // Outside of itself a generic class needs a parameter value assignment here [8.25.1].
+        if (symbol->kind == SymbolKind::GenericClassDef)
+            return false;
+
         // The same question as in resolveColonNames. An error in the type is reported there.
         symbol = unwrapTypeParam(scope, symbol);
         if (!symbol || isClassType(*symbol).value_or(true))
