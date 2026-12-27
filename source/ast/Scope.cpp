@@ -1572,6 +1572,25 @@ struct NestedInstantiationFinder : public SyntaxVisitor<NestedInstantiationFinde
             found = true;
     }
 
+    // `n #1 q();` parses as a primitive with a delay, and names a module when
+    // bare value parameter assignments are allowed.
+    void handle(const PrimitiveInstantiationSyntax& syntax) {
+        if (syntax.type.kind == TokenKind::Identifier && syntax.type.valueText() == name)
+            found = true;
+    }
+
+    // In a module that declares a nested module of that name itself, the name means
+    // that one and not ours.
+    void handle(const ModuleDeclarationSyntax& syntax) {
+        for (auto member : syntax.members) {
+            if (auto decl = member->as_if<ModuleDeclarationSyntax>();
+                decl && decl->header->name.valueText() == name) {
+                return;
+            }
+        }
+        visitDefault(syntax);
+    }
+
     // Don't descend into things that can't contain instantiations.
     void handle(const ExpressionSyntax&) {}
     void handle(const StatementSyntax&) {}
