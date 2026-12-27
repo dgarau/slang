@@ -7220,6 +7220,105 @@ endmodule
     CHECK(visited() == 2);
 }
 
+TEST_CASE("SVMake K-4897: a name behind an excluded class or package is found by code that is bound late") {
+    // `go` is a method of a specialization that only an untaken block names, so nobody binds its body
+    // before the exclusion. It reaches R#(1) through a typedef of a dead class, or names a package
+    // that was left out.
+    for (std::string_view use : {
+             "return T::rt::f();",
+             "return T::rt::s;",
+             "return T::rt::N;",
+             "T::rt::tt v; v = 4; return v;",
+             "return q::f();",
+             "return q::s;",
+             "return q::N;",
+             "q::tt v; v = 4; return v;",
+             "return q::rt::f();"}) {
+        CAPTURE(use);
+
+        auto tree = SyntaxTree::fromText(fmt::format(R"(
+package p;
+  class R #(int I = 0);
+    static int s = I; parameter int N = 3; typedef int tt;
+    static function int f(); return s; endfunction
+  endclass
+endpackage
+package q;
+  int s; parameter int N = 3; typedef int tt; typedef p::R#(1) rt;
+  function automatic int f(); return s; endfunction
+endpackage
+class drv #(type T = int);
+  static function int go(); {} endfunction
+endclass
+module t;
+  if (0) begin : g
+    class D; typedef p::R#(1) rt; endclass
+    int x = drv#(D)::go();
+  end
+endmodule
+)", use));
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+        NO_COMPILATION_ERRORS;
+
+        auto specs = compilation.getPackage("p")->find("R")->as<GenericClassDefSymbol>().specializations();
+        REQUIRE(specs.size() == 1);
+        auto& klass = specs[0]->as<ClassType>();
+        auto package = compilation.getPackage("q");
+        klass.excludeFromDesign();
+        package->excludeFromDesign();
+
+        auto& block = compilation.getRoot().topInstances[0]->body.find("g")->as<GenerateBlockSymbol>();
+        auto init = block.find("x")->as<VariableSymbol>().getInitializer();
+        REQUIRE(init);
+        REQUIRE(init->kind == ExpressionKind::Call);
+        auto& body = std::get<const SubroutineSymbol*>(init->as<CallExpression>().subroutine)->getBody();
+        CHECK(!body.bad());
+        int returned = 0;
+        body.visit(makeVisitor([&](auto&, const ReturnStatement& r) {
+            returned += r.expr && !r.expr->bad() && r.expr->type->isIntegral();
+        }));
+        CHECK(returned == 1);
+
+        // It was no request, and a walk still passes both by.
+        CHECK(klass.isExcludedFromDesign());
+        CHECK(package->isExcludedFromDesign());
+        int walked = 0;
+        compilation.getRoot().visit(makeVisitor(
+            [&](auto& v, const ClassPropertySymbol& s) { walked++; v.visitDefault(s); },
+            [&](auto& v, const TypeAliasType& s) { walked += s.getParentScope() == package; v.visitDefault(s); }));
+        CHECK(walked == 0);
+    }
+}
+
+TEST_CASE("SVMake K-4897: what is excluded from the design still answers for itself") {
+    auto tree = SyntaxTree::fromText(R"(
+package p;
+  class R #(int I = 0); static int s = I; endclass
+endpackage
+package q; int v; endpackage
+module t;
+  if (0) begin : g class D; typedef p::R#(1) rt; endclass end
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& type = *compilation.getPackage("p")->find("R")->as<GenericClassDefSymbol>().specializations()[0];
+    auto& klass = type.as<ClassType>();
+    auto package = compilation.getPackage("q");
+    klass.excludeFromDesign();
+    package->excludeFromDesign();
+
+    const Symbol& symbol = klass;
+    CHECK(symbol.isScope());
+    REQUIRE(symbol.as_if<Scope>() == &klass);
+    CHECK(symbol.as<Scope>().find("s"));
+    CHECK(type.getDefaultValue().isNullHandle());
+    CHECK(static_cast<const Symbol*>(package)->as_if<Scope>() == package);
+}
+
 TEST_CASE("Randomize with () restricts every name to the caller's scope (18.7)") {
     // An empty `with ()` list is a list: no name is looked up in the class
     // being randomized. SVMake RAND-j0 / D-075.
