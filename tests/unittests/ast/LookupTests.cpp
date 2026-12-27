@@ -4390,6 +4390,15 @@ TEST_CASE("SVMake K-5057: a member further down that can't be meant is passed ov
         {"return typ'(255) / 18;", "typ typ;"},
         {"return typ'(255) / 18;", "function int typ(); return 1; endfunction"},
         {"bit [6:0] a = 7, b; b = {<< typ {a}}; return int'(b);", "int typ;"},
+        {"int a[typ]; a[2] = 7; return a[2];", "typ typ;"},
+        {"int a[typ]; a[2] = 7; return a[2];", "rand typ typ;"},
+        {"int a[typ]; a[2] = 7; return a[2];", "function int typ(); return 1; endfunction"},
+        {"int a[enm]; a[A1] = 7; return a[A1];", "enm enm;"},
+        {"int a[2][typ]; a[1][2] = 7; return a[1][2];", "typ typ;"},
+        {"int a[cfg::q]; a[2] = 7; return a[2];", "cfg cfg;"},
+        {"return cfg::P;", "class cfg #(int W = 1); localparam int P = 3; endclass"},
+        {"cfg::q x; return $bits(x);", "class cfg #(int W = 1); typedef bit q; endclass"},
+        {"return pack::P;", "class pack #(int W = 1); localparam int P = 3; endclass"},
         {"return pack::P;", "int pack;"},
         {"return pack::P;", "typedef int pack;"},
         {"pack::q x; return $bits(x);", "int pack;"},
@@ -4407,6 +4416,7 @@ class par #(int W = 1);
     localparam int P = W + 4;
 endclass
 typedef bit [6:0] typ;
+typedef enum { A0, A1 } enm;
 package pack;
     localparam int P = 7;
     typedef bit [6:0] q;
@@ -4434,6 +4444,7 @@ class cfg; localparam int P = 7; endclass
 typedef bit [6:0] typ;
 localparam int size = 7;
 typedef bit [6:0] both;
+class par #(int W = 1); localparam int P = W; endclass
 
 class c;
     static function automatic int f1(); return cfg::P; endfunction
@@ -4441,12 +4452,15 @@ class c;
     static function automatic int f3(); return size'(8'd255); endfunction
     static function automatic int f4(); return both'(8'd255); endfunction
     static function automatic int f5(); return bits'(8'd255); endfunction
+    static function automatic int f6(); int a[size]; int i = 1; a[i] = 7; return $size(a) + a[i] - 3; endfunction
+    static function automatic int f7(); return par#(1)::P; endfunction
     class inner; localparam int P = 3; endclass
     typedef inner cfg;
     typedef bit [2:0] typ;
     localparam int size = 3;
     localparam int both = 3;
     static function int bits(); return 3; endfunction
+    class par #(int W = 1); localparam int P = W + 6; endclass
 endclass
 
 module top;
@@ -4455,6 +4469,8 @@ module top;
     localparam int C = c::f3();
     localparam int D = c::f4();
     localparam int E = c::f5();
+    localparam int F = c::f6();
+    localparam int G = c::f7();
 endmodule
 )");
 
@@ -4465,11 +4481,11 @@ endmodule
     size_t warned = 0;
     for (auto& diag : diags)
         warned += diag.code == diag::LaterClassMember;
-    CHECK(warned == 4);
+    CHECK(warned == 6);
     CHECK(diags.size() == warned);
 
     auto& root = compilation.getRoot();
     CHECK(root.lookupName<ParameterSymbol>("top.A").getValue().integer() == 3);
-    for (auto path : {"top.B", "top.C", "top.D", "top.E"})
+    for (auto path : {"top.B", "top.C", "top.D", "top.E", "top.F", "top.G"})
         CHECK(root.lookupName<ParameterSymbol>(path).getValue().integer() == 7);
 }
