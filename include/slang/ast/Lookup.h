@@ -107,10 +107,17 @@ enum class SLANG_EXPORT LookupFlags {
     /// The name is the first part of a class or package scoped name, like `foo::bar`.
     ScopePrefix = 1 << 19,
 
+    /// The name has a parameter value assignment, like `foo #(3)`, so it names a generic class.
+    GenericClass = 1 << 20,
+
+    /// The name is the target of a cast or the slice size of a streaming operator, so it
+    /// names a type or a constant.
+    TypeOrConstant = 1 << 21,
+
     /// Treat this lookup as hierarchical even if it's a simple name.
     ForceHierarchical = AllowDeclaredAfter | NoUndeclaredErrorIfUninstantiated
 };
-SLANG_BITMASK(LookupFlags, ScopePrefix)
+SLANG_BITMASK(LookupFlags, TypeOrConstant)
 
 /// Flags that indicate additional details about the result of a lookup operation.
 enum class SLANG_EXPORT LookupResultFlags : uint8_t {

@@ -4355,3 +4355,121 @@ endmodule
     }
     CHECK(cycles >= 2);
 }
+
+TEST_CASE("SVMake K-5057: a member further down that can't be meant is passed over") {
+    // Every use needs a type, a class or a package. Where the later member is
+    // none, taking it could only refuse the program.
+    struct Case {
+        const char* body;
+        const char* member;
+    };
+    const Case cases[] = {
+        {"cfg t = new; return t.v;", "cfg cfg;"},
+        {"cfg t = new; return t.v;", "int cfg;"},
+        {"cfg t = new; return t.v;", "rand cfg cfg;"},
+        {"cfg t = new; return t.v;", "localparam int cfg = 3;"},
+        {"cfg t = new; return t.v;", "function int cfg(); return 1; endfunction"},
+        {"cfg t = new; return t.v;", "typedef enum { cfg } e;"},
+        {"cfg t; t = cfg::new; return t.v;", "cfg cfg;"},
+        {"static cfg t = new; return t.v;", "cfg cfg;"},
+        {"cfg q[$]; q.push_back(null); return q.size() + 6;", "cfg cfg;"},
+        {"mailbox #(cfg) m = new; cfg t = new; void'(m.try_put(t)); return m.num() + 6;", "cfg cfg;"},
+        {"typedef cfg other; other t = new; return t.v;", "cfg cfg;"},
+        {"for (cfg i = new; i != null; i = null) return i.v; return 0;", "cfg cfg;"},
+        {"return cfg::P;", "cfg cfg;"},
+        {"return cfg::P;", "int cfg;"},
+        {"return cfg::P;", "typedef int cfg;"},
+        {"return cfg::P;", "function int cfg(); return 1; endfunction"},
+        {"cfg::q x; return $bits(x);", "cfg cfg;"},
+        {"return $bits(cfg::q);", "cfg cfg;"},
+        {"return cfg::q'(255) / 18;", "cfg cfg;"},
+        {"return par#(3)::P;", "par#(3) par;"},
+        {"par#(3) x = new; return x.v;", "par#(3) par;"},
+        {"par#(3) x = new; return x.v;", "class par; endclass"},
+        {"typ x; return $bits(x);", "typ typ;"},
+        {"return typ'(255) / 18;", "typ typ;"},
+        {"return typ'(255) / 18;", "function int typ(); return 1; endfunction"},
+        {"bit [6:0] a = 7, b; b = {<< typ {a}}; return int'(b);", "int typ;"},
+        {"return pack::P;", "int pack;"},
+        {"return pack::P;", "typedef int pack;"},
+        {"pack::q x; return $bits(x);", "int pack;"},
+    };
+
+    for (auto& c : cases) {
+        std::string text = R"(
+class cfg;
+    int v = 7;
+    localparam int P = 7;
+    typedef bit [6:0] q;
+endclass
+class par #(int W = 1);
+    int v = W + 4;
+    localparam int P = W + 4;
+endclass
+typedef bit [6:0] typ;
+package pack;
+    localparam int P = 7;
+    typedef bit [6:0] q;
+endpackage
+class env;
+    function automatic int f(); )";
+        text += c.body;
+        text += " endfunction\n    ";
+        text += c.member;
+        text += "\nendclass\nmodule top;\n    env e = new;\n    int i = e.f();\nendmodule\n";
+        INFO(c.body << " | " << c.member);
+
+        auto tree = SyntaxTree::fromText(std::string_view(text));
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+
+        auto& diags = compilation.getAllDiagnostics();
+        CHECK(report(diags) == "");
+    }
+}
+
+TEST_CASE("SVMake K-5057: a member further down that can be meant is taken in the same places") {
+    auto tree = SyntaxTree::fromText(R"(
+class cfg; localparam int P = 7; endclass
+typedef bit [6:0] typ;
+localparam int size = 7;
+typedef bit [6:0] both;
+
+class c;
+    static function automatic int f1(); return cfg::P; endfunction
+    static function automatic int f2(); return typ'(8'd255); endfunction
+    static function automatic int f3(); return size'(8'd255); endfunction
+    static function automatic int f4(); return both'(8'd255); endfunction
+    static function automatic int f5(); return bits'(8'd255); endfunction
+    class inner; localparam int P = 3; endclass
+    typedef inner cfg;
+    typedef bit [2:0] typ;
+    localparam int size = 3;
+    localparam int both = 3;
+    static function int bits(); return 3; endfunction
+endclass
+
+module top;
+    localparam int A = c::f1();
+    localparam int B = c::f2();
+    localparam int C = c::f3();
+    localparam int D = c::f4();
+    localparam int E = c::f5();
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    auto& diags = compilation.getAllDiagnostics();
+    size_t warned = 0;
+    for (auto& diag : diags)
+        warned += diag.code == diag::LaterClassMember;
+    CHECK(warned == 4);
+    CHECK(diags.size() == warned);
+
+    auto& root = compilation.getRoot();
+    CHECK(root.lookupName<ParameterSymbol>("top.A").getValue().integer() == 3);
+    for (auto path : {"top.B", "top.C", "top.D", "top.E"})
+        CHECK(root.lookupName<ParameterSymbol>(path).getValue().integer() == 7);
+}

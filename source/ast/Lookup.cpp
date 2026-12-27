@@ -1442,8 +1442,10 @@ void Lookup::name(const NameSyntax& syntax, const ASTContext& context, bitmask<L
         return;
 
     // Perform the lookup.
-    unqualifiedImpl(scope, name.text, context.getLocation(), name.range, flags, {}, result, scope,
-                    &syntax);
+    unqualifiedImpl(scope, name.text, context.getLocation(), name.range,
+                    syntax.kind == SyntaxKind::ClassName ? flags | LookupFlags::GenericClass
+                                                         : flags,
+                    {}, result, scope, &syntax);
 
     if (!result.found) {
         // Don't search upward if we already found the name but couldn't use it
@@ -2251,6 +2253,42 @@ static const SubroutineSymbol* getMethodOfBody(const Scope& classScope, const Sc
     return &method;
 }
 
+// Checks whether the place that a name is used in could mean the given class member at all.
+static bool isPossibleTarget(const Scope& scope, const Symbol& member,
+                             bitmask<LookupFlags> flags) {
+    auto symbol = &member;
+    while (symbol->kind == SymbolKind::TransparentMember)
+        symbol = &symbol->as<TransparentMemberSymbol>().wrapped;
+
+    // A forward typedef that is never completed declares nothing.
+    if (symbol->kind == SymbolKind::ForwardingTypedef)
+        return false;
+
+    if (flags.has(LookupFlags::GenericClass))
+        return symbol->kind == SymbolKind::GenericClassDef;
+
+    if (flags.has(LookupFlags::ScopePrefix)) {
+        // The same question as in resolveColonNames. An error in the type is reported there.
+        symbol = unwrapTypeParam(scope, symbol);
+        if (!symbol || isClassType(*symbol).value_or(true))
+            return true;
+        return symbol->isType() && symbol->as<Type>().isCovergroup();
+    }
+
+    const bool isType = symbol->isType() || symbol->kind == SymbolKind::TypeParameter ||
+                        symbol->kind == SymbolKind::GenericClassDef;
+    if (flags.has(LookupFlags::Type))
+        return isType;
+
+    if (flags.has(LookupFlags::TypeOrConstant)) {
+        return isType || symbol->kind == SymbolKind::Parameter ||
+               symbol->kind == SymbolKind::EnumValue || symbol->kind == SymbolKind::Subroutine ||
+               symbol->kind == SymbolKind::MethodPrototype;
+    }
+
+    return true;
+}
+
 // Decides about a class member that is declared after the reference to it, where the normal
 // rule would continue the search outside of the class.
 //
@@ -2258,16 +2296,15 @@ static const SubroutineSymbol* getMethodOfBody(const Scope& classScope, const Sc
 // is visible, which would give the outer declaration. That it doesn't in the body of a method
 // is a decision for SVMake (EXT-D43), made because most tools take the member, and because
 // the same body written outside of the class sees all of the members [8.24].
+//
+// A member that can't be meant, such as a variable where a type is needed, is passed over
+// (EXT-D46): taking it could only refuse a program that is legal by [26.3].
 bool Lookup::takeLaterClassMember(const Scope& scope, const Symbol& member, std::string_view name,
                                   std::optional<SourceRange> sourceRange,
                                   bitmask<LookupFlags> flags, LookupResult& result,
                                   const Scope& originalScope, const SyntaxNode* originalSyntax) {
-    // A forward typedef that is never completed declares nothing.
-    if (member.kind == SymbolKind::ForwardingTypedef)
-        return false;
-
     auto method = getMethodOfBody(scope, originalScope, sourceRange, originalSyntax);
-    if (!method)
+    if (!method || !isPossibleTarget(scope, member, flags))
         return false;
 
     // See what would be found without the member. Only look, since this must not import a
@@ -2301,6 +2338,14 @@ bool Lookup::takeLaterClassMember(const Scope& scope, const Symbol& member, std:
                           member.kind == SymbolKind::MethodPrototype;
     if (!hidesSomething)
         return isMethod;
+
+    // The size of a cast can be a call without parentheses, but not if there is a type
+    // of that name.
+    if (isMethod && hidden && flags.has(LookupFlags::TypeOrConstant) &&
+        (hidden->isType() || hidden->kind == SymbolKind::TypeParameter ||
+         hidden->kind == SymbolKind::GenericClassDef)) {
+        return false;
+    }
 
     if (isMethod && hidden &&
         (hidden->kind == SymbolKind::Subroutine || hidden->kind == SymbolKind::MethodPrototype)) {
@@ -2827,9 +2872,13 @@ void Lookup::qualified(const ScopedNameSyntax& syntax, const ASTContext& context
         case SyntaxKind::IdentifierSelectName:
         case SyntaxKind::ClassName:
             // Start by trying to find the first name segment using normal unqualified lookup
+            if (colonParts)
+                flags |= LookupFlags::ScopePrefix;
             unqualifiedImpl(scope, name, context.getLocation(), first.range,
-                            colonParts ? flags | LookupFlags::ScopePrefix : flags, {}, result,
-                            scope, nullptr);
+                            firstKind == SyntaxKind::ClassName ? flags | LookupFlags::GenericClass
+                                                               : flags,
+                            {}, result, scope, nullptr);
+            flags &= ~LookupFlags::ScopePrefix;
             break;
         case SyntaxKind::UnitScope: {
             // Walk upward to find the compilation unit scope.
