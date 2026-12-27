@@ -4273,3 +4273,256 @@ module t3; hi #(1) c(); hi #(2) e(); p::C o; initial begin o = new; o.v = c; end
                               "return v.b.z; endfunction endclass endpackage\n";
     CHECK(!errorsOfDesigns(iface + bind + reads + tops, {"c1:config", "c2:config"}).empty());
 }
+
+TEST_CASE("The config of the design governs binds in compilation units") {
+    // SVMake K-4775. Each library has the cells m, mid and hi; the text is in library work.
+    struct Case {
+        const char* config;
+        const char* text;
+        const char* path;
+        const char* due;
+    };
+    const Case cases[] = {
+        // The list, a cell clause, an instance clause.
+        {"design t; default liblist lb la;", "module t; endmodule bind t m b();", "t.b", "lb.m/1"},
+        {"design t; default liblist la; cell m use #(.P(3));",
+         "module t; endmodule bind t m b();", "t.b", "la.m/3"},
+        {"design t; default liblist la; instance t.b use #(.P(7));",
+         "module t; endmodule bind t m b();", "t.b", "la.m/7"},
+        {"design t; default liblist la; cell la.m use lb.m;", "module t; endmodule bind t m b();",
+         "t.b", "lb.m/1"},
+        // The target by the name of its module, where each library has one.
+        {"design t; default liblist lb la;", "module t; mid a(); endmodule bind mid m b();",
+         "t.a.b", "lb.m/1"},
+        // The list of the config and not the one that a clause gives the top.
+        {"design t; default liblist la; instance t liblist lb;",
+         "module t; m y(); endmodule bind t m b();", "t.b", "la.m/1"},
+        // The top is the cell that the design statement names, also if the list finds another.
+        {"design la.top; default liblist lb;", "bind top m b();", "top.b", "lb.m/1"},
+        // No list: the library of the file that holds the bind.
+        {"design t;", "module t; endmodule module m; localparam string W = \"work.m\"; "
+                      "parameter int P = 1; endmodule bind t m b();",
+         "t.b", "work.m/1"},
+        // A cell that the list doesn't have is found as without a config.
+        {"design t; default liblist la;",
+         "module k; localparam string W = \"work.k\"; parameter int P = 1; endmodule "
+         "module t; endmodule bind t k b();",
+         "t.b", "work.k/1"},
+        // An instance clause applies to such a cell too: another cell, a list, parameters.
+        {"design t; default liblist la; instance t.b use lb.m #(.P(6));",
+         "module k; endmodule module t; endmodule bind t k b();", "t.b", "lb.m/6"},
+        {"design t; default liblist work; instance t.b liblist lb;",
+         "module t; endmodule bind t m b();", "t.b", "lb.m/1"},
+        {"design t; default liblist work; instance t.a.b liblist lb; instance t.a use la.mid;",
+         "module t; mid a(); endmodule bind mid m b();", "t.a.b", "lb.m/1"},
+        {"design t; default liblist la; instance t.b use #(.P(7));",
+         "module k; localparam string W = \"work.k\"; parameter int P = 1; endmodule "
+         "module t; endmodule bind t k b();",
+         "t.b", "work.k/7"},
+        // A bind in a module stays with the config of that module, and so does its target.
+        {"design t; default liblist lb; instance t.n use work.c2:config;",
+         "config c2; design n; default liblist la; endconfig "
+         "module n; mid a(); bind mid m b(); endmodule module t; n n(); mid a(); endmodule",
+         "t.n.a.b", "la.m/1"},
+        // The instance form needs no name that the config selects.
+        {"design t; default liblist lb; instance t.a use la.mid;",
+         "module t; mid a(); endmodule bind mid : t.a m b();", "t.a.b", "lb.m/1"},
+    };
+
+    SourceLibrary libA("la", 1), libB("lb", 2);
+    auto cells = [](std::string l) {
+        return "module m; localparam string W = \"" + l +
+               ".m\"; parameter int P = 1; endmodule module mid; endmodule "
+               "module top; endmodule\n";
+    };
+    for (auto& c : cases) {
+        INFO(c.config << " " << c.text);
+        SourceManager sm;
+        auto treeA = SyntaxTree::fromText(cells("la"), sm, "source", "", {}, &libA);
+        auto treeB = SyntaxTree::fromText(cells("lb"), sm, "source", "", {}, &libB);
+        auto tree = SyntaxTree::fromText("config cfg; " + std::string(c.config) + " endconfig " +
+                                             c.text + "\n",
+                                         sm);
+        CompilationOptions options;
+        options.topModules.emplace("cfg:config");
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+        compilation.addSyntaxTree(treeA);
+        compilation.addSyntaxTree(treeB);
+        NO_COMPILATION_ERRORS;
+
+        auto found = compilation.getRoot().lookupName(c.path);
+        REQUIRE(found);
+        auto& body = found->as<InstanceSymbol>().body;
+        auto value = [&](const char* name) {
+            return body.find(name)->as<ParameterSymbol>().getValue();
+        };
+        CHECK(value("W").convertToStr().str() + "/" + value("P").toString() == c.due);
+    }
+}
+
+TEST_CASE("Several configs or a top without one leave binds in compilation units alone") {
+    auto run = [](std::initializer_list<std::string_view> tops) {
+        SourceManager sm;
+        SourceLibrary libA("la", 1), libB("lb", 2);
+        auto treeA = SyntaxTree::fromText("module m; localparam int L = 1; endmodule\n", sm,
+                                          "source", "", {}, &libA);
+        auto treeB = SyntaxTree::fromText("module m; localparam int L = 2; endmodule\n", sm,
+                                          "source", "", {}, &libB);
+        auto tree = SyntaxTree::fromText(R"(
+config c1; design t1; default liblist lb; endconfig
+config c2; design t2; default liblist lb; endconfig
+module t1; endmodule
+module t2; endmodule
+bind t1 m b();
+)",
+                                         sm);
+        CompilationOptions options;
+        for (auto top : tops)
+            options.topModules.emplace(top);
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+        compilation.addSyntaxTree(treeA);
+        compilation.addSyntaxTree(treeB);
+        NO_COMPILATION_ERRORS;
+        return compilation.getRoot()
+            .lookupName<ParameterSymbol>("t1.b.L")
+            .getValue()
+            .integer()
+            .as<int>();
+    };
+    CHECK(run({"c1:config"}) == 2);
+    CHECK(run({"c1:config", "c2:config"}) == 1);
+    CHECK(run({"c1:config", "t2"}) == 1);
+    CHECK(run({"t1"}) == 1);
+}
+
+TEST_CASE("The library of a file with a bind outside of any module stands in for a parent's") {
+    // For the name of the target in a clause that names no library, and for a config with no list.
+    for (auto config : {"design lb.t; default liblist lb; cell mid use other;",
+                        "design lb.t; cell mid use other;"}) {
+        INFO(config);
+        SourceManager sm;
+        SourceLibrary libB("lb", 2);
+        auto treeB = SyntaxTree::fromText(R"(
+module m; localparam int L = 2; endmodule
+module other; endmodule
+module t; mid a(); endmodule
+bind mid m b();
+)",
+                                          sm, "source", "", {}, &libB);
+        auto tree = SyntaxTree::fromText("config cfg; " + std::string(config) + R"( endconfig
+module m; localparam int L = 1; endmodule
+module other; endmodule
+)",
+                                         sm);
+        CompilationOptions options;
+        options.topModules.emplace("cfg:config");
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+        compilation.addSyntaxTree(treeB);
+        NO_COMPILATION_ERRORS;
+
+        auto found = compilation.getRoot().lookupName("t.a.b.L");
+        REQUIRE(found);
+        CHECK(found->as<ParameterSymbol>().getValue().integer() == 2);
+    }
+}
+
+TEST_CASE("The module named with target instances is checked under a config too") {
+    auto tree = SyntaxTree::fromText(R"(
+config cfg; design t; endconfig
+module m; endmodule
+module mid; endmodule
+module other; endmodule
+module t; mid a(); endmodule
+bind other : t.a m b();
+)");
+    CompilationOptions options;
+    options.topModules.emplace("cfg:config");
+    Compilation compilation(options);
+    compilation.addSyntaxTree(tree);
+    auto& diags = compilation.getAllDiagnostics();
+    REQUIRE(diags.size() == 1);
+    CHECK(diags[0].code == diag::WrongBindTargetDef);
+}
+
+TEST_CASE("The library list of the config holds below a cell that a bind brings from beyond it") {
+    // SVMake K-4339, K-4783. m and its child s are only in library lx, which the default list
+    // doesn't have. The bind finds m all the same, but s is searched in the list that m was bound
+    // under [33.4.1.5].
+    struct Case {
+        const char* clause;
+        bool runs;
+    };
+    const Case cases[] = {
+        {"", false},
+        // A use clause has no effect on the list [33.4.1.6].
+        {"instance top.u.b use lx.m;", false},
+        // The instance is named by its path from the top [33.4.1.3], and the list that its
+        // clause selects is inherited by what is below it [33.4.1.5].
+        {"instance top.u.b liblist lx work;", true},
+    };
+    for (auto& c : cases) {
+        for (auto bind : {"bind d m b();", "bind top.u m b();"}) {
+            INFO(c.clause << " " << bind);
+            SourceManager sm;
+            SourceLibrary libX("lx", 1);
+            auto treeX = SyntaxTree::fromText(R"(
+module s; localparam int L = 1; endmodule
+module m; s s(); endmodule
+)",
+                                              sm, "source", "", {}, &libX);
+            auto tree = SyntaxTree::fromText(
+                "config cfg; design top; default liblist work; " + std::string(c.clause) +
+                    " endconfig module d; endmodule module top; d u(); endmodule " + bind + "\n",
+                sm);
+            CompilationOptions options;
+            options.topModules.emplace("cfg:config");
+            Compilation compilation(options);
+            compilation.addSyntaxTree(tree);
+            compilation.addSyntaxTree(treeX);
+
+            auto& diags = compilation.getAllDiagnostics();
+            if (c.runs) {
+                CHECK(diags.empty());
+                auto found = compilation.getRoot().lookupName("top.u.b.s.L");
+                REQUIRE(found);
+                CHECK(found->as<ParameterSymbol>().getValue().integer() == 1);
+            }
+            else {
+                REQUIRE(diags.size() == 1);
+                CHECK(diags[0].code == diag::UnknownModule);
+                REQUIRE(diags[0].args.size() == 1);
+                CHECK(std::get<std::string>(diags[0].args[0]) == "s");
+                REQUIRE(diags[0].notes.size() == 1);
+                CHECK(diags[0].notes[0].code == diag::NoteDefInUnsearchedLib);
+            }
+        }
+    }
+}
+
+TEST_CASE("A clause that names a missing cell for a bind in a compilation unit is an error") {
+    auto errors = [](std::string_view clause, std::string_view bind = "bind t m b();") {
+        auto tree = SyntaxTree::fromText("config cfg; design t; " + std::string(clause) +
+                                         R"( endconfig
+module m; endmodule
+module mid; endmodule
+module t; endmodule
+)" + std::string(bind));
+        CompilationOptions options;
+        options.topModules.emplace("cfg:config");
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+        size_t count = 0;
+        for (auto& diag : compilation.getAllDiagnostics())
+            count += diag.code == diag::UnknownModule;
+        return count;
+    };
+    CHECK(errors("instance t.b use nosuch;") == 1);
+    // As for an instance that is written in t, the cell that isn't found is named as well.
+    CHECK(errors("cell m use nosuch;") == 2);
+    // So is a clause for the name of the target's module.
+    CHECK(errors("cell mid use nosuch;", "bind mid m b();") == 1);
+    CHECK(errors("") == 0);
+}

@@ -2950,6 +2950,34 @@ static bool isInCompilationUnit(const DefinitionSymbol& definition) {
     return parent && parent->asSymbol().kind == SymbolKind::CompilationUnit;
 }
 
+// A bind directive in a compilation unit is in no instance that could give it a config. If one
+// config describes the whole design it governs such binds too, with its default library list
+// [23.11, 33.4.1.1]. Otherwise there is no config that they belong to.
+const ResolvedConfig* Compilation::getUnitBindConfig(const Scope& scope) {
+    if (scope.getContainingInstance())
+        return nullptr;
+
+    if (!unitBindConfig) {
+        unitBindConfig = nullptr;
+
+        const ConfigBlockSymbol* config = nullptr;
+        for (auto top : root->topInstances) {
+            auto rc = top->resolvedConfig;
+            if (!rc || (config && config != &rc->useConfig))
+                return nullptr;
+            config = &rc->useConfig;
+        }
+
+        if (config) {
+            // Its instance rules start at any of the top cells, so it doesn't matter which it is.
+            auto rc = emplace<ResolvedConfig>(*config, *root->topInstances[0]);
+            rc->liblist = config->getDefaultLiblist();
+            unitBindConfig = rc;
+        }
+    }
+    return *unitBindConfig;
+}
+
 void Compilation::resolveBindTargets(const BindDirectiveSyntax& syntax, const Scope& scope,
                                      ResolvedBind& resolvedBind) {
     auto checkValidTarget = [&](const Symbol& symbol, const SyntaxNode& nameSyntax) {
@@ -2973,13 +3001,22 @@ void Compilation::resolveBindTargets(const BindDirectiveSyntax& syntax, const Sc
                                  LookupFlags::DisallowWildcardImport | LookupFlags::NoSelectors |
                                  LookupFlags::AllowUpwardInstances;
 
+    // What the config of the design doesn't know is found as it is without a config.
+    auto unitConfig = getUnitBindConfig(scope);
+    auto findTargetDef = [&](Token name) {
+        if (unitConfig) {
+            if (auto def = lookupDefinition(name.valueText(), scope, unitConfig).definition)
+                return def;
+        }
+        return getDefinition(name.valueText(), scope, name.range(), diag::UnknownModule).definition;
+    };
+
     if (syntax.targetInstances) {
         if (syntax.target->kind != SyntaxKind::IdentifierName)
             return;
 
         Token name = syntax.target->as<IdentifierNameSyntax>().identifier;
-        auto targetDef =
-            getDefinition(name.valueText(), scope, name.range(), diag::UnknownModule).definition;
+        auto targetDef = findTargetDef(name);
         if (!targetDef)
             return;
 
@@ -2990,7 +3027,12 @@ void Compilation::resolveBindTargets(const BindDirectiveSyntax& syntax, const Sc
 
             if (result.found) {
                 if (checkValidTarget(*result.found, *inst)) {
-                    if (&result.found->as<InstanceSymbol>().getDefinition() != targetDef) {
+                    // The instance is named, so the name of its module only confirms it. Any
+                    // cell that the name can stand for in a compilation unit is accepted.
+                    auto instDef = &result.found->as<InstanceSymbol>().getDefinition();
+                    if (instDef != targetDef &&
+                        (!unitConfig ||
+                         instDef != tryGetDefinition(name.valueText(), scope).definition)) {
                         auto& diag = scope.addDiag(diag::WrongBindTargetDef, inst->sourceRange());
                         diag << result.found->name << targetDef->name;
                         diag << syntax.target->sourceRange();
@@ -3041,12 +3083,19 @@ void Compilation::resolveBindTargets(const BindDirectiveSyntax& syntax, const Sc
         // instead, which binds that instance along with any others of the same module.
         if (result.found && syntax.target->kind == SyntaxKind::IdentifierName) {
             auto parent = result.found->getParentScope();
-            if (parent && parent->asSymbol().kind == SymbolKind::Root)
+            if (parent && parent->asSymbol().kind == SymbolKind::Root) {
+                // The config says which cell the top is, whatever the library list finds.
+                if (unitConfig && result.found->kind == SymbolKind::Instance) {
+                    auto& def = result.found->as<InstanceSymbol>().getDefinition();
+                    if (def.definitionKind == DefinitionKind::Module)
+                        resolvedBind.defTarget = &def;
+                }
                 result.clear();
+            }
         }
 
         if (resolvedBind.defTarget) {
-            // Already found, by the name of the module around the directive.
+            // Already found, by the name of the module around the directive or of a top.
         }
         else if (result.found) {
             if (checkValidTarget(*result.found, *syntax.target))
@@ -3056,8 +3105,7 @@ void Compilation::resolveBindTargets(const BindDirectiveSyntax& syntax, const Sc
             // If we didn't find the name as an instance, try as a definition.
             if (syntax.target->kind == SyntaxKind::IdentifierName) {
                 Token name = syntax.target->as<IdentifierNameSyntax>().identifier;
-                auto def = getDefinition(name.valueText(), scope, name.range(), diag::UnknownModule)
-                               .definition;
+                auto def = findTargetDef(name);
                 if (!def)
                     return;
 
@@ -3093,7 +3141,13 @@ void Compilation::resolveBindTargets(const BindDirectiveSyntax& syntax, const Sc
                 return;
         }
 
+        // Without such an instance this is what the name means without a config. The config of the
+        // design comes first if there is one.
         resolvedBind.instanceDef = tryGetDefinition(his.type.valueText(), scope);
+        if (unitConfig) {
+            resolvedBind.resolvedConfig = unitConfig;
+            return;
+        }
 
         // If the bind target is an interface, the instantiation must be
         // an interface or a checker [23.11]. Modules can't be instantiated
@@ -3475,6 +3529,8 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
             overrideLib = bindLookup->targetLib;
         else if (auto parentDef = scope.asSymbol().getDeclaringDefinition())
             overrideLib = &parentDef->sourceLibrary;
+        else if (scope.asSymbol().kind == SymbolKind::CompilationUnit)
+            overrideLib = &scope.asSymbol().as<CompilationUnitSymbol>().sourceLibrary;
     }
     else {
         overrideLib = getSourceLibrary(id.lib);
@@ -3759,6 +3815,13 @@ std::pair<Compilation::DefinitionLookupResult, bool> Compilation::resolveConfigR
         // Fall back to picking based on the parent instance's library.
         if (auto result = findDefWithOverride(parentDef->sourceLibrary))
             return *result;
+    }
+    else if (scope.asSymbol().kind == SymbolKind::CompilationUnit) {
+        // A bind directive outside of any instance: the library of its file stands in for that.
+        if (auto result =
+                findDefWithOverride(scope.asSymbol().as<CompilationUnitSymbol>().sourceLibrary)) {
+            return *result;
+        }
     }
 
     return {{}, false};
