@@ -114,6 +114,11 @@ public:
     /// interface instance is one deeper than the instance that declares it.
     uint32_t instanceDepth;
 
+    /// Set for the instance that stands for a virtual interface type if a class specialization
+    /// or an attribute was the first to name it. What the interface refers to outside its body
+    /// is not reported there (1800-2023 25.9, SVMake K-5203).
+    bool isNamedLate = false;
+
     InstanceSymbol(std::string_view name, SourceLocation loc, InstanceBodySymbol& body,
                    uint32_t instanceDepth);
 

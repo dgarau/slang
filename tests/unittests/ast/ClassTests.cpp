@@ -7845,6 +7845,14 @@ class g #(int W = 1); static virtual vi #(W) w; endclass
     CHECK(k5203Errors(decls + "module t; " + dead + "g #(3) o; endmodule") == one);
     CHECK(k5203Errors(decls + "module t; g #(3) o; " + dead + "endmodule") == one);
 
+    // Dead code names it first, and only a body that is visited later names it for the design.
+    const std::string later = decls + R"(
+interface oi #(int V = 4); class K; virtual vi #(V) v; endclass endinterface
+class h #(int V = 4); static virtual oi #(V) w; endclass
+)";
+    CHECK(k5203Errors(later + "module t; " + dead + "endmodule") == none);
+    CHECK(k5203Errors(later + "module t; h #(3) p; " + dead + "endmodule") == one);
+
     // The same with another specialization than the live one.
     const std::string two = decls + "class h #(int W = 1); static virtual vi #(W) w; endclass\n";
     const std::string deadH = "if (0) begin class D; typedef h #(3) o; endclass end ";
@@ -7908,4 +7916,180 @@ class g #(int W = 1); static virtual vi #(W) w; localparam P = W; endclass
     CHECK(k5203Errors(decls + "module t; (* a = C#(3)::P *) logic q; endmodule") == one);
     CHECK(k5203Errors(decls + "module t; (* a = g#(5)::P *) logic q; endmodule") == one);
     CHECK(k5203Errors(decls + "module t; if (0) begin (* a = C#(3)::P *) logic q; end endmodule") == none);
+}
+
+// Types that nest through a class in the interface. The given declaration names the first one.
+static std::string k5203Tree(std::string_view first, std::initializer_list<std::string_view> next) {
+    std::string members;
+    for (auto n : next)
+        members += fmt::format(" virtual vi #({}) v{};", n, members.size());
+    return fmt::format(R"(
+interface vi #(int W = 1); int d; class K;{} endclass endinterface
+class g #(int W = 1); static virtual vi #(W) h; endclass
+module t; {} endmodule
+)",
+                       members, first);
+}
+
+TEST_CASE("SVMake K-5203: branching recursions through virtual interfaces end soon") {
+    // The number of diagnostics isn't of interest, but there is no other one and at least one.
+    auto endless = [&](const std::string& text) {
+        auto codes = k5203Errors(text);
+        return !codes.empty() && std::ranges::all_of(codes, [](auto code) {
+            return code == diag::RecursiveVirtualInterface;
+        });
+    };
+
+    // Six new types at each level: visited level by level that is 6**128, or 6**8 up to depth 8.
+    for (auto first : {"g #(1) c;", "virtual vi #(1) c;"}) {
+        CHECK(endless(
+            k5203Tree(first, {"6*W", "6*W+1", "6*W+2", "6*W+3", "6*W+4", "6*W+5"})));
+    }
+
+    // The interfaces take turns, so each of them meets the limit at another level.
+    std::string ring;
+    for (int i = 0; i < 10; i++) {
+        ring += fmt::format("interface r{} #(int W = 1); class K; ", i);
+        for (int j = 0; j < 3; j++)
+            ring += fmt::format("virtual r{} #(3*W+{}) v{}; ", (i + 1) % 10, j, j);
+        ring += "endclass endinterface\n";
+    }
+    ring += "class g #(int W = 1); static virtual r0 #(W) h; static virtual r1 #(W) i; endclass\n";
+    CHECK(endless(ring + "module t; g #(1) c; g #(2) d; endmodule"));
+
+    // The type parameter has 2**n members.
+    CHECK(endless(R"(
+interface vi #(type T = int); class K; typedef struct {T a; T b;} q; virtual vi #(q) v; endclass endinterface
+class g #(type T = int); static virtual vi #(T) h; endclass
+module t; g #(int) c; endmodule
+)"));
+}
+
+TEST_CASE("SVMake K-5203: many types that nest without an end share the way to the limit") {
+    Compilation compilation;
+    compilation.addSyntaxTree(SyntaxTree::fromText(R"(
+class seen #(int W = 1); endclass
+interface vi #(int W = 1); class K; seen #(W) s; virtual vi #(W + 1) v; endclass endinterface
+class g #(int W = 1); static virtual vi #(W) h; endclass
+module t; for (genvar i = 0; i < 100; i++) begin g #(1000 * i + 1) c; end endmodule
+)"));
+    CHECK(!compilation.getAllDiagnostics().empty());
+
+    // The first one goes down to the limit, the others stop at once: that is not 100 * 128.
+    auto& unit = *compilation.getRoot().compilationUnits[0];
+    auto count = unit.find("seen")->as<GenericClassDefSymbol>().numSpecializations();
+    CHECK(count > 128);
+    CHECK(count < 500);
+}
+
+TEST_CASE("SVMake K-5203: a branching recursion through attributes ends soon") {
+    const std::string decls = R"(
+typedef class C;
+interface vi #(int W = 1);
+    (* a = C#(3*W)::P, b = C#(3*W+1)::P, c = C#(3*W+2)::P *) int x;
+endinterface
+class C #(int W = 1); localparam P = W; static virtual vi #(W) h; endclass
+)";
+    for (auto first : {"C #(1) c;", "virtual vi #(1) c;", "(* a = C#(1)::P *) int c;"}) {
+        auto codes = k5203Errors(decls + "module t; " + first + " endmodule");
+        CHECK(!codes.empty());
+        CHECK(std::ranges::all_of(codes, [](auto code) {
+            return code == diag::RecursiveVirtualInterface;
+        }));
+    }
+}
+
+TEST_CASE("SVMake K-5203: finite trees of virtual interface types are visited to the end") {
+    // Only the last leaf of the tree, eleven deep, is illegal.
+    auto tree = [](int bad) {
+        return fmt::format(R"(
+interface vi #(int W = 1); logic q[W == {} ? 0 : 1];
+    class K; virtual vi #(W < 1024 ? 2*W : W) a; virtual vi #(W < 1024 ? 2*W+1 : W) b; endclass
+endinterface
+class g #(int W = 1); static virtual vi #(W) h; endclass
+module t; g #(1) c; endmodule
+)",
+                           bad);
+    };
+    const std::vector<DiagCode> none, one = {diag::ValueMustBePositive};
+    CHECK(k5203Errors(tree(0)) == none);
+    CHECK(k5203Errors(tree(1024)) == one);
+    CHECK(k5203Errors(tree(1500)) == one);
+    CHECK(k5203Errors(tree(2047)) == one);
+
+    // The same through attributes, 30 deep.
+    const std::string attrs = R"(
+typedef class C;
+interface vi #(int W = 1); (* a = C#(W < 30 ? W + 1 : W)::P *) int x; endinterface
+class C #(int W = 1); localparam P = W; logic q[W == 30 ? 0 : 1]; static virtual vi #(W) h; endclass
+module t; C #(2) c; endmodule
+)";
+    CHECK(k5203Errors(attrs) == one);
+}
+
+TEST_CASE("SVMake K-5203: finite but far too many virtual interface types are an error") {
+    CompilationOptions options;
+    options.maxInstanceDepth = 32;
+    auto run = [&](int last) {
+        Compilation compilation(options);
+        compilation.addSyntaxTree(SyntaxTree::fromText(fmt::format(R"(
+interface vi #(int W = 1);
+    class K; virtual vi #(W < {0} ? 2*W : W) a; virtual vi #(W < {0} ? 2*W+1 : W) b; endclass
+endinterface
+class g #(int W = 1); static virtual vi #(W) h; endclass
+module t; g #(1) c; endmodule
+)",
+                                                                   last)));
+        std::vector<DiagCode> codes;
+        for (auto& diag : compilation.getAllDiagnostics()) {
+            if (diag.isError())
+                codes.push_back(diag.code);
+        }
+        return codes;
+    };
+    // 32 * 128 = 4096 is the limit for what a type brings in; 4095 and 8191 types.
+    CHECK(run(2048).empty());
+    CHECK(run(4096) == std::vector<DiagCode>{diag::TooManyVirtualInterfaces});
+}
+
+TEST_CASE("SVMake K-5203: what leaves the interface is no error in a type that is named late") {
+    auto codes = [](const std::string& text) {
+        Compilation compilation;
+        compilation.addSyntaxTree(SyntaxTree::fromText(text));
+        std::vector<DiagCode> result;
+        for (auto& diag : compilation.getAllDiagnostics()) {
+            if (diag.code == diag::VirtualIfaceHierRef || diag.code == diag::VirtualIfaceIfacePort ||
+                diag.isError()) {
+                result.push_back(diag.code);
+            }
+        }
+        return result;
+    };
+    const std::string cls = "class g #(int N = 16); static virtual vi #(N) h; endclass\n";
+    const std::vector<DiagCode> none, hier = {diag::VirtualIfaceHierRef},
+                                      port = {diag::VirtualIfaceIfacePort};
+
+    // An upward name, $root, and one that is only bound in a method.
+    for (auto body : {"always_comb d = t.k + N;", "always_comb d = $root.t.k + N;",
+                      "function int up(); return t.k; endfunction"}) {
+        const std::string text = fmt::format(
+            "interface vi #(int N = 16); logic [N-1:0] d; {} endinterface\n{}", body, cls);
+        CHECK(codes(text + "module t; int k; g #(3) c; endmodule") == none);
+        CHECK(codes(text + "module t; int k; g #(5) c; vi #(5) i(); endmodule") == none);
+        // Where a module names the type, whoever else does, nothing has changed.
+        auto named = codes(text + "module t; int k; g #(3) c; virtual vi #(3) v; endmodule");
+        CHECK(!named.empty());
+        CHECK(std::ranges::all_of(named, [&](auto code) { return code == hier[0]; }));
+    }
+
+    const std::string text = "interface other; logic q; endinterface\n"
+                             "interface vi #(int N = 16) (other o); logic [N-1:0] d; assign d = o.q; endinterface\n" +
+                             cls;
+    CHECK(codes(text + "module t; g #(3) c; endmodule") == none);
+    CHECK(codes(text + "module t; g #(3) c; virtual vi #(3) v; endmodule") == port);
+
+    // Another illegal declaration still is an error there.
+    CHECK(codes("interface vi #(int N = 16); logic d[N - 3]; always_comb d[0] = t.k; endinterface\n" + cls +
+                "module t; int k; g #(3) c; endmodule") ==
+          std::vector<DiagCode>{diag::ValueMustBePositive});
 }
