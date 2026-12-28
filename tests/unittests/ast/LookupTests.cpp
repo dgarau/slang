@@ -3,12 +3,14 @@
 
 #include "Test.h"
 
+#include "slang/ast/ASTVisitor.h"
 #include "slang/ast/Compilation.h"
 #include "slang/ast/EvalContext.h"
 #include "slang/ast/Lookup.h"
 #include "slang/ast/expressions/AssignmentExpressions.h"
 #include "slang/ast/expressions/MiscExpressions.h"
 #include "slang/ast/statements/MiscStatements.h"
+#include "slang/ast/symbols/ClassSymbols.h"
 #include "slang/ast/symbols/BlockSymbols.h"
 #include "slang/ast/symbols/CompilationUnitSymbols.h"
 #include "slang/ast/symbols/InstanceSymbols.h"
@@ -4634,8 +4636,8 @@ endmodule
 
 TEST_CASE("SVMake K-5185: a forward declaration further down doesn't make the type above incomplete") {
     for (bool inherited : {false, true}) {
-        auto types = "class k; typedef bit [6:0] q; endclass\n"s;
-        auto text = "interface class J; endclass\ntypedef J I;\n"s + (inherited ? "" : types) + "class base;\n" +
+        auto types = "typedef J I;\nclass k; typedef bit [6:0] q; endclass\n"s;
+        auto text = "interface class J; endclass\n"s + (inherited ? "" : types) + "class base;\n" +
                     (inherited ? types : "") + R"(endclass
 class c extends base;
     class n implements I; endclass
@@ -4689,15 +4691,21 @@ TEST_CASE("SVMake K-5185: where a type can be meant, a value further down doesn'
                         "\nendclass\nmodule top;\n    localparam int A = c::f();\nendmodule\n";
             INFO(text);
             auto tree = SyntaxTree::fromText(std::string_view(text));
-            Compilation compilation;
-            compilation.addSyntaxTree(tree);
+            for (bool anyOrder : {false, true}) {
+                CompilationOptions options;
+                if (anyOrder)
+                    options.flags |= CompilationFlags::AllowUseBeforeDeclare;
+                INFO(anyOrder);
+                Compilation compilation(options);
+                compilation.addSyntaxTree(tree);
 
-            auto& diags = compilation.getAllDiagnostics();
-            CHECK(diags.empty() == (c.expected == 7));
-            for (auto& diag : diags)
-                CHECK(diag.code == diag::LaterClassMember);
-            auto& param = compilation.getRoot().lookupName<ParameterSymbol>("top.A");
-            CHECK(param.getValue().integer() == c.expected);
+                auto& diags = compilation.getAllDiagnostics();
+                CHECK(diags.empty() == (anyOrder || c.expected == 7));
+                for (auto& diag : diags)
+                    CHECK(diag.code == diag::LaterClassMember);
+                auto& param = compilation.getRoot().lookupName<ParameterSymbol>("top.A");
+                CHECK(param.getValue().integer() == c.expected);
+            }
         }
     }
 }
@@ -4795,14 +4803,282 @@ TEST_CASE("SVMake K-5185: the constants of an enumeration come from the same pla
                     "\nendclass\nmodule top;\n    localparam int A = c::f();\nendmodule\n";
         INFO(text);
         auto tree = SyntaxTree::fromText(std::string_view(text));
-        Compilation compilation;
-        compilation.addSyntaxTree(tree);
+        for (bool anyOrder : {false, true}) {
+            CompilationOptions options;
+            if (anyOrder)
+                options.flags |= CompilationFlags::AllowUseBeforeDeclare;
+            INFO(anyOrder);
+            Compilation compilation(options);
+            compilation.addSyntaxTree(tree);
 
-        auto& diags = compilation.getAllDiagnostics();
-        CHECK(diags.size() == (c.expected == 3 ? 1 : 0));
-        for (auto& diag : diags)
-            CHECK(diag.code == diag::LaterClassMember);
+            auto& diags = compilation.getAllDiagnostics();
+            CHECK(diags.size() == (c.expected == 3 && !anyOrder ? 1 : 0));
+            for (auto& diag : diags)
+                CHECK(diag.code == diag::LaterClassMember);
+            auto& param = compilation.getRoot().lookupName<ParameterSymbol>("top.A");
+            CHECK(param.getValue().integer() == c.expected);
+        }
+    }
+}
+
+TEST_CASE("SVMake K-4410: allowing use before declaration doesn't change what a name means") {
+    struct Case {
+        const char* above;
+        const char* base;
+        const char* items;
+        int expected;
+    };
+    const auto w = "localparam int W = 7;";
+    const auto five = "localparam int W = 5;";
+    const auto tt = "typedef bit [6:0] tt;";
+    const auto k = "class k; localparam int V = 7; endclass";
+    const Case cases[] = {
+        // In the class body: what is inherited, then what is outside.
+        {w, "", "localparam int A = W; localparam int W = 3;", 7},
+        {w, five, "localparam int A = W; localparam int W = 3;", 5},
+        {"", five, "localparam int A = W; localparam int W = 3;", 5},
+        {w, five, "static bit [W-1:0] v; localparam int A = $bits(v); localparam int W = 3;", 5},
+        {w, five, "localparam int A = W; static function automatic int W(); return 3; endfunction",
+         5},
+        {w, "",
+         "class n; localparam int A = W; endclass localparam int A = n::A; localparam int W = 3;",
+         7},
+        {tt, "", "localparam int A = $bits(tt); typedef bit [2:0] tt;", 7},
+        {tt, "", "localparam int A = $bits(tt); localparam bit [2:0] tt = 1;", 7},
+        {k, "", "localparam int A = k::V; class k; localparam int V = 3; endclass", 7},
+        {k, "", "localparam int A = k::V; typedef class k; class k; localparam int V = 3; endclass",
+         7},
+        {"", k, "localparam int A = k::V; typedef class k; class k; localparam int V = 3; endclass",
+         7},
+        {"package k; localparam int V = 7; endpackage", "",
+         "localparam int A = k::V; class k; localparam int V = 3; endclass", 7},
+        // In a method body: types from above, values from below.
+        {tt, "",
+         "static function int f(); return $bits(tt); endfunction localparam int A = f(); "
+         "typedef bit [2:0] tt;",
+         7},
+        {"", k,
+         "static function int f(); return k::V; endfunction localparam int A = f(); "
+         "class k; localparam int V = 3; endclass",
+         7},
+        {w, five,
+         "static function int f(); return W; endfunction localparam int W = 3; "
+         "localparam int A = f();",
+         3},
+        // Nothing above can be meant, so the later one is an answer and not an error.
+        {"", "", "localparam int A = W; localparam int W = 3;", 3},
+        {"", "", "localparam int A = $bits(tt); typedef bit [2:0] tt;", 3},
+        {"", "", "localparam int A = k::V; class k; localparam int V = 3; endclass", 3},
+        {"", "", "localparam int A = k::V; typedef class k; class k; localparam int V = 3; endclass",
+         3},
+        {"typedef bit [6:0] W;", "", "localparam int A = W; localparam int W = 3;", 3},
+        {"", "typedef bit [6:0] W;", "localparam int A = W; localparam int W = 3;", 3},
+        {"", "local static const int W = 5;", "localparam int A = W; localparam int W = 3;", 3},
+        // A call sees all of the class anyway.
+        {"function automatic int g(int i); return 7; endfunction", "",
+         "localparam int A = g(1); static function automatic int g(int i); return 3; endfunction",
+         3},
+    };
+
+    for (auto& c : cases) {
+        auto text = c.above + "\nclass base; "s + c.base + " endclass\nclass c extends base;\n    " +
+                    c.items +
+                    "\nendclass\nmodule top;\n    localparam int A = c::A;\nendmodule\n";
+        INFO(text);
+        CompilationOptions options;
+        options.flags |= CompilationFlags::AllowUseBeforeDeclare;
+        auto tree = SyntaxTree::fromText(std::string_view(text));
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+        CHECK(report(compilation.getAllDiagnostics()) == "");
         auto& param = compilation.getRoot().lookupName<ParameterSymbol>("top.A");
         CHECK(param.getValue().integer() == c.expected);
     }
+}
+
+TEST_CASE("SVMake K-4410: what a class inherits is seen before a later member of the same name") {
+    auto tree = SyntaxTree::fromText(R"(
+localparam int W = 7;
+typedef bit [6:0] tt;
+typedef bit [6:0] L;
+typedef enum { E = 7 } outer_t;
+
+class top_base #(int P = 1);
+    localparam int W = P;
+    typedef bit [P-1:0] tt;
+    typedef enum { E = 5 } base_t;
+    local typedef bit [4:0] L;
+    localparam int only = P;
+endclass
+class base extends top_base #(5); endclass
+
+class c extends base;
+    static bit [W-1:0] dim;
+    static bit [only-1:0] dimOnly;
+    static tt typ;
+    static bit [E-1:0] enumeration;
+    static L hiddenByLocal;
+    localparam int init = W;
+    static function automatic int arg(tt a = '1); return $bits(a); endfunction
+    static function automatic int def(int a = W); return a; endfunction
+    class inner;
+        static function automatic int f(); return W; endfunction
+    endclass
+    localparam int W = 3;
+    typedef bit [2:0] tt;
+    typedef enum { E = 3 } own_t;
+    typedef bit [2:0] L;
+    localparam int only = 3;
+    static bit [W-1:0] after_;
+endclass
+
+// The own member is a copy of the inherited one, not of the outer one.
+class copy extends base;
+    localparam int W = W + 1;
+    typedef tt tt;
+endclass
+
+// The header is before the base class.
+class header #(int X = W) extends top_base #(W);
+    localparam int Y = X;
+    localparam int W = 3;
+endclass
+class own #(int W = W, type tt = tt) extends top_base #(W);
+    localparam int Y = W * 10 + $bits(tt);
+endclass
+
+module top;
+    localparam int A = $bits(c::dim);
+    localparam int B = $bits(c::dimOnly);
+    localparam int C = $bits(c::typ);
+    localparam int D = $bits(c::enumeration);
+    localparam int E = $bits(c::hiddenByLocal);
+    localparam int F = c::init;
+    localparam int G = c::arg();
+    localparam int H = c::def();
+    localparam int I = c::inner::f();
+    localparam int J = $bits(c::after_);
+    localparam int K = copy::W * 10 + $bits(copy::tt);
+    localparam int L = header#()::Y;
+    localparam int M = own#()::Y;
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    CHECK(report(compilation.getAllDiagnostics()) == "");
+
+    auto& root = compilation.getRoot();
+    for (auto [name, value] : std::initializer_list<std::pair<const char*, int>>{
+             {"A", 5}, {"B", 5}, {"C", 5}, {"D", 5}, {"E", 7}, {"F", 5}, {"G", 5}, {"H", 5},
+             {"I", 5}, {"J", 3}, {"K", 65}, {"L", 7}, {"M", 77}}) {
+        INFO(name);
+        CHECK(root.lookupName<ParameterSymbol>("top."s + name).getValue().integer() == value);
+    }
+}
+
+TEST_CASE("SVMake K-4410: a constraint sees the inherited member, a call the later method") {
+    auto tree = SyntaxTree::fromText(R"(
+int late = 7;
+class base;
+    int late = 5;
+    function int limit(); return 5; endfunction
+endclass
+class c extends base;
+    rand int r;
+    constraint k { r == late; }
+    int size = limit();
+    int late = 3;
+    function int limit(); return 3; endfunction
+endclass
+module top;
+    c o = new;
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    CHECK(report(compilation.getAllDiagnostics()) == "");
+
+    auto& type = compilation.getRoot().lookupName<VariableSymbol>("top.o").getType();
+    auto& cls = type.getCanonicalType().as<ClassType>();
+    size_t seen = 0;
+    auto visitor = makeVisitor([&](auto&, const NamedValueExpression& expr) {
+        if (expr.symbol.name == "late") {
+            seen++;
+            CHECK(expr.symbol.getParentScope()->asSymbol().name == "base");
+        }
+    });
+    cls.find("k")->as<ConstraintBlockSymbol>().getConstraints().visit(visitor);
+    CHECK(seen == 1);
+
+    auto init = cls.find("size")->as<ClassPropertySymbol>().getInitializer();
+    REQUIRE(init);
+    auto method = std::get<0>(init->as<CallExpression>().subroutine);
+    CHECK(method->getParentScope()->asSymbol().name == "c");
+}
+
+TEST_CASE("SVMake K-4410: a method that is overridden further down is not taken") {
+    auto tree = SyntaxTree::fromText(R"(
+class base;
+    static function int limit(); return 5; endfunction
+endclass
+class c extends base;
+    localparam int size = limit;
+    static function int limit(); return 3; endfunction
+endclass
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    CHECK(report(compilation.getAllDiagnostics()) == "");
+
+    auto cls = compilation.getRoot().compilationUnits[0]->find("c");
+    REQUIRE(cls);
+    CHECK(cls->as<ClassType>().find("size")->as<ParameterSymbol>().getValue().integer() == 3);
+}
+
+TEST_CASE("SVMake K-4410: the arguments of the extends clause are outside of the class") {
+    auto tree = SyntaxTree::fromText(R"(
+localparam int W = 7;
+class base;
+    localparam int W = 5;
+    function new(int x); endfunction
+endclass
+class c extends base(W);
+    localparam int W = 3;
+endclass
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    CHECK(report(compilation.getAllDiagnostics()) == "");
+
+    auto cls = compilation.getRoot().compilationUnits[0]->find("c");
+    REQUIRE(cls);
+    auto call = cls->as<ClassType>().getBaseConstructorCall();
+    REQUIRE(call);
+    auto arg = call->as<CallExpression>().arguments()[0];
+    CHECK(arg->as<NamedValueExpression>().symbol.as<ParameterSymbol>().getValue().integer() == 7);
+}
+
+TEST_CASE("SVMake K-4410: an inherited value is taken over a method further down") {
+    auto tree = SyntaxTree::fromText(R"(
+class base;
+    localparam int n = 5;
+endclass
+class c extends base;
+    localparam int s = n;
+    static function int n(); return 3; endfunction
+endclass
+module top;
+    localparam int A = c::s;
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    CHECK(report(compilation.getAllDiagnostics()) == "");
+    CHECK(compilation.getRoot().lookupName<ParameterSymbol>("top.A").getValue().integer() == 5);
 }

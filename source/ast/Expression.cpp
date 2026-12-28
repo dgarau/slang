@@ -1111,8 +1111,8 @@ Expression& Expression::bindName(Compilation& comp, const NameSyntax& syntax,
     bitmask<LookupFlags> flags = LookupFlags::None;
     if (invocation && invocation->arguments)
         flags |= LookupFlags::AllowDeclaredAfter | LookupFlags::HasArguments;
-    if (comp.hasFlag(CompilationFlags::AllowUseBeforeDeclare))
-        flags |= LookupFlags::AllowDeclaredAfter;
+    else if (comp.hasFlag(CompilationFlags::AllowUseBeforeDeclare))
+        flags |= LookupFlags::AllowDeclaredAfter | LookupFlags::PreferDeclaredBefore;
 
     if (auto parent = syntax.parent) {
         if ((parent->kind == SyntaxKind::CastExpression &&

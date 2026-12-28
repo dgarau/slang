@@ -2339,12 +2339,18 @@ static bool namesEnum(const Symbol* type, const SyntaxNode& enumSyntax) {
 // Finds the member of a base class that a reference means when the class declares a member of
 // the same name only after it. The name map of the class has just the later one, but what is
 // inherited can be seen from the start of the class [8.13], and it hides what is outside.
-static const Symbol* findInherited(const Scope& scope, std::string_view name,
+//
+// The header of the class is written before its base class is known, so it doesn't count.
+static const Symbol* findInherited(const Scope& scope, const Symbol& member, std::string_view name,
                                    std::optional<SourceRange> sourceRange,
                                    bitmask<LookupFlags> flags, const Scope& originalScope,
                                    const SyntaxNode* originalSyntax) {
-    if (!getMethodOfBody(scope, originalScope, sourceRange, originalSyntax))
+    auto syntax = scope.asSymbol().getSyntax();
+    if (!syntax || !ClassDeclarationSyntax::isKind(syntax->kind) ||
+        !isBeforeInSource(scope, syntax->as<ClassDeclarationSyntax>().semi.location(), sourceRange,
+                          originalSyntax)) {
         return nullptr;
+    }
 
     auto base = scope.asSymbol().as<ClassType>().getBaseClass();
     if (!base || base->getCanonicalType().kind != SymbolKind::ClassType)
@@ -2355,7 +2361,27 @@ static const Symbol* findInherited(const Scope& scope, std::string_view name,
         !Lookup::isVisibleFrom(*found, originalScope)) {
         return nullptr;
     }
+
+    // Calls see all of the class [26.3], so a method that is overridden is never meant.
+    if (found->kind == SymbolKind::Subroutine && (member.kind == SymbolKind::Subroutine ||
+                                                  member.kind == SymbolKind::MethodPrototype)) {
+        return nullptr;
+    }
     return found;
+}
+
+static bitmask<LookupFlags> declaredBefore(bitmask<LookupFlags> flags) {
+    return flags & ~(LookupFlags::AllowDeclaredAfter | LookupFlags::PreferDeclaredBefore);
+}
+
+// Checks whether a declaration that comes before a reference can be what is meant, so that a
+// later class member isn't, although any order is allowed. A type is no answer where only a
+// value can stand: there the later member turns an error into a program.
+static bool isUsableBefore(const Symbol* symbol, bitmask<LookupFlags> flags) {
+    return symbol && (!isTypeName(*symbol) ||
+                      flags.has(LookupFlags::Type | LookupFlags::AllowType |
+                                LookupFlags::TypeOrConstant | LookupFlags::ScopePrefix |
+                                LookupFlags::GenericClass | LookupFlags::TypeReference));
 }
 
 // Decides about a class member that is declared after the reference to it, where the normal
@@ -2376,6 +2402,9 @@ bool Lookup::takeLaterClassMember(const Scope& scope, const Symbol& member, std:
     auto method = getMethodOfBody(scope, originalScope, sourceRange, originalSyntax);
     if (!method || isTypeName(unwrapMember(member)) || !isPossibleTarget(scope, member, flags))
         return false;
+
+    const bool anyOrder = flags.has(LookupFlags::AllowDeclaredAfter);
+    flags = declaredBefore(flags);
 
     // See what would be found without the member. Only look, since this must not import a
     // name that the design doesn't refer to.
@@ -2436,7 +2465,8 @@ bool Lookup::takeLaterClassMember(const Scope& scope, const Symbol& member, std:
         return true;
     }
 
-    if (sourceRange && !flags.has(LookupFlags::Peek)) {
+    // Whoever allows any order doesn't want to hear about it.
+    if (sourceRange && !flags.has(LookupFlags::Peek) && !anyOrder) {
         comp.noteLaterClassMember(*method, member, hidden);
 
         auto& diag = result.addDiag(originalScope, diag::LaterClassMember, *sourceRange);
@@ -2475,6 +2505,7 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
         // scope, so the location doesn't matter for them.
         symbol = it->second;
 
+        const ForwardingTypedefSymbol* forward = nullptr;
         bool locationGood = LookupLocation::before(*symbol) < location;
         if (sourceOrdered && locationGood && symbol->kind != SymbolKind::TransparentMember)
             locationGood = isBeforeInSource(scope, symbol->location, sourceRange, originalSyntax);
@@ -2483,7 +2514,6 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
             // A type alias can have forward definitions, so check those locations as well.
             // The forward decls form a linked list that are always ordered by location,
             // so we only need to check the first one.
-            const ForwardingTypedefSymbol* forward = nullptr;
             switch (symbol->kind) {
                 case SymbolKind::TypeAlias:
                     forward = symbol->as<TypeAliasType>().getFirstForwardDecl();
@@ -2583,11 +2613,8 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
                     break;
             }
 
-            if (forward) {
+            if (forward)
                 locationGood = LookupLocation::before(*forward) < location;
-                if (locationGood || flags.has(LookupFlags::AllowDeclaredAfter))
-                    result.flags |= LookupResultFlags::FromForwardTypedef;
-            }
         }
         else if (symbol->kind == SymbolKind::TransparentMember && originalSyntax) {
             // Enum values are special in that we can't always get a precise ordering
@@ -2619,18 +2646,43 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
             }
         }
 
-        if (!locationGood && !flags.has(LookupFlags::AllowDeclaredAfter) &&
-            scope.asSymbol().kind == SymbolKind::ClassType) {
+        // Allowing any order can only give an answer where there was none. It doesn't change
+        // which of two declarations a name means.
+        const bool anyOrder = flags.has(LookupFlags::AllowDeclaredAfter);
+        if (!locationGood && scope.asSymbol().kind == SymbolKind::ClassType &&
+            (!anyOrder || flags.has(LookupFlags::PreferDeclaredBefore))) {
             locationGood = takeLaterClassMember(scope, *symbol, name, location, sourceRange, flags,
                                                 result, originalScope, originalSyntax);
             if (!locationGood) {
-                if (auto inherited = findInherited(scope, name, sourceRange, flags, originalScope,
-                                                   originalSyntax)) {
+                const auto before = declaredBefore(flags);
+                auto inherited = findInherited(scope, *symbol, name, sourceRange, before,
+                                               originalScope, originalSyntax);
+                if (inherited && (!anyOrder || isUsableBefore(inherited, flags))) {
                     symbol = inherited;
                     locationGood = true;
+                    forward = nullptr;
+                }
+                else if (anyOrder && flags.has(LookupFlags::ScopePrefix) &&
+                         scope.getCompilation().getPackage(name)) {
+                    // A package is in no scope, so it's found when the search has ended.
+                    flags = before;
+                }
+                else if (anyOrder && !inherited) {
+                    LookupLocation parent = LookupLocation::after(scope.asSymbol());
+                    if (parent.getScope()) {
+                        LookupResult outer;
+                        unqualifiedImpl(*parent.getScope(), name, parent, sourceRange,
+                                        before | LookupFlags::Peek, {}, outer, originalScope,
+                                        originalSyntax);
+                        if (isUsableBefore(outer.found, flags))
+                            flags = before;
+                    }
                 }
             }
         }
+
+        if (forward && (locationGood || flags.has(LookupFlags::AllowDeclaredAfter)))
+            result.flags |= LookupResultFlags::FromForwardTypedef;
 
         if (locationGood || flags.has(LookupFlags::AllowDeclaredAfter)) {
             // Unwrap the symbol if it's hidden behind an import or hoisted enum member.

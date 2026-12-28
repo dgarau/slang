@@ -117,10 +117,14 @@ enum class SLANG_EXPORT LookupFlags {
     /// The name can be a type as well as a value, as in `$bits(foo)`.
     AllowType = 1 << 22,
 
+    /// Goes with AllowDeclaredAfter: a class member that is declared after the reference is
+    /// the answer only if there would be none without that flag.
+    PreferDeclaredBefore = 1 << 23,
+
     /// Treat this lookup as hierarchical even if it's a simple name.
     ForceHierarchical = AllowDeclaredAfter | NoUndeclaredErrorIfUninstantiated
 };
-SLANG_BITMASK(LookupFlags, AllowType)
+SLANG_BITMASK(LookupFlags, PreferDeclaredBefore)
 
 /// Flags that indicate additional details about the result of a lookup operation.
 enum class SLANG_EXPORT LookupResultFlags : uint8_t {
