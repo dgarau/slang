@@ -10,6 +10,7 @@
 #include "ElabVisitors.h"
 #include "builtins/Builtins.h"
 #include <fmt/format.h>
+#include <functional>
 #include <mutex>
 
 #include "slang/ast/ScriptSession.h"
@@ -2241,6 +2242,15 @@ const InstanceSymbol& Compilation::getOrAddVirtualIface(const InstanceSymbol& sy
     if (inserted)
         virtualIfaceInstances.push_back(it->second);
 
+    auto noteNamer = [&](const InstanceSymbol& result) {
+        auto scope = symbol.getParentScope();
+        if (isFrozen() || !scope || scope->isUninstantiated())
+            return;
+        auto& namers = virtualIfaceNamers[&result];
+        if (namers.empty() || namers.back() != scope)
+            namers.push_back(scope);
+    };
+
     if (vifTracking) {
         // One body for each configuration, and the first one stands for the type.
         auto& bodies = vifTracking->bodies[it->second];
@@ -2251,6 +2261,7 @@ const InstanceSymbol& Compilation::getOrAddVirtualIface(const InstanceSymbol& sy
                                   std::ranges::equal(rc->liblist, other->liblist) &&
                                   rc->instanceNode == other->instanceNode
                             : rc == other) {
+                noteNamer(*body);
                 return *body;
             }
         }
@@ -2258,10 +2269,55 @@ const InstanceSymbol& Compilation::getOrAddVirtualIface(const InstanceSymbol& sy
         vifTracking->firstBody.emplace(&symbol, it->second);
         if (!inserted)
             virtualIfaceInstances.push_back(&symbol);
+        noteNamer(symbol);
         return symbol;
     }
 
+    noteNamer(*it->second);
     return *it->second;
+}
+
+bool Compilation::isVirtualIfaceNamedInDesign(const InstanceSymbol& symbol) const {
+    SmallSet<const Symbol*, 8> seen;
+    std::function<bool(const InstanceSymbol&)> isNamed;
+
+    // Only specializations need a closer look; whether a package is part of the design isn't
+    // known here, and it is checked in any case.
+    std::function<bool(const Symbol&)> isLive = [&](const Symbol& asker) {
+        if (asker.kind != SymbolKind::ClassType)
+            return true;
+        return seen.insert(&asker).second && asker.as<ClassType>().isRequestedBy(isLive);
+    };
+
+    auto isScopeLive = [&](const Scope& scope) {
+        for (const Scope* s = &scope; s;) {
+            auto& sym = s->asSymbol();
+            if (sym.kind == SymbolKind::ClassType && sym.as<ClassType>().genericClass) {
+                auto& type = sym.as<ClassType>();
+                return !type.isUninstantiated && isLive(type.listedAs ? *type.listedAs : type);
+            }
+            if (sym.kind == SymbolKind::GenerateBlock &&
+                sym.as<GenerateBlockSymbol>().isUninstantiated) {
+                return false;
+            }
+            if (sym.kind == SymbolKind::InstanceBody) {
+                auto& body = sym.as<InstanceBodySymbol>();
+                if (body.flags.has(InstanceFlags::Uninstantiated))
+                    return false;
+                if (body.flags.has(InstanceFlags::Virtual))
+                    return body.parentInstance && isNamed(*body.parentInstance);
+            }
+            s = sym.getHierarchicalParent();
+        }
+        return true;
+    };
+
+    isNamed = [&](const InstanceSymbol& inst) {
+        auto it = virtualIfaceNamers.find(&inst);
+        return it != virtualIfaceNamers.end() && seen.insert(&inst).second &&
+               std::ranges::any_of(it->second, [&](auto scope) { return isScopeLive(*scope); });
+    };
+    return isNamed(symbol);
 }
 
 Compilation::VirtualIfaceClasses& Compilation::getVirtualIfaceClasses(

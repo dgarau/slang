@@ -1066,6 +1066,20 @@ static const InstanceBodySymbol* getVirtualIfaceBody(const Scope& scope) {
     return nullptr;
 }
 
+uint32_t ClassType::getVirtualIfaceDepth(const Scope& scope) {
+    for (const Scope* s = &scope; s;) {
+        auto& sym = s->asSymbol();
+        if (sym.kind == SymbolKind::InstanceBody) {
+            auto inst = sym.as<InstanceBodySymbol>().parentInstance;
+            return inst ? inst->instanceDepth + 1 : 0;
+        }
+        if (sym.kind == SymbolKind::ClassType && sym.as<ClassType>().genericClass)
+            return sym.as<ClassType>().virtualIfaceDepth;
+        s = sym.getHierarchicalParent();
+    }
+    return 0;
+}
+
 static void findClasses(const Type& named, SmallSet<const Type*, 8>& seen,
                         SmallVectorBase<const ClassType*>& results) {
     auto& type = named.getCanonicalType();
@@ -1403,6 +1417,7 @@ const Type* GenericClassDefSymbol::getSpecializationImpl(
     classType->genericClass = this;
     classType->specializationDepth = specChainDepth;
     classType->specializationRequester = requester;
+    classType->virtualIfaceDepth = ClassType::getVirtualIfaceDepth(*context.scope);
     classType->isUninstantiated = forceInvalidParams || context.scope->isUninstantiated();
     classType->setParent(*scope, getIndex());
 

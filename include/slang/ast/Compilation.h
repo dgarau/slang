@@ -912,6 +912,12 @@ public:
     /// or if it matches an already existing instance returns that one instead.
     const InstanceSymbol& getOrAddVirtualIface(const InstanceSymbol& instance);
 
+    /// Notes that virtual interface types of the given interface nest deeper than the max instance
+    /// depth, which has been reported; no more deep ones are visited (SVMake K-5203).
+    void noteEndlessVirtualIface(const DefinitionSymbol& definition) {
+        endlessVirtualIfaces.emplace(&definition);
+    }
+
     /// Notes that the hierarchy above (and including) the given symbol doesn't end: every
     /// definition that occurs in it more than once is not instantiated beneath itself
     /// from here on, so that whoever walks the tree afterwards finds it finite. "Doesn't end"
@@ -1478,6 +1484,16 @@ private:
     flat_hash_map<InstanceCacheKey, const InstanceSymbol*> undesignedVirtualIfaceCache;
 
     std::vector<const InstanceSymbol*> virtualIfaceInstances;
+
+    // See noteEndlessVirtualIface.
+    flat_hash_set<const DefinitionSymbol*> endlessVirtualIfaces;
+
+    // SVMake K-5203: the scopes that named each of these, apart from uninstantiated ones.
+    flat_hash_map<const InstanceSymbol*, std::vector<const Scope*>> virtualIfaceNamers;
+
+    // Whether the design names the type that the given virtual interface instance was made for,
+    // rather than only code that isn't part of it (SVMake K-5203).
+    bool isVirtualIfaceNamedInDesign(const InstanceSymbol& symbol) const;
 
     // SVMake K-4835: for the body of a virtual interface type, the class specializations that it
     // names and the scopes that got hold of one of its classes. Each of those asks for each of these,
