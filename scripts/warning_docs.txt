@@ -2692,7 +2692,7 @@ endmodule
 ```
 
 -Wlater-class-member
-The body of a class method uses a name that its class declares further down, and that is declared
+The body of a class method uses a value that its class declares further down, and whose name is declared
 above the method as well: in a base class, or outside of the class. The member of the class is
 taken, as it is for a method whose body is written outside of the class. Other tools differ here,
 and the LRM can be read either way.

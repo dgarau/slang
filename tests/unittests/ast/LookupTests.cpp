@@ -4111,9 +4111,9 @@ endmodule
     Compilation compilation;
     compilation.addSyntaxTree(tree);
 
-    // One warning for each, except for the calls of a method that hides a function or nothing.
+    // One warning for each value, except for the calls of a method that hides a function or nothing.
     auto& diags = compilation.getAllDiagnostics();
-    CHECK(diags.size() == 7);
+    CHECK(diags.size() == 4);
     for (auto& diag : diags) {
         CHECK(diag.code == diag::LaterClassMember);
         CHECK(diag.notes.size() == 2);
@@ -4122,8 +4122,10 @@ endmodule
     auto& root = compilation.getRoot();
     for (auto name : {"A", "B", "C", "D", "F", "G", "H", "J", "K"}) {
         INFO(name);
+        // C, F and G name a type or a class, which has to be declared before its use [26.3].
+        const bool isType = "CFG"sv.find(name) != std::string_view::npos;
         auto& param = root.lookupName<ParameterSymbol>("top."s + name);
-        CHECK(param.getValue().integer() == 3);
+        CHECK(param.getValue().integer() == (isType ? 7 : 3));
     }
 }
 
@@ -4481,11 +4483,326 @@ endmodule
     size_t warned = 0;
     for (auto& diag : diags)
         warned += diag.code == diag::LaterClassMember;
-    CHECK(warned == 6);
+    CHECK(warned == 2);
     CHECK(diags.size() == warned);
 
+    // A, B, D and G name a type, so the declaration above is taken.
     auto& root = compilation.getRoot();
-    CHECK(root.lookupName<ParameterSymbol>("top.A").getValue().integer() == 3);
-    for (auto path : {"top.B", "top.C", "top.D", "top.E", "top.F", "top.G"})
+    CHECK(root.lookupName<ParameterSymbol>("top.A").getValue().integer() == 7);
+    CHECK(root.lookupName<ParameterSymbol>("top.B").getValue().integer() == 127);
+    CHECK(root.lookupName<ParameterSymbol>("top.D").getValue().integer() == 127);
+    CHECK(root.lookupName<ParameterSymbol>("top.G").getValue().integer() == 1);
+    for (auto path : {"top.C", "top.E", "top.F"})
         CHECK(root.lookupName<ParameterSymbol>(path).getValue().integer() == 7);
+}
+
+TEST_CASE("SVMake K-5185: a method body doesn't take a type that its class declares further down") {
+    struct Case {
+        const char* body;
+        const char* member;
+    };
+    // These have the value 7 with the type that is declared above.
+    const Case constants[] = {
+        {"tt x; return $bits(x);", "typedef bit [2:0] tt;"},
+        {"tt x; return $bits(x);", "typedef enum bit [2:0] { E0 } tt;"},
+        {"tt x; return $bits(x);", "typedef struct packed { bit [2:0] v; } tt;"},
+        {"tt x; return $bits(x);", "typedef tt; typedef bit [2:0] tt;"},
+        {"tt x; return $bits(x);", "class tt; endclass"},
+        {"tt x; return $bits(x);", "class tt #(int W = 1); endclass"},
+        {"return $bits(tt);", "typedef bit [2:0] tt;"},
+        {"return $bits(type(tt));", "typedef bit [2:0] tt;"},
+        {"return $clog2(tt'(8'd255) + 1);", "typedef bit [2:0] tt;"},
+        {"typedef tt other; other x; return $bits(x);", "typedef bit [2:0] tt;"},
+        {"begin tt x; return $bits(x); end", "typedef bit [2:0] tt;"},
+        {"st x; return $bits(x.v);", "typedef struct packed { bit [2:0] v; } st;"},
+        {"en x; x = x.first(); return x;", "typedef enum { E1 = 1 } en;"},
+        {"return cl::P;", "class cl; localparam int P = 3; endclass"},
+        {"return cl::P;", "class other; localparam int P = 3; endclass typedef other cl;"},
+        {"return cl::P;", "typedef cl; class cl; localparam int P = 3; endclass"},
+        {"cl::q x; return $bits(x);", "class cl; typedef bit [2:0] q; endclass"},
+        {"return par#(bit [6:0])::B;",
+         "class par #(type T = int); localparam int B = 3; endclass"},
+    };
+
+    // These are errors with the class that is declared further down.
+    const Case objects[] = {
+        {"cl x = new; return x.v;", "class cl; endclass"},
+        {"cl x = new; return x.v;", "typedef cl; class cl; endclass"},
+        {"cl x; x = cl::new; return x.v;", "class cl; endclass"},
+        {"cl q[$]; return q[0].v;", "class cl; endclass"},
+        {"par #(bit) x = new; return x.size();", "class par #(type T = int); endclass"},
+        {"par #(cl) x = new; return x.t.v;", "class cl; endclass"},
+        {"static cl x = new; return x.v;", "class cl; endclass"},
+    };
+
+    const auto types = R"(
+    typedef bit [6:0] tt;
+    typedef struct packed { bit [6:0] v; } st;
+    typedef enum { E7 = 7 } en;
+    class cl;
+        int v = 7;
+        localparam int P = 7;
+        typedef bit [6:0] q;
+        static function int get(); return 7; endfunction
+    endclass
+    class par #(type T = int);
+        localparam int B = $bits(T);
+        T t;
+        function int size(); return 7; endfunction
+    endclass
+)"s;
+    const auto decoys = R"(
+    typedef bit tt;
+    typedef bit st;
+    typedef bit en;
+    typedef bit cl;
+    typedef bit par;
+)"s;
+
+    auto check = [&](const Case& c, bool isConstant, bool inherited) {
+        auto text = inherited ? decoys + "class top_base;\n" + types +
+                                    "endclass\nclass base extends top_base; endclass\n"
+                              : types + "class base; endclass\n";
+        text += "class env extends base;\n    static function automatic int f(); "s + c.body +
+                " endfunction\n    " + c.member + "\nendclass\nmodule top;\n    " +
+                (isConstant ? "localparam int A = env::f();" : "int a = env::f();") +
+                "\nendmodule\n";
+        INFO(c.body << " | " << c.member << " | " << inherited);
+
+        auto tree = SyntaxTree::fromText(std::string_view(text));
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+        CHECK(report(compilation.getAllDiagnostics()) == "");
+        if (isConstant) {
+            auto& param = compilation.getRoot().lookupName<ParameterSymbol>("top.A");
+            CHECK(param.getValue().integer() == 7);
+        }
+    };
+
+    for (bool inherited : {false, true}) {
+        for (auto& c : constants)
+            check(c, true, inherited);
+        for (auto& c : objects)
+            check(c, false, inherited);
+    }
+}
+
+TEST_CASE("SVMake K-5185: a type that is only declared further down is still an error") {
+    const std::pair<const char*, DiagCode> cases[] = {
+        {"tt x; return $bits(x);", diag::UsedBeforeDeclared},
+        {"return tt'(1);", diag::UndeclaredIdentifier},
+        {"return cl::P;", diag::UnknownClassOrPackage},
+    };
+    for (auto [body, code] : cases) {
+        auto text = "class c;\n    static function automatic int f(); "s + body + R"( endfunction
+    typedef bit [2:0] tt;
+    class cl; localparam int P = 3; endclass
+endclass
+)";
+        INFO(body);
+        auto tree = SyntaxTree::fromText(std::string_view(text));
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+
+        auto& diags = compilation.getAllDiagnostics();
+        REQUIRE(diags.size() == 1);
+        CHECK(diags[0].code == code);
+    }
+}
+
+TEST_CASE("SVMake K-5185: a base class member that can't be meant is passed over as well") {
+    for (auto member : {"int tt;", "tt tt;", "local typedef bit [4:0] tt;"}) {
+        auto text = "typedef bit [6:0] tt;\nclass base;\n    "s + member + R"(
+endclass
+class c extends base;
+    static function automatic int f(); tt x; return $bits(x); endfunction
+    typedef bit [2:0] tt;
+endclass
+module top;
+    localparam int A = c::f();
+endmodule
+)";
+        INFO(member);
+        auto tree = SyntaxTree::fromText(std::string_view(text));
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+        CHECK(report(compilation.getAllDiagnostics()) == "");
+        auto& param = compilation.getRoot().lookupName<ParameterSymbol>("top.A");
+        CHECK(param.getValue().integer() == 7);
+    }
+}
+
+TEST_CASE("SVMake K-5185: a forward declaration further down doesn't make the type above incomplete") {
+    for (bool inherited : {false, true}) {
+        auto types = "class k; typedef bit [6:0] q; endclass\n"s;
+        auto text = "interface class J; endclass\ntypedef J I;\n"s + (inherited ? "" : types) + "class base;\n" +
+                    (inherited ? types : "") + R"(endclass
+class c extends base;
+    class n implements I; endclass
+    static function automatic int f(); k::q x; return $bits(x); endfunction
+    typedef interface class I;
+    typedef class k;
+    typedef J I;
+    class k; typedef bit [2:0] q; endclass
+endclass
+module top;
+    localparam int A = c::f();
+endmodule
+)";
+        INFO(inherited);
+        auto tree = SyntaxTree::fromText(std::string_view(text));
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+        CHECK(report(compilation.getAllDiagnostics()) == "");
+        auto& param = compilation.getRoot().lookupName<ParameterSymbol>("top.A");
+        CHECK(param.getValue().integer() == 7);
+    }
+}
+
+TEST_CASE("SVMake K-5185: where a type can be meant, a value further down doesn't hide one") {
+    struct Case {
+        const char* body;
+        const char* member;
+        int expected;
+    };
+    const Case cases[] = {
+        {"return $bits(tt);", "static bit [2:0] tt;", 7},
+        {"return $bits(tt);", "bit [2:0] tt;", 7},
+        {"return $bits(tt);", "localparam bit [2:0] tt = 1;", 7},
+        {"return $bits(tt);", "typedef enum bit [2:0] { tt } e;", 7},
+        {"return $bits(type(tt));", "static bit [2:0] tt;", 7},
+        {"return $bits(tt'(1));", "localparam int tt = 3;", 7},
+        {"return type(tt) == type(bit [6:0]) ? 7 : 0;", "static bit [2:0] tt;", 7},
+        // Only a value can stand here, so the later one is taken (EXT-D43).
+        {"return tt;", "localparam int tt = 3;", 3},
+        {"int x; x = tt; return x;", "localparam int tt = 3;", 3},
+        {"return $bits(tt + 32'd0) / 32 + tt - 1;", "localparam int tt = 3;", 3},
+    };
+
+    for (bool inherited : {false, true}) {
+        for (auto& c : cases) {
+            const auto type = "typedef bit [6:0] tt;"s;
+            auto text = (inherited ? "typedef bit tt;" : type) + "\nclass base; " +
+                        (inherited ? type : "") +
+                        " endclass\nclass c extends base;\n    static function automatic int f(); " +
+                        c.body + " endfunction\n    " + c.member +
+                        "\nendclass\nmodule top;\n    localparam int A = c::f();\nendmodule\n";
+            INFO(text);
+            auto tree = SyntaxTree::fromText(std::string_view(text));
+            Compilation compilation;
+            compilation.addSyntaxTree(tree);
+
+            auto& diags = compilation.getAllDiagnostics();
+            CHECK(diags.empty() == (c.expected == 7));
+            for (auto& diag : diags)
+                CHECK(diag.code == diag::LaterClassMember);
+            auto& param = compilation.getRoot().lookupName<ParameterSymbol>("top.A");
+            CHECK(param.getValue().integer() == c.expected);
+        }
+    }
+}
+
+TEST_CASE("SVMake K-5185: looking for the name of an enumeration that is being resolved") {
+    // The function runs while the enumeration above, or the alias, is still in the works.
+    // Any answer without a crash or a report about something else will do.
+    for (auto above : {"typedef enum { A = c::f(), X } e0; typedef e0 st;",
+                       "typedef enum { A, X } e0; typedef enum { B = c::f() } e9; typedef e9 st;",
+                       "typedef enum { A, X } e0; typedef bit [c::f():0] foo; typedef foo st;"}) {
+        auto text = "module top;\n    "s + above + R"(
+    class c;
+        static function automatic int f(); return X; endfunction
+        typedef enum { A = 3, X } st;
+    endclass
+    st s;
+endmodule
+)";
+        INFO(text);
+        auto tree = SyntaxTree::fromText(std::string_view(text));
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+        CHECK_NOTHROW(compilation.getAllDiagnostics());
+    }
+}
+
+TEST_CASE("SVMake K-5185: a forward declaration above makes the later enumeration the one that is meant") {
+    auto tree = SyntaxTree::fromText(R"(
+typedef enum { A, X } st;
+class c;
+    typedef enum st;
+    static function automatic int f(); st s = X; return s; endfunction
+    typedef enum { A = 2, X } st;
+endclass
+module top;
+    localparam int V = c::f();
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    auto& diags = compilation.getAllDiagnostics();
+    REQUIRE(diags.size() == 1);
+    CHECK(diags[0].code == diag::LaterClassMember);
+    CHECK(compilation.getRoot().lookupName<ParameterSymbol>("top.V").getValue().integer() == 3);
+}
+
+TEST_CASE("SVMake K-5185: the constants of an enumeration come from the same place as its type") {
+    struct Case {
+        const char* above;
+        const char* base;
+        const char* body;
+        const char* member;
+        int expected;
+    };
+    const auto st = "typedef enum { A, X } st;";
+    const Case cases[] = {
+        {st, "", "st s = X; return s;", st, 1},
+        {st, "", "st s; s = s.first(); if (s == A) return 1; return 0;",
+         "typedef enum { A = 3, X } st;", 1},
+        {st, "", "st s = A; if (s == X) return 5; return 7;", "typedef enum { A, X, Z } st;", 7},
+        {"", st, "st s = X; return s;", st, 1},
+        {"", st, "st s; s = s.first(); if (s == A) return 1; return 0;",
+         "typedef enum { A = 3, X } st;", 1},
+        {"typedef enum { A = 5, X } st;", st, "st s = X; return s;", "typedef enum { A = 3, X } st;",
+         1},
+        {"package p; typedef enum { A, X } st; endpackage import p::*;", "", "st s = X; return s;",
+         "typedef enum { A = 3, X } st;", 1},
+        {"typedef enum { A, X } e0; typedef e0 st;", "", "st s = X; return s;",
+         "typedef enum { A = 3, X } st;", 1},
+        {"typedef enum { A, X } e0; typedef e0 e1; typedef e1 st;", "", "st s = X; return s;",
+         "typedef enum { A = 3, X } st;", 1},
+        {"package p; typedef enum { A, X } e0; endpackage typedef p::e0 st; import p::*;", "",
+         "st s = X; return s;", "typedef enum { A = 3, X } st;", 1},
+        {"typedef enum { A, X } st;", "typedef st e0;", "e0 s = X; return s;",
+         "typedef enum { A = 3, X } e0;", 1},
+        // The constant alone is imported, so the type has no name here.
+        {"package p; typedef enum { A, X } st; endpackage import p::X;", "", "return X;",
+         "typedef enum { A = 3, X } st;", 1},
+        // The type of that name has nothing to do with the constant.
+        {"typedef bit st; typedef enum { E = 7 } outer_t;", "", "return E;",
+         "typedef enum { E = 3 } st;", 3},
+        // Another enumeration is just a value, which is taken from further down (EXT-D43).
+        {"typedef enum { E = 7 } outer_t;", "", "return E;", "typedef enum { E = 3 } inner_t;", 3},
+        {"typedef enum { E = 7 } outer_t;", "", "return E;", "static enum { E = 3 } v;", 3},
+        {"enum { E = 7 } v;", "", "return E;", "static enum { E = 3 } v;", 3},
+        {"localparam int E = 7;", "", "return E;", "typedef enum { E = 3 } inner_t;", 3},
+    };
+
+    for (auto& c : cases) {
+        auto text = c.above + "\nclass base; "s + c.base +
+                    " endclass\nclass c extends base;\n    static function automatic int f(); " +
+                    c.body + " endfunction\n    " + c.member +
+                    "\nendclass\nmodule top;\n    localparam int A = c::f();\nendmodule\n";
+        INFO(text);
+        auto tree = SyntaxTree::fromText(std::string_view(text));
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+
+        auto& diags = compilation.getAllDiagnostics();
+        CHECK(diags.size() == (c.expected == 3 ? 1 : 0));
+        for (auto& diag : diags)
+            CHECK(diag.code == diag::LaterClassMember);
+        auto& param = compilation.getRoot().lookupName<ParameterSymbol>("top.A");
+        CHECK(param.getValue().integer() == c.expected);
+    }
 }

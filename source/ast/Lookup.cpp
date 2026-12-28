@@ -2253,12 +2253,22 @@ static const SubroutineSymbol* getMethodOfBody(const Scope& classScope, const Sc
     return &method;
 }
 
-// Checks whether the place that a name is used in could mean the given class member at all.
-static bool isPossibleTarget(const Scope& scope, const Symbol& member,
-                             bitmask<LookupFlags> flags) {
+static const Symbol& unwrapMember(const Symbol& member) {
     auto symbol = &member;
     while (symbol->kind == SymbolKind::TransparentMember)
         symbol = &symbol->as<TransparentMemberSymbol>().wrapped;
+    return *symbol;
+}
+
+static bool isTypeName(const Symbol& symbol) {
+    return symbol.isType() || symbol.kind == SymbolKind::TypeParameter ||
+           symbol.kind == SymbolKind::GenericClassDef;
+}
+
+// Checks whether the place that a name is used in could mean the given class member at all.
+static bool isPossibleTarget(const Scope& scope, const Symbol& member,
+                             bitmask<LookupFlags> flags) {
+    auto symbol = &unwrapMember(member);
 
     // A forward typedef that is never completed declares nothing.
     if (symbol->kind == SymbolKind::ForwardingTypedef)
@@ -2279,8 +2289,7 @@ static bool isPossibleTarget(const Scope& scope, const Symbol& member,
         return symbol->isType() && symbol->as<Type>().isCovergroup();
     }
 
-    const bool isType = symbol->isType() || symbol->kind == SymbolKind::TypeParameter ||
-                        symbol->kind == SymbolKind::GenericClassDef;
+    const bool isType = isTypeName(*symbol);
     if (flags.has(LookupFlags::Type))
         return isType;
 
@@ -2293,6 +2302,62 @@ static bool isPossibleTarget(const Scope& scope, const Symbol& member,
     return true;
 }
 
+// If the given symbol is a constant of an enumeration, returns the syntax of that enumeration.
+// Only asks the syntax: the type may not exist yet, and must not be created from here.
+static const SyntaxNode* getEnumSyntax(const Symbol& symbol) {
+    if (symbol.kind != SymbolKind::EnumValue)
+        return nullptr;
+
+    auto declaration = symbol.as<EnumValueSymbol>().declaration;
+    return declaration ? &declaration->syntax : nullptr;
+}
+
+static std::string_view getTypedefName(const SyntaxNode& type) {
+    const SyntaxNode* parent = type.parent;
+    if (!parent || parent->kind != SyntaxKind::TypedefDeclaration)
+        return {};
+    return parent->as<TypedefDeclarationSyntax>().name.valueText();
+}
+
+// Checks whether the given type is, or is an alias of, the enumeration with the given syntax.
+//
+// NOTE: this can be asked while that enumeration, or anything else, is being resolved, so only
+// aliases that stand for another name are followed, and none that is in the middle of it.
+static bool namesEnum(const Symbol* type, const SyntaxNode& enumSyntax) {
+    while (type && type->kind == SymbolKind::TypeAlias) {
+        auto& target = type->as<TypeAliasType>().targetType;
+        auto syntax = target.getTypeSyntax();
+        if (syntax == &enumSyntax)
+            return true;
+        if (!syntax || syntax->kind != SyntaxKind::NamedType || target.isEvaluating())
+            return false;
+        type = &target.getType();
+    }
+    return false;
+}
+
+// Finds the member of a base class that a reference means when the class declares a member of
+// the same name only after it. The name map of the class has just the later one, but what is
+// inherited can be seen from the start of the class [8.13], and it hides what is outside.
+static const Symbol* findInherited(const Scope& scope, std::string_view name,
+                                   std::optional<SourceRange> sourceRange,
+                                   bitmask<LookupFlags> flags, const Scope& originalScope,
+                                   const SyntaxNode* originalSyntax) {
+    if (!getMethodOfBody(scope, originalScope, sourceRange, originalSyntax))
+        return nullptr;
+
+    auto base = scope.asSymbol().as<ClassType>().getBaseClass();
+    if (!base || base->getCanonicalType().kind != SymbolKind::ClassType)
+        return nullptr;
+
+    auto found = base->getCanonicalType().as<ClassType>().find(name);
+    if (!found || !isPossibleTarget(scope, *found, flags) ||
+        !Lookup::isVisibleFrom(*found, originalScope)) {
+        return nullptr;
+    }
+    return found;
+}
+
 // Decides about a class member that is declared after the reference to it, where the normal
 // rule would continue the search outside of the class.
 //
@@ -2300,15 +2365,16 @@ static bool isPossibleTarget(const Scope& scope, const Symbol& member,
 // is visible, which would give the outer declaration. That it doesn't in the body of a method
 // is a decision for SVMake (EXT-D43), made because most tools take the member, and because
 // the same body written outside of the class sees all of the members [8.24].
+// It is about values only: a type name means what is declared above, in all tools (EXT-D50).
 //
 // A member that can't be meant, such as a variable where a type is needed, is passed over
 // (EXT-D46): taking it could only refuse a program that is legal by [26.3].
 bool Lookup::takeLaterClassMember(const Scope& scope, const Symbol& member, std::string_view name,
-                                  std::optional<SourceRange> sourceRange,
+                                  LookupLocation location, std::optional<SourceRange> sourceRange,
                                   bitmask<LookupFlags> flags, LookupResult& result,
                                   const Scope& originalScope, const SyntaxNode* originalSyntax) {
     auto method = getMethodOfBody(scope, originalScope, sourceRange, originalSyntax);
-    if (!method || !isPossibleTarget(scope, member, flags))
+    if (!method || isTypeName(unwrapMember(member)) || !isPossibleTarget(scope, member, flags))
         return false;
 
     // See what would be found without the member. Only look, since this must not import a
@@ -2321,18 +2387,15 @@ bool Lookup::takeLaterClassMember(const Scope& scope, const Symbol& member, std:
         hidden = base->getCanonicalType().as<ClassType>().find(name);
 
     if (!hidden) {
-        LookupLocation location = LookupLocation::after(scope.asSymbol());
-        if (location.getScope()) {
+        LookupLocation parent = LookupLocation::after(scope.asSymbol());
+        if (parent.getScope()) {
             LookupResult outer;
-            unqualifiedImpl(*location.getScope(), name, location, sourceRange,
+            unqualifiedImpl(*parent.getScope(), name, parent, sourceRange,
                             flags | LookupFlags::Peek, {}, outer, originalScope, originalSyntax);
             hidden = outer.found;
             hidesSomething = outer.hasError();
         }
     }
-
-    if (!hidden && flags.has(LookupFlags::ScopePrefix))
-        hidden = comp.getPackage(name);
 
     hidesSomething |= hidden != nullptr;
 
@@ -2343,12 +2406,29 @@ bool Lookup::takeLaterClassMember(const Scope& scope, const Symbol& member, std:
     if (!hidesSomething)
         return isMethod;
 
-    // The size of a cast can be a call without parentheses, but not if there is a type
-    // of that name.
-    if (isMethod && hidden && flags.has(LookupFlags::TypeOrConstant) &&
-        (hidden->isType() || hidden->kind == SymbolKind::TypeParameter ||
-         hidden->kind == SymbolKind::GenericClassDef)) {
+    // Where a type can be meant, a later value doesn't hide one (EXT-D56).
+    if (hidden && flags.has(LookupFlags::AllowType) && isTypeName(*hidden))
         return false;
+
+    // When the name of an enumeration is declared again, the type is the one above, so its
+    // constants have to be as well: the two types don't fit together (EXT-D56). The name above
+    // can also be an alias of the enumeration that the hidden constant belongs to.
+    auto memberEnum = getEnumSyntax(unwrapMember(member));
+    auto hiddenEnum = hidden ? getEnumSyntax(*hidden) : nullptr;
+    if (memberEnum && hiddenEnum) {
+        if (auto typeName = getTypedefName(*memberEnum); !typeName.empty()) {
+            // This can't come back here, since a later type is never taken.
+            LookupResult type;
+            unqualifiedImpl(scope, typeName, location, sourceRange,
+                            LookupFlags::Type | LookupFlags::Peek, {}, type, originalScope,
+                            originalSyntax);
+
+            // A forward declaration above the method makes the name mean the later enumeration.
+            if (!namesEnum(type.found, *memberEnum) &&
+                (typeName == getTypedefName(*hiddenEnum) || namesEnum(type.found, *hiddenEnum))) {
+                return false;
+            }
+        }
     }
 
     if (isMethod && hidden &&
@@ -2505,7 +2585,8 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
 
             if (forward) {
                 locationGood = LookupLocation::before(*forward) < location;
-                result.flags |= LookupResultFlags::FromForwardTypedef;
+                if (locationGood || flags.has(LookupFlags::AllowDeclaredAfter))
+                    result.flags |= LookupResultFlags::FromForwardTypedef;
             }
         }
         else if (symbol->kind == SymbolKind::TransparentMember && originalSyntax) {
@@ -2540,8 +2621,15 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
 
         if (!locationGood && !flags.has(LookupFlags::AllowDeclaredAfter) &&
             scope.asSymbol().kind == SymbolKind::ClassType) {
-            locationGood = takeLaterClassMember(scope, *symbol, name, sourceRange, flags, result,
-                                                originalScope, originalSyntax);
+            locationGood = takeLaterClassMember(scope, *symbol, name, location, sourceRange, flags,
+                                                result, originalScope, originalSyntax);
+            if (!locationGood) {
+                if (auto inherited = findInherited(scope, name, sourceRange, flags, originalScope,
+                                                   originalSyntax)) {
+                    symbol = inherited;
+                    locationGood = true;
+                }
+            }
         }
 
         if (locationGood || flags.has(LookupFlags::AllowDeclaredAfter)) {

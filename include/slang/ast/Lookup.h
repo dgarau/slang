@@ -114,10 +114,13 @@ enum class SLANG_EXPORT LookupFlags {
     /// a dimension, so it names a type or a constant.
     TypeOrConstant = 1 << 21,
 
+    /// The name can be a type as well as a value, as in `$bits(foo)`.
+    AllowType = 1 << 22,
+
     /// Treat this lookup as hierarchical even if it's a simple name.
     ForceHierarchical = AllowDeclaredAfter | NoUndeclaredErrorIfUninstantiated
 };
-SLANG_BITMASK(LookupFlags, TypeOrConstant)
+SLANG_BITMASK(LookupFlags, AllowType)
 
 /// Flags that indicate additional details about the result of a lookup operation.
 enum class SLANG_EXPORT LookupResultFlags : uint8_t {
@@ -396,7 +399,7 @@ private:
     Lookup() = default;
 
     static bool takeLaterClassMember(const Scope& scope, const Symbol& member,
-                                     std::string_view name,
+                                     std::string_view name, LookupLocation location,
                                      std::optional<SourceRange> sourceRange,
                                      bitmask<LookupFlags> flags, LookupResult& result,
                                      const Scope& originalScope,
