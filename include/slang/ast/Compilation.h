@@ -912,19 +912,6 @@ public:
     /// or if it matches an already existing instance returns that one instead.
     const InstanceSymbol& getOrAddVirtualIface(const InstanceSymbol& instance);
 
-    /// A scope that names a virtual interface type, and the instance that stands for that type.
-    struct VirtualIfaceUse {
-        not_null<const InstanceSymbol*> instance;
-        not_null<const Scope*> scope;
-    };
-
-    /// SVMake K-4835: who names the virtual interface types known so far. The body of such an instance
-    /// is shared by everyone who names the type, and the scope it stands in is only the first one's.
-    std::span<const VirtualIfaceUse> getVirtualIfaceUses() const { return virtualIfaceUses; }
-
-    /// Notes a use of a virtual interface type.
-    void noteVirtualIfaceUse(const InstanceSymbol& instance, const Scope& scope);
-
     /// Notes that the hierarchy above (and including) the given symbol doesn't end: every
     /// definition that occurs in it more than once is not instantiated beneath itself
     /// from here on, so that whoever walks the tree afterwards finds it finite. "Doesn't end"
@@ -1210,6 +1197,7 @@ private:
     friend class FmtHelpers;
     friend class Lookup;
     friend class Scope;
+    friend class ClassType;
     friend class GenericClassDefSymbol;
     friend struct DiagnosticVisitor;
 
@@ -1490,7 +1478,22 @@ private:
     flat_hash_map<InstanceCacheKey, const InstanceSymbol*> undesignedVirtualIfaceCache;
 
     std::vector<const InstanceSymbol*> virtualIfaceInstances;
-    std::vector<VirtualIfaceUse> virtualIfaceUses;
+
+    // SVMake K-4835: for the body of a virtual interface type, the class specializations that it
+    // names and the scopes that got hold of one of its classes. Each of those asks for each of these,
+    // whichever is known first.
+    struct VirtualIfaceClasses {
+        std::vector<const ClassType*> named;
+        std::vector<const Scope*> users;
+        flat_hash_set<const ClassType*> seenNamed;
+        flat_hash_set<const Scope*> seenUsers;
+    };
+    flat_hash_map<const InstanceBodySymbol*, std::unique_ptr<VirtualIfaceClasses>>
+        virtualIfaceClasses;
+    VirtualIfaceClasses& getVirtualIfaceClasses(const InstanceBodySymbol& body);
+
+    // The classes that a type selected from a virtual interface contains.
+    flat_hash_map<const Type*, std::span<const ClassType* const>> classesInType;
 
     // Interface instances within configurations that were assigned to virtual interfaces,
     // along with the scope and source range of each assignment.

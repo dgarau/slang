@@ -186,10 +186,11 @@ public:
     /// (a ClassType), else the enclosing package (a PackageSymbol), else the design itself, which
     /// is always live. @a isLive is called for each asking specialization and package until it
     /// returns true. Requests from uninstantiated scopes are not remembered, apart from the fact
-    /// that there was one from a class in such a scope (see isRequestedOutside), and which interface
-    /// it was if that scope lies in one: @a isLive is called for that body too (an
-    /// InstanceBodySymbol, SVMake K-4835), and should return false unless the caller has a reason to
-    /// keep what an unused interface names.
+    /// that there was one from a class in such a scope (see isRequestedOutside).
+    ///
+    /// The body that a virtual interface type makes is no instance, so it asks for nothing either
+    /// (SVMake K-4835): what it names is asked for by whoever gets hold of one of its classes
+    /// through the virtual interface (see noteAccess).
     ///
     /// A specialization with no known asker counts as requested; one that only classes in
     /// uninstantiated scopes asked for does not.
@@ -197,7 +198,7 @@ public:
 
     /// SVMake K-4812: true if a class in an uninstantiated scope (the body of a definition that
     /// nothing instantiates, or a generate block that is not selected) asked for this
-    /// specialization. Others may have asked for it too.
+    /// specialization, or the body of a virtual interface type did. Others may have asked for it too.
     bool isRequestedOutside() const { return requestedOutside; }
 
     /// SVMake K-1635, K-4812: excludes this specialization from the elaborated design. No visitor
@@ -211,6 +212,11 @@ public:
     void excludeFromDesign() const { excludedFromDesign = true; }
     bool isExcludedFromDesign() const { return excludedFromDesign; }
     bool isRequestedLate() const { return requestedLate; }
+
+    /// SVMake K-4835: notes that an expression in @a scope selected something of the given type
+    /// from a virtual interface. That names every class in the type, as if the class were written
+    /// there, and, for a class declared in the interface, whatever the interface's body names.
+    static void noteAccess(const Type& type, const Scope& scope);
 
     ConstantValue getDefaultValueImpl() const;
 

@@ -7059,8 +7059,6 @@ interface vi #(type T = int); class L; typedef p::R#(T, 40) id; endclass endinte
     // The numbers I of the specializations of R that the design asks for.
     auto live = [](Compilation& compilation) {
         std::function<bool(const Symbol&)> isLive = [&](const Symbol& asker) {
-            if (asker.kind == SymbolKind::InstanceBody)
-                return false;
             return asker.kind != SymbolKind::ClassType || asker.as<ClassType>().isRequestedBy(isLive);
         };
         std::multiset<int> result;
@@ -7107,8 +7105,8 @@ interface vi #(type T = int); class L; typedef p::R#(T, 40) id; endclass endinte
         }
     }
 
-    // Both ask: the design or a package wins, whoever is first. A body of an interface that a virtual interface
-    // type makes belongs to the design, whoever names it.
+    // Both ask: the design or a package wins, whoever is first. The body of an interface that a virtual interface
+    // type makes asks for nothing, whoever names the type (SVMake K-4835).
     for (auto& [text, expected] :
          {std::pair<std::string, std::multiset<int>>{
               "if (0) begin : g class D; typedef p::R#(byte, 1) id; endclass end "
@@ -7117,7 +7115,7 @@ interface vi #(type T = int); class L; typedef p::R#(T, 40) id; endclass endinte
            "if (0) begin : g class D; typedef p::R#(byte, 1) id; endclass end", {1}},
           {"endmodule package q; typedef p::R#(byte, 1) id; endpackage module t2; "
            "if (0) begin : g class D; typedef p::R#(byte, 1) id; endclass end", {1}},
-          {"if (0) begin : g class D; virtual vi#(bit) v; endclass end virtual vi#(bit) w;", {40}}}) {
+          {"if (0) begin : g class D; virtual vi#(bit) v; endclass end virtual vi#(bit) w;", {}}}) {
         Compilation compilation;
         compilation.addSyntaxTree(SyntaxTree::fromText(pkg + "module t; " + text + " endmodule\n"));
         NO_COMPILATION_ERRORS;
@@ -7126,48 +7124,129 @@ interface vi #(type T = int); class L; typedef p::R#(T, 40) id; endclass endinte
     }
 }
 
-TEST_CASE("SVMake K-4835: the unused body of an interface that asks, and who names a virtual interface type") {
-    auto tree = SyntaxTree::fromText(R"(
+TEST_CASE("SVMake K-4835: the body of a virtual interface type names no class for the design; an access does") {
+    // The numbers I of the specializations of R that the design asks for.
+    auto live = [](Compilation& compilation) {
+        std::function<bool(const Symbol&)> isLive = [&](const Symbol& asker) {
+            return asker.kind != SymbolKind::ClassType || asker.as<ClassType>().isRequestedBy(isLive);
+        };
+        std::multiset<int> result;
+        auto& generic = compilation.getPackage("p")->find("R")->as<GenericClassDefSymbol>();
+        for (auto type : generic.specializations()) {
+            auto& cls = type->as<ClassType>();
+            if (cls.isRequestedBy(isLive))
+                result.insert(*cls.genericParameters[1]->as<ParameterSymbol>().getValue().integer().as<int>());
+        }
+        return result;
+    };
+
+    const std::string decls = R"(
 package p;
-  class R #(type T = int); endclass
+  class R #(type T = int, int I = 0); static int s = I; class N; endclass endclass
+  class C #(type T = int); endclass
 endpackage
-interface vi #(type T = int); class L; typedef p::R#(T) id; endclass endinterface
-interface wi; class L; typedef p::R#(byte) id; endclass endinterface
-module u; class L; typedef p::R#(shortint) id; endclass endmodule
-module t;
-  if (0) begin : g class D; virtual vi#(bit) v; endclass virtual vi#(logic) w; end
-  if (1) begin : h class D; virtual vi#(bit) v; endclass end
-  wi i();
-endmodule
-)");
-    CompilationOptions options;
-    options.topModules.emplace("t");
-    Compilation compilation(options);
-    compilation.addSyntaxTree(tree);
-    NO_COMPILATION_ERRORS;
+interface ii #(type T = int); int i; endinterface
+interface ni #(type T = int); p::R#(T, 8) a; endinterface
+interface vi #(type T = int);
+  p::R#(T, 1) a;
+  p::R#(T, 2) b[$];
+  struct { int x; p::R#(T, 3) f[2]; } c;
+  int d[p::R#(T, 4)];
+  p::C#(p::C#(p::R#(T, 5))) e;
+  function p::R#(T, 6) g(); return null; endfunction
+  function virtual ii#(p::R#(T, 7)) h(); return null; endfunction
+  ni#(T) n();
+  p::R#(T, 9)::N o;
+  int i;
+endinterface
 
-    // Which interfaces' unused bodies asked for a specialization that nothing else asked for.
-    std::multiset<std::string_view> unused;
-    auto& generic = compilation.getPackage("p")->find("R")->as<GenericClassDefSymbol>();
-    for (auto type : generic.specializations()) {
-        type->as<ClassType>().isRequestedBy([&](const Symbol& asker) {
-            REQUIRE(asker.kind == SymbolKind::InstanceBody);
-            CHECK(asker.as<InstanceBodySymbol>().flags.has(InstanceFlags::Uninstantiated));
-            CHECK(type->as<ClassType>().isRequestedOutside());
-            unused.insert(asker.name);
-            return false;
-        });
+checker ck; int x = p::R#(bit, 14)::s; endchecker
+interface mi #(type T = int); class M; p::R#(T, 13) m; endclass endinterface
+interface ki #(type T = int);
+  class K; p::R#(T, 11) m; endclass
+  class L; p::R#(T, 12) m; endclass
+  class G #(type U = int); p::R#(U, 15) m; endclass
+  if (0) begin : z class D; typedef G#(byte) id; endclass end
+  mi#(T) n();
+  ck c();
+  K k;
+  K q[$];
+  int i;
+endinterface
+)";
+    const std::multiset<int> allOfV{1, 2, 3, 4, 5, 6, 7, 8, 9};
+    const std::multiset<int> allOfK{11, 12, 13, 14};
+
+    for (auto& [text, expected] : std::vector<std::pair<std::string, std::multiset<int>>>{
+             // The type alone, and the type beside an instance.
+             {"virtual vi#(bit) w;", {}},
+             {"virtual ki#(bit) w;", {}},
+             {"class X; virtual vi#(bit) w; endclass X x;", {}},
+             {"p::C#(virtual vi#(bit)) x;", {}},
+             {"if (0) begin : g class D; virtual vi#(bit) v; endclass end", {}},
+             {"vi#(bit) u();", allOfV},
+             {"virtual vi#(bit) w; vi#(bit) u();", allOfV},
+             {"vi#(bit) u(); virtual vi#(bit) w;", allOfV},
+             {"virtual vi#(bit) w; vi#(byte) u();", allOfV},
+             {"virtual ki#(bit) w; ki#(bit) u();", allOfK},
+             {"ki#(bit) u(); virtual ki#(bit) w;", allOfK},
+             {"virtual vi#(bit) w; ni#(bit) u();", {8}},
+             {"ni#(bit) u(); virtual vi#(bit) w;", {8}},
+             // Every way in which a type holds a class.
+             {"virtual vi#(bit) w; initial w.a = null;", {1}},
+             {"virtual vi#(bit) w; initial w.b.delete();", {2}},
+             {"virtual vi#(bit) w; initial w.c.x = 1;", {3}},
+             {"virtual vi#(bit) w; initial w.d.delete();", {4}},
+             {"virtual vi#(bit) w; initial w.e = null;", {5}},
+             {"virtual vi#(bit) w; initial void'(w.g());", {6}},
+             {"virtual vi#(bit) w; initial void'(w.h());", {7}},
+             {"virtual vi#(bit) w; initial w.n.a = null;", {8}},
+             {"virtual vi#(bit) w; initial w.o = null;", {9}},
+             {"virtual vi#(bit) w; initial w.i = 1;", {}},
+             {"virtual vi#(bit) w; typedef type(w.a) rt; int y = rt::s;", {1}},
+             {"class X; virtual vi#(bit) w; endclass X x; initial x.w.a = null;", {1}},
+             // Who does it.
+             {"virtual vi#(bit) w; if (0) begin : g initial w.a = null; end", {}},
+             {"virtual vi#(bit) w; if (0) begin : g class D; function void f(); w.a = null; endfunction endclass end", {}},
+             {"virtual vi#(bit) w; class G#(type U = int); function void f(); w.a = null; endfunction endclass "
+              "if (0) begin : g class D; typedef G#(bit) id; endclass end", {}},
+             {"virtual vi#(bit) w; class G#(type U = int); function void f(); w.a = null; endfunction endclass "
+              "class D; typedef G#(bit) id; endclass", {1}},
+             // A class of the interface brings what the body names, those of a nested instance and a checker too.
+             // G#(byte) asks for what it names as itself, and only a block that isn't elaborated names G#(byte).
+             {"virtual ki#(bit) w; initial w.k = null;", allOfK},
+             {"virtual ki#(bit) w; initial w.q.delete();", allOfK},
+             {"virtual ki#(bit) w; initial w.i = 1;", {}},
+             {"virtual ki#(bit) w; if (0) begin : g initial w.k = null; end", {}},
+             {"virtual ki#(bit) w; class G#(type U = int); function void f(); w.k = null; endfunction endclass "
+              "if (0) begin : g class D; typedef G#(bit) id; endclass end", {}},
+         }) {
+        CompilationOptions options;
+        options.topModules.emplace("t");
+        Compilation compilation(options);
+        compilation.addSyntaxTree(SyntaxTree::fromText(decls + "module t; " + text + " endmodule\n"));
+        NO_COMPILATION_ERRORS;
+        CAPTURE(text);
+        CHECK(live(compilation) == expected);
     }
-    CHECK(unused == std::multiset<std::string_view>{"vi"});
 
-    // One instance for vi#(bit), named in two scopes; another for vi#(logic).
-    std::map<const InstanceSymbol*, std::multiset<std::string_view>> uses;
-    for (auto& use : compilation.getVirtualIfaceUses())
-        uses[use.instance].insert(use.scope->asSymbol().name);
-    std::multiset<std::multiset<std::string_view>> scopes;
-    for (auto& [_, names] : uses)
-        scopes.insert(names);
-    CHECK(scopes == std::multiset<std::multiset<std::string_view>>{{"D", "D"}, {"g"}});
+    // The access comes after everything that the body names is known.
+    for (auto& [name, expr, expected] : std::vector<std::tuple<std::string, std::string, std::multiset<int>>>{
+             {"vi", "w.a", {1}}, {"vi", "w.i", {}}, {"ki", "w.k", allOfK}, {"ki", "w.i", {}}}) {
+        CompilationOptions options;
+        options.topModules.emplace("t");
+        Compilation compilation(options);
+        compilation.addSyntaxTree(
+            SyntaxTree::fromText(decls + "module t; virtual " + name + "#(bit) w; endmodule\n"));
+        NO_COMPILATION_ERRORS;
+        CHECK(live(compilation).empty());
+
+        auto tree = SyntaxTree::fromText(expr);
+        ASTContext context(compilation.getRoot().topInstances[0]->body, LookupLocation::max);
+        CHECK(!Expression::bind(tree->root().as<ExpressionSyntax>(), context).bad());
+        CAPTURE(expr);
+        CHECK(live(compilation) == expected);
+    }
 }
 
 TEST_CASE("SVMake K-4812: an excluded specialization is visited by no one, and a late request takes it back") {

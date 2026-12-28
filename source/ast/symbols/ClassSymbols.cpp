@@ -1052,6 +1052,102 @@ void ClassType::computeCycles() const {
     cachedHasCycles = false;
 }
 
+// The body of the virtual interface type that the given scope lies in, if any. An instance or a
+// checker nested in such a body doesn't carry the flag.
+static const InstanceBodySymbol* getVirtualIfaceBody(const Scope& scope) {
+    for (const Scope* s = &scope; s;) {
+        auto& sym = s->asSymbol();
+        if (sym.kind == SymbolKind::InstanceBody &&
+            sym.as<InstanceBodySymbol>().flags.has(InstanceFlags::Virtual)) {
+            return &sym.as<InstanceBodySymbol>();
+        }
+        s = sym.getHierarchicalParent();
+    }
+    return nullptr;
+}
+
+static void findClasses(const Type& named, SmallSet<const Type*, 8>& seen,
+                        SmallVectorBase<const ClassType*>& results) {
+    auto& type = named.getCanonicalType();
+    if (type.isIntegral() || !seen.insert(&type).second)
+        return;
+
+    auto inParam = [&](const Symbol& param) {
+        if (param.kind == SymbolKind::TypeParameter)
+            findClasses(param.as<TypeParameterSymbol>().targetType.getType(), seen, results);
+    };
+
+    if (auto elem = type.getArrayElementType()) {
+        findClasses(*elem, seen, results);
+        if (auto index = type.getAssociativeIndexType())
+            findClasses(*index, seen, results);
+    }
+    else if (type.isUnpackedStruct() || type.isUnpackedUnion()) {
+        for (auto& field : type.as<Scope>().membersOfType<FieldSymbol>())
+            findClasses(field.getType(), seen, results);
+    }
+    else if (type.isVirtualInterface()) {
+        for (auto param : type.as<VirtualInterfaceType>().iface.body.getParameters())
+            inParam(param->symbol);
+    }
+    else if (type.isClass()) {
+        // A class in a specialization names that one too.
+        const Symbol* sym = &type;
+        while (sym && sym->kind == SymbolKind::ClassType) {
+            auto& cls = sym->as<ClassType>();
+            results.push_back(&cls);
+            for (auto param : cls.genericParameters)
+                inParam(*param);
+
+            auto parent = cls.getParentScope();
+            sym = parent ? &parent->asSymbol() : nullptr;
+        }
+    }
+}
+
+void ClassType::noteAccess(const Type& named, const Scope& scope) {
+    auto& type = named.getCanonicalType();
+    if (type.isIntegral() || scope.isUninstantiated())
+        return;
+
+    auto& comp = scope.getCompilation();
+    SmallVector<const ClassType*> found;
+    std::span<const ClassType* const> classes;
+    if (auto it = comp.classesInType.find(&type); it != comp.classesInType.end()) {
+        classes = it->second;
+    }
+    else {
+        SmallSet<const Type*, 8> seen;
+        findClasses(type, seen, found);
+        classes = found;
+        if (!comp.isFrozen()) {
+            classes = found.copy(comp);
+            comp.classesInType.emplace(&type, classes);
+        }
+    }
+
+    for (auto cls : classes) {
+        if (cls->genericClass && cls->listedAs)
+            cls->listedAs->noteRequest(scope);
+
+        // The body of a class declared in the interface can use everything that the interface
+        // names, and no request says that it does.
+        auto parent = cls->getParentScope();
+        auto body = parent ? getVirtualIfaceBody(*parent) : nullptr;
+        if (!body || body == getVirtualIfaceBody(scope))
+            continue;
+
+        // By index, as a request can add others.
+        auto& uses = comp.getVirtualIfaceClasses(*body);
+        if (uses.seenUsers.insert(&scope).second) {
+            SLANG_ASSERT(!comp.isFrozen());
+            uses.users.push_back(&scope);
+            for (size_t i = 0; i < uses.named.size(); i++)
+                uses.named[i]->noteRequest(scope);
+        }
+    }
+}
+
 void ClassType::noteRequest(const Scope& scope) const {
     if ((requestedByDesign && !excludedFromDesign) || scope.isUninstantiated())
         return;
@@ -1082,14 +1178,6 @@ void ClassType::noteRequest(const Scope& scope) const {
                 SLANG_ASSERT(!scope.getCompilation().isFrozen());
                 requestedOutside = true;
             }
-
-            // The unused body of an interface is remembered by name (SVMake K-4835).
-            auto body = scope.getContainingInstance();
-            if (body && body->getDefinition().definitionKind == DefinitionKind::Interface &&
-                genericClass->knownRequests.emplace(this, body).second) {
-                SLANG_ASSERT(!scope.getCompilation().isFrozen());
-                requests = scope.getCompilation().emplace<Request>(body, requests);
-            }
             return;
         }
         if (!asker && (sym.kind == SymbolKind::Package ||
@@ -1097,6 +1185,23 @@ void ClassType::noteRequest(const Scope& scope) const {
             asker = &sym;
         }
         s = sym.getParentScope();
+    }
+
+    // The body of a virtual interface type is no part of the design. What it names is asked for by
+    // whoever gets hold of one of its classes (SVMake K-4835); a specialization in it asks as itself.
+    if (!asker || asker->kind != SymbolKind::ClassType) {
+        if (auto body = getVirtualIfaceBody(scope)) {
+            auto& comp = scope.getCompilation();
+            auto& uses = comp.getVirtualIfaceClasses(*body);
+            if (uses.seenNamed.insert(this).second) {
+                SLANG_ASSERT(!comp.isFrozen());
+                requestedOutside = true;
+                uses.named.push_back(this);
+                for (size_t i = 0; i < uses.users.size(); i++)
+                    noteRequest(*uses.users[i]);
+            }
+            return;
+        }
     }
 
     // A tool excluded this specialization before all requests were made, and now something that

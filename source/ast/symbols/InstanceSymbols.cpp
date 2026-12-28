@@ -439,9 +439,7 @@ const InstanceSymbol* InstanceSymbol::createVirtual(
     result.resolvedConfig = comp.createVirtualIfaceConfig(result, configContext);
 
     // Allow the compilation to cache this virtual interface instance.
-    auto& listed = comp.getOrAddVirtualIface(result);
-    comp.noteVirtualIfaceUse(listed, *context.scope);
-    return &listed;
+    return &comp.getOrAddVirtualIface(result);
 }
 
 Symbol& InstanceSymbol::createDefaultNested(const Scope& scope,

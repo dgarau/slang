@@ -2264,12 +2264,14 @@ const InstanceSymbol& Compilation::getOrAddVirtualIface(const InstanceSymbol& sy
     return *it->second;
 }
 
-void Compilation::noteVirtualIfaceUse(const InstanceSymbol& instance, const Scope& scope) {
-    // Most uses repeat the last one.
-    if (virtualIfaceUses.empty() || virtualIfaceUses.back().instance != &instance ||
-        virtualIfaceUses.back().scope != &scope) {
-        virtualIfaceUses.push_back({&instance, &scope});
-    }
+Compilation::VirtualIfaceClasses& Compilation::getVirtualIfaceClasses(
+    const InstanceBodySymbol& body) {
+    if (auto it = virtualIfaceClasses.find(&body); it != virtualIfaceClasses.end())
+        return *it->second;
+
+    SLANG_ASSERT(!isFrozen());
+    return *virtualIfaceClasses.emplace(&body, std::make_unique<VirtualIfaceClasses>())
+                .first->second;
 }
 
 // The definition or checker that the given body is an instance of, or null.
