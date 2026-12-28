@@ -2442,3 +2442,38 @@ module top;
 endmodule
 )") == "");
 }
+
+// While a parameter is typed it has no name yet, and the note had nothing to print.
+TEST_CASE("SVMake K-4978: a parameter without a name that differs gets no note") {
+    auto check = [](std::string_view params, std::string_view value, size_t numNotes) {
+        auto tree = SyntaxTree::fromText(fmt::format(R"(
+interface hi #({});
+    logic s;
+endinterface
+module t;
+    hi #({}) c();
+    virtual hi g;
+    initial g = c;
+endmodule
+)",
+                                                     params, value));
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+
+        size_t found = 0;
+        for (auto& diag : compilation.getAllDiagnostics()) {
+            if (diag.code == diag::BadAssignment) {
+                found++;
+                CHECK(diag.notes.size() == numNotes);
+            }
+        }
+        CHECK(found == 1);
+        CHECK(!tree->diagnostics().empty() == (numNotes == 0));
+    };
+
+    check("int =16", "4", 0);
+    check("type =int", "real", 0);
+    check("type =struct packed { logic a; }", "int", 0);
+    check("int N=16", "4", 1);
+    check("type T=int", "real", 1);
+}
