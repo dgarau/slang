@@ -1529,6 +1529,10 @@ Expression& Expression::bindLookupResult(Compilation& comp, LookupResult& result
         }
     }
 
+    // Whoever selects something from a virtual interface names the classes in its type (SVMake K-4835).
+    if (accessViaExpr && !expr->bad())
+        ClassType::noteAccess(*expr->type, *context.scope);
+
     // Drill down into member accesses.
     for (size_t i = 0; i < result.selectors.size(); i++) {
         auto& selector = result.selectors[i];
