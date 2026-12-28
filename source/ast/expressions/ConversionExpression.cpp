@@ -262,6 +262,9 @@ Expression& Expression::convertAssignment(const ASTContext& context, const Type&
 
     Expression* result = &expr;
     const Type* rt = expr.type;
+    if (comp.isTrackingVirtualIfaces())
+        comp.noteVirtualIfaceFlow(type, *rt, expr.getSymbolReference(), *context.scope,
+                                  assignmentRange);
 
     auto finalizeType = [&](const Type& t) {
         contextDetermined(context, result, nullptr, t, assignmentRange, ConversionKind::Implicit);
@@ -584,6 +587,8 @@ Expression& ConversionExpression::fromSyntax(Compilation& comp, const CastExpres
     // the target type. That holds for a numeric operand even when it isn't assignment
     // compatible with the target, which is the case when casting to an enum.
     const bool isNumericCast = type->isNumeric() && operand->type->isNumeric();
+    comp.noteVirtualIfaceFlow(*type, *operand->type, nullptr, *context.scope,
+                              operand->sourceRange);
     if (isNumericCast || type->isAssignmentCompatible(*operand->type)) {
         // The type we propagate should use the sign of the operand, just like it
         // would if we were doing an implicit conversion via an assignment expression.

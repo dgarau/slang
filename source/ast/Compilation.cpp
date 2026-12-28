@@ -14,6 +14,7 @@
 
 #include "slang/ast/ScriptSession.h"
 #include "slang/ast/SystemSubroutine.h"
+#include "slang/ast/VirtualIfaceTracking.h"
 #include "slang/ast/types/AllTypes.h"
 #include "slang/ast/types/TypePrinter.h"
 #include "slang/diagnostics/DiagnosticEngine.h"
@@ -469,11 +470,12 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
 
     // If there are defparams we need to fully resolve their values up front before
     // we start elaborating any instances.
+    std::shared_ptr<const OverrideState> overrides;
     if (!skipDefParamsAndBinds) {
         for (auto& tree : syntaxTrees) {
             auto& meta = tree->getMetadata();
             if (meta.hasDefparams || meta.hasBindDirectives) {
-                resolveDefParamsAndBinds();
+                overrides = resolveDefParamsAndBinds();
                 break;
             }
         }
@@ -686,25 +688,6 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
     });
     std::ranges::sort(unreferencedDefs, [](auto a, auto b) { return a->name < b->name; });
 
-    // If we have any cli param overrides we should apply them to each top-level instance.
-    if (!cliOverrides.empty()) {
-        for (auto [result, _] : topDefs) {
-            auto& def = result.definition->as<DefinitionSymbol>();
-            for (auto& param : def.parameters) {
-                // SVMake K-3314: a localparam is never overridden (6.20.4), so a command-line
-                // override names only a top's value parameters, as an instance's named
-                // assignment does (AssignedToLocalPortParam).
-                if (!param.isTypeParam && !param.isLocalParam && param.hasSyntax) {
-                    auto it = cliOverrides.find(param.name);
-                    if (it != cliOverrides.end()) {
-                        hierarchyOverrides.childNodes[*def.getSyntax()].paramOverrides.emplace(
-                            param.valueDecl, it->second);
-                    }
-                }
-            }
-        }
-    }
-
     // Binds depend on this number, so it has to be the same here as in the compilations that
     // they were resolved in.
     SLANG_ASSERT(numTopDefs == 0 || numTopDefs == topDefs.size());
@@ -743,6 +726,64 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
             for (auto& [result, _] : topDefs)
                 virtualIfaceConfigBlocks.push_back(result.configRoot);
             virtualIfaceLiblist = liblistOf(first);
+        }
+
+        // An instance can differ from what a type in its place says if the designs differ, by a
+        // rule of a config, or by the library of the parent if there is no list.
+        auto isNeeded = [&] {
+            bool anyConfig = false, anyRule = false, noList = false;
+            for (auto& [result, _] : topDefs) {
+                if (auto config = result.configRoot) {
+                    anyConfig = true;
+                    noList |= liblistOf(result).empty();
+                    anyRule |= !config->getInstanceOverrides().empty() ||
+                               !config->getCellOverrides().empty();
+                }
+            }
+            if (!anyConfig || (same && !anyRule && !noList))
+                return false;
+            return std::ranges::any_of(syntaxTrees, [](auto& tree) {
+                return std::ranges::any_of(tree->getMetadata().refs, [](auto ref) {
+                    return ref->kind == SyntaxKind::VirtualInterfaceType;
+                });
+            });
+        };
+        if (!vifTracking && isNeeded()) {
+            vifTracking = std::make_unique<VirtualIfaceTracking>();
+            if (!skipDefParamsAndBinds && !sawFatalError)
+                resolveVirtualIfaceChoices(overrides);
+        }
+
+        if (vifTracking) {
+            for (auto& [result, _] : topDefs) {
+                auto config = result.configRoot;
+                vifTracking->designs.push_back(
+                    {config, config ? liblistOf(result) : std::span<const SourceLibrary* const>()});
+            }
+        }
+    }
+
+    // What defparams and binds change is known now, also where it hangs on what a virtual
+    // interface type stands for.
+    if (overrides)
+        applyOverrides(*overrides, *this, /* isFinal */ true);
+
+    // If we have any cli param overrides we should apply them to each top-level instance.
+    if (!cliOverrides.empty()) {
+        for (auto [result, _] : topDefs) {
+            auto& def = result.definition->as<DefinitionSymbol>();
+            for (auto& param : def.parameters) {
+                // SVMake K-3314: a localparam is never overridden (6.20.4), so a command-line
+                // override names only a top's value parameters, as an instance's named
+                // assignment does (AssignedToLocalPortParam).
+                if (!param.isTypeParam && !param.isLocalParam && param.hasSyntax) {
+                    auto it = cliOverrides.find(param.name);
+                    if (it != cliOverrides.end()) {
+                        hierarchyOverrides.childNodes[*def.getSyntax()].paramOverrides.emplace(
+                            param.valueDecl, it->second);
+                    }
+                }
+            }
         }
     }
 
@@ -925,7 +966,7 @@ Compilation::DefinitionLookupResult Compilation::getDefinitionIgnoringConfig(
         }
     }
 
-    else if (!inst && !virtualIfaceConfigBlocks.empty() && !isInNestedConfig(scope)) {
+    else if (!inst && !isInNestedConfig(scope)) {
         // A package or a compilation unit is in no instance, but the instances that its types
         // stand for are in the design, so the library list of the design counts here too, or
         // the library of the package if there is none (SVMake K-4923). Modules share the names
@@ -942,14 +983,38 @@ Compilation::DefinitionLookupResult Compilation::getDefinitionIgnoringConfig(
             return nullptr;
         };
 
-        for (auto lib : virtualIfaceLiblist) {
-            if (auto def = findInterface(*lib))
+        auto findInDesign = [&](std::span<const SourceLibrary* const> liblist) -> const Symbol* {
+            for (auto lib : liblist) {
+                if (auto def = findInterface(*lib))
+                    return def;
+            }
+
+            auto lib = scope.asSymbol().getSourceLibrary();
+            return lib && liblist.empty() ? findInterface(*lib) : nullptr;
+        };
+
+        if (!virtualIfaceConfigBlocks.empty()) {
+            if (auto def = findInDesign(virtualIfaceLiblist))
                 return def;
         }
-
-        if (auto lib = scope.asSymbol().getSourceLibrary(); lib && virtualIfaceLiblist.empty()) {
-            if (auto def = findInterface(*lib))
-                return def;
+        else if (vifTracking &&
+                 std::ranges::none_of(vifTracking->designs, [&](auto& design) {
+                     return design.config && canChangeLiblist(*design.config, design.liblist);
+                 })) {
+            // Designs with other lists can still mean the same interface (SVMake K-4788).
+            const Symbol* common = nullptr;
+            for (auto& design : vifTracking->designs) {
+                auto def = design.config ? findInDesign(design.liblist) : nullptr;
+                if (!def)
+                    def = lookupDefinition(name, scope, nullptr).definition;
+                if (!def || (common && common != def)) {
+                    common = nullptr;
+                    break;
+                }
+                common = def;
+            }
+            if (common)
+                return common;
         }
     }
 
@@ -2039,6 +2104,26 @@ const InstanceSymbol& Compilation::getOrAddVirtualIface(const InstanceSymbol& sy
     if (inserted)
         virtualIfaceInstances.push_back(it->second);
 
+    if (vifTracking) {
+        // One body for each configuration, and the first one stands for the type.
+        auto& bodies = vifTracking->bodies[it->second];
+        auto rc = symbol.resolvedConfig;
+        for (auto body : bodies) {
+            auto other = body->resolvedConfig;
+            if (rc && other ? &rc->useConfig == &other->useConfig &&
+                                  std::ranges::equal(rc->liblist, other->liblist) &&
+                                  rc->instanceNode == other->instanceNode
+                            : rc == other) {
+                return *body;
+            }
+        }
+        bodies.push_back(&symbol);
+        vifTracking->firstBody.emplace(&symbol, it->second);
+        if (!inserted)
+            virtualIfaceInstances.push_back(&symbol);
+        return symbol;
+    }
+
     return *it->second;
 }
 
@@ -2101,12 +2186,44 @@ void Compilation::noteNestedConfigRule(const Scope& scope, const ConfigRule& rul
 
 void Compilation::noteConfiguredVirtualIfaceAssignment(const InstanceBodySymbol& iface,
                                                        const InstanceBodySymbol* target,
-                                                       const Scope& scope, SourceRange range) {
+                                                       const Scope& scope, SourceRange range,
+                                                       const VirtualIfaceNode* node) {
     SLANG_ASSERT(!isFrozen());
-    configuredVirtualIfaceAssignments.push_back({&iface, target, &scope, range});
+
+    // The body of a virtual interface type is compared with what is assigned to the type. The
+    // same assignment is made in each real instance, and that is where it is checked.
+    if (iface.parentInstance && isInVirtualIface(*iface.parentInstance))
+        return;
+    configuredVirtualIfaceAssignments.push_back({&iface, target, &scope, range, node});
 }
 
-const ResolvedConfig* Compilation::createVirtualIfaceConfig(const InstanceSymbol& virtualInstance) {
+const ResolvedConfig* Compilation::createVirtualIfaceConfig(const InstanceSymbol& virtualInstance,
+                                                            const VirtualIfaceContext* context) {
+    auto create = [&](const ConfigBlockSymbol& config,
+                      std::span<const SourceLibrary* const> liblist) {
+        auto rc = emplace<ResolvedConfig>(config, virtualInstance);
+        rc->liblist = liblist;
+        rc->isVirtualIface = true;
+        return rc;
+    };
+
+    if (context) {
+        if (!context->config)
+            return nullptr;
+        auto rc = create(*context->config, context->liblist);
+        rc->instanceNode = context->node;
+        return rc;
+    }
+
+    if (vifTracking) {
+        // The type has what an instance beside it has.
+        auto inst = virtualInstance.getParentScope()->getContainingInstance();
+        if (inst && inst->parentInstance && inst->parentInstance->resolvedConfig) {
+            auto& rc = *inst->parentInstance->resolvedConfig;
+            return create(rc.useConfig, rc.liblist);
+        }
+    }
+
     if (virtualIfaceConfigBlocks.empty())
         return nullptr;
 
@@ -2276,6 +2393,8 @@ void Compilation::elaborate() {
         for (auto method : methods)
             method->connectExternInterfacePrototype();
     }
+
+    checkVirtualIfaceArrivals();
 
     if (!elabVisitor.externIfaceProtos.empty())
         checkExternIfaceMethods(elabVisitor.externIfaceProtos);
@@ -3530,8 +3649,8 @@ static bool isHierarchyMember(const Symbol& member) {
 // where they stop agreeing: a nested instance bound to another definition or other
 // parameters, a cell one side could not bind, or a hierarchy of another shape. If that is an
 // instance on both sides, @a virtInst is set to the one in the virtual interface body.
-static const Symbol* findBindingMismatch(const Scope& real, const Scope& virt,
-                                         const InstanceSymbol*& virtInst) {
+const Symbol* findBindingMismatch(const Scope& real, const Scope& virt,
+                                  const InstanceSymbol*& virtInst) {
     auto rr = real.members() | std::views::filter(isHierarchyMember);
     auto vr = virt.members() | std::views::filter(isHierarchyMember);
     auto r = rr.begin();
@@ -3588,6 +3707,19 @@ static const Symbol* findBindingMismatch(const Scope& real, const Scope& virt,
     return nullptr;
 }
 
+void addVirtualIfaceMismatch(Diagnostic& diag, const Symbol& real, const InstanceSymbol* virtInst) {
+    diag.addNote(diag::NoteDeclarationHere, real.location);
+    diag.addNote(diag::NoteVirtualIfaceConfigNested, real.location);
+    if (virtInst) {
+        auto& def = real.as<InstanceSymbol>().getDefinition();
+        auto& virt = virtInst->getDefinition();
+        if (&def.sourceLibrary != &virt.sourceLibrary) {
+            diag.addNote(diag::NoteVirtualIfaceNestedLibraries, real.location)
+                << def.name << def.sourceLibrary.name << virt.name << virt.sourceLibrary.name;
+        }
+    }
+}
+
 void Compilation::checkConfiguredVirtualIfaceAssignments() {
     // An interface instance can't be assigned to a virtual interface if a config rule changed
     // the cell or the parameters of an instance somewhere inside it. The body of a virtual
@@ -3601,6 +3733,8 @@ void Compilation::checkConfiguredVirtualIfaceAssignments() {
     for (size_t i = 0; i < configuredVirtualIfaceAssignments.size(); i++) {
         auto assignment = configuredVirtualIfaceAssignments[i];
         const Scope* scope = assignment.scope;
+        if (vifTracking && assignment.target)
+            vifTracking->checked.emplace(assignment.iface, assignment.target);
         if (lastScope == scope && lastRange == assignment.range)
             continue;
 
@@ -3618,16 +3752,10 @@ void Compilation::checkConfiguredVirtualIfaceAssignments() {
                 continue;
 
             auto& diag = scope->addDiag(diag::VirtualIfaceConfigNested, assignment.range);
-            diag.addNote(diag::NoteDeclarationHere, nested->location);
-            diag.addNote(diag::NoteVirtualIfaceConfigNested, nested->location);
-            if (virtInst) {
-                auto& real = nested->as<InstanceSymbol>().getDefinition();
-                auto& virt = virtInst->getDefinition();
-                if (&real.sourceLibrary != &virt.sourceLibrary) {
-                    diag.addNote(diag::NoteVirtualIfaceNestedLibraries, nested->location)
-                        << real.name << real.sourceLibrary.name << virt.name
-                        << virt.sourceLibrary.name;
-                }
+            addVirtualIfaceMismatch(diag, *nested, virtInst);
+            if (assignment.node && assignment.node->type) {
+                vifTracking->propagate();
+                noteVirtualIfaceArrivals(diag, *assignment.node, *iface.parentInstance);
             }
         }
 

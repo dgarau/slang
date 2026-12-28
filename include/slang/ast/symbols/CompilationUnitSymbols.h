@@ -339,31 +339,6 @@ struct SLANG_EXPORT ConfigRule {
     explicit ConfigRule(const syntax::SyntaxNode& syntax) : syntax(&syntax) {}
 };
 
-/// Contains information about a resolved configuration rule
-/// that affects an instance and the hierarchy underneath it.
-struct SLANG_EXPORT ResolvedConfig {
-    /// A specific configuration to use for this hierarchy.
-    const ConfigBlockSymbol& useConfig;
-
-    /// The root instance of this particular configuration hierarchy.
-    const InstanceSymbol& rootInstance;
-
-    /// A list of libraries to use to look up definitions.
-    std::span<const SourceLibrary* const> liblist;
-
-    /// Set when this configuration binds the body of a virtual interface type
-    /// (SVMake FIELD-d2): its root is the virtual instance itself, no instance-path
-    /// rule applies, and a cell the configuration cannot resolve falls back to the
-    /// lookup without a configuration.
-    bool isVirtualIface = false;
-
-    /// Set for an instance bound to a place outside of the hierarchy that this configuration
-    /// describes (23.11): no instance-path rule applies, as they start at its root.
-    bool isOutsideRoot = false;
-
-    ResolvedConfig(const ConfigBlockSymbol& useConfig, const InstanceSymbol& rootInstance);
-};
-
 /// Represents a config block declaration.
 class SLANG_EXPORT ConfigBlockSymbol final : public Symbol, public Scope {
 public:
@@ -430,7 +405,9 @@ public:
 
     /// Finds the node of the instance rules for the given scope, with @a root as the instance
     /// that their paths start at. Returns nullptr if there is none.
-    const InstanceOverride* findInstanceNode(const InstanceSymbol& root, const Scope& scope) const;
+    /// If a start node is given, that is the node of the root.
+    const InstanceOverride* findInstanceNode(const InstanceSymbol& root, const Scope& scope,
+                                             const InstanceOverride* startNode = nullptr) const;
 
     /// Combines two rules that select the same instance: @a other supplies what @a rule
     /// does not state. That goes for each parameter by name, unless @a rule resets them all
@@ -458,6 +435,35 @@ private:
     mutable flat_hash_map<std::string_view, InstanceOverride> instanceOverrides;
     mutable flat_hash_map<const syntax::SyntaxNode*, const ConfigRule*> ruleBySyntax;
     mutable bool resolved = false;
+};
+
+/// Contains information about a resolved configuration rule
+/// that affects an instance and the hierarchy underneath it.
+struct SLANG_EXPORT ResolvedConfig {
+    /// A specific configuration to use for this hierarchy.
+    const ConfigBlockSymbol& useConfig;
+
+    /// The root instance of this particular configuration hierarchy.
+    const InstanceSymbol& rootInstance;
+
+    /// A list of libraries to use to look up definitions.
+    std::span<const SourceLibrary* const> liblist;
+
+    /// Set when this configuration binds the body of a virtual interface type
+    /// (SVMake FIELD-d2): its root is the virtual instance itself, no instance-path
+    /// rule applies, and a cell the configuration cannot resolve falls back to the
+    /// lookup without a configuration.
+    bool isVirtualIface = false;
+
+    /// Set for an instance bound to a place outside of the hierarchy that this configuration
+    /// describes (23.11): no instance-path rule applies, as they start at its root.
+    bool isOutsideRoot = false;
+
+    /// If the body of a virtual interface type stands for an instance that arrives in it, the
+    /// instance rules for what is inside of that instance.
+    const ConfigBlockSymbol::InstanceOverride* instanceNode = nullptr;
+
+    ResolvedConfig(const ConfigBlockSymbol& useConfig, const InstanceSymbol& rootInstance);
 };
 
 } // namespace slang::ast

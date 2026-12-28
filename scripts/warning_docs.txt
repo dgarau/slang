@@ -2785,6 +2785,19 @@ endmodule
 
 @category Macros
 
+-Wvirtual-iface-undecided
+A name is read through a virtual interface to which no interface is ever assigned, and the
+design has several configurations that bind the part of the interface it is in to different
+cells. An interface that is assigned decides which one is meant; without one the name is found
+in the cell of the library that is declared first. The virtual interface is null at run time,
+so this can only show in expressions like $bits that do not look at the interface itself.
+```
+package p;
+  virtual hi v;
+  int n = $bits(v.b.s);
+endpackage
+```
+
 -Wignored-macro-paste
 Points out macro concatenation tokens that aren't actually concatenating anything due
 to whitespace on either side, or tokens that can't be concatenated in the first place.

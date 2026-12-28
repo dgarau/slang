@@ -71,6 +71,7 @@ target_sources(
           SemanticFacts.cpp
           SFormat.cpp
           Statement.cpp
+          VirtualIfaceTracking.cpp
           Symbol.cpp
           SystemSubroutine.cpp
           TimingControl.cpp

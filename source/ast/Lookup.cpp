@@ -1768,6 +1768,11 @@ void Lookup::selectChild(const Type& virtualInterface, SourceRange range,
     }
 
     lookupDownward(nameParts, unused, context, LookupFlags::None, result);
+
+    if (comp.isTrackingVirtualIfaces() && !nameParts.empty()) {
+        comp.noteVirtualIfaceRead(vit, nameParts.back().name.text, *context.scope,
+                                  result.nameRange);
+    }
 }
 
 const ClassType* Lookup::findClass(const NameSyntax& className, const ASTContext& context,

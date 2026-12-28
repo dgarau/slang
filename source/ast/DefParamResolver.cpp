@@ -7,6 +7,7 @@
 //------------------------------------------------------------------------------
 #include "slang/ast/ASTVisitor.h"
 #include "slang/ast/Compilation.h"
+#include "slang/ast/VirtualIfaceTracking.h"
 #include "slang/diagnostics/CompilationDiags.h"
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxTree.h"
@@ -530,13 +531,7 @@ private:
 
 } // namespace
 
-void Compilation::resolveDefParamsAndBinds() {
-    TimeTraceScope timeScope("resolveDefParamsAndBinds"sv, ""sv);
-
-    // Compute CST-level reachability so we can later skip definitions that
-    // can't contain defparams or bind directives.
-    auto reachabilityResult = ReachbilityGraph::compute(syntaxTrees);
-
+struct Compilation::OverrideState {
     struct OverrideEntry {
         OpaqueInstancePath path;
         const SyntaxNode* targetSyntax = nullptr;
@@ -546,14 +541,118 @@ void Compilation::resolveDefParamsAndBinds() {
         bool isImplicitString = false;
         OpaqueInstancePath defparamPath;
     };
-    SmallVector<OverrideEntry, 4> overrides;
 
     struct BindEntry {
         OpaqueInstancePath path;
         const ModuleDeclarationSyntax* definitionTarget = nullptr;
         BindDirectiveInfo info;
     };
+
+    SmallVector<OverrideEntry, 4> overrides;
     SmallVector<BindEntry> binds;
+    Diagnostics diags;
+    bool isComplete = false; // otherwise there was an error, and nothing is applied
+};
+
+void Compilation::applyOverrides(const OverrideState& state, Compilation& c, bool isFinal) {
+    if (isFinal) {
+        c.root->addDiags(state.diags);
+        if (!state.isComplete)
+            return;
+    }
+
+    auto getNodeFor = [](const OpaqueInstancePath& path, Compilation& c) {
+        HierarchyOverrideNode* node = &c.hierarchyOverrides;
+        for (auto& entry : path.entries)
+            node = &node->childNodes[entry];
+        return node;
+    };
+
+    for (auto& entry : state.overrides) {
+        if (!entry.targetSyntax)
+            continue;
+
+        SLANG_ASSERT(entry.defparamSyntax);
+
+        auto node = getNodeFor(entry.path, c);
+        HierarchyOverrideNode::ParamOverride newOverride{entry.value, nullptr,
+                                                         entry.defparamSyntax,
+                                                         entry.isImplicitString};
+        auto [it, inserted] = node->paramOverrides.emplace(entry.targetSyntax, newOverride);
+        if (inserted)
+            continue;
+
+        // If there are multiple defparams for the same parameter, the last one
+        // in source text wins. If they are in different compilation units the
+        // result is undefined, so we just keep the first one we found.
+        SLANG_ASSERT(it->second.defparam);
+        auto prevSyntax = it->second.defparam;
+        auto ignored = entry.defparamSyntax;
+        if (auto sm = c.getSourceManager()) {
+            auto isBefore = sm->isBeforeInCompilationUnit(
+                prevSyntax->sourceRange().start(), entry.defparamSyntax->sourceRange().start());
+            if (isBefore.value_or(false)) {
+                it->second = newOverride;
+                ignored = prevSyntax;
+            }
+        }
+
+        if (isFinal) {
+            auto& diag = c.root->addDiag(diag::DuplicateDefparam, ignored->sourceRange());
+            diag.addNote(diag::NoteDefparamUsed, it->second.defparam->sourceRange());
+        }
+    }
+
+    for (auto& entry : state.binds) {
+        if (entry.definitionTarget) {
+            if (!entry.path.empty()) {
+                // This is a nested definition, so we need to put the
+                // bind into the override node.
+                auto node = getNodeFor(entry.path, c);
+                node->binds.push_back({entry.info, entry.definitionTarget});
+            }
+            else {
+                auto def = c.getDefinition(*c.root, *entry.definitionTarget);
+                if (def) {
+                    // const_cast is fine; we accessed the private data of the compilation
+                    // through a public interface that added the const on top.
+                    const_cast<DefinitionSymbol*>(def)->bindDirectives.push_back(entry.info);
+                }
+            }
+        }
+        else {
+            auto node = getNodeFor(entry.path, c);
+            node->binds.push_back({entry.info, nullptr});
+        }
+    }
+}
+
+void Compilation::cloneInto(Compilation& c, const OverrideState* overrides) const {
+    c.diagsDisabled = true;
+    c.options = options;
+    for (auto& tree : syntaxTrees)
+        c.addSyntaxTree(tree);
+
+    if (overrides)
+        applyOverrides(*overrides, c, /* isFinal */ false);
+
+    if (vifTracking) {
+        c.vifTracking = std::make_unique<VirtualIfaceTracking>();
+        c.vifTracking->choices = vifTracking->choices;
+    }
+}
+
+std::shared_ptr<const Compilation::OverrideState> Compilation::resolveDefParamsAndBinds() {
+    TimeTraceScope timeScope("resolveDefParamsAndBinds"sv, ""sv);
+
+    // Compute CST-level reachability so we can later skip definitions that
+    // can't contain defparams or bind directives.
+    auto reachabilityResult = ReachbilityGraph::compute(syntaxTrees);
+
+    using BindEntry = OverrideState::BindEntry;
+    auto state = std::make_shared<OverrideState>();
+    auto& overrides = state->overrides;
+    auto& binds = state->binds;
 
     auto getActiveTargetedBinds = [&] {
         ActiveTargetedBinds result;
@@ -572,82 +671,6 @@ void Compilation::resolveDefParamsAndBinds() {
             }
         }
         return result;
-    };
-
-    auto getNodeFor = [](const OpaqueInstancePath& path, Compilation& c) {
-        HierarchyOverrideNode* node = &c.hierarchyOverrides;
-        for (auto& entry : path.entries)
-            node = &node->childNodes[entry];
-        return node;
-    };
-
-    auto copyStateInto = [&](Compilation& c, bool isFinal) {
-        for (auto& entry : overrides) {
-            if (!entry.targetSyntax)
-                continue;
-
-            SLANG_ASSERT(entry.defparamSyntax);
-
-            auto node = getNodeFor(entry.path, c);
-            HierarchyOverrideNode::ParamOverride newOverride{entry.value, nullptr,
-                                                             entry.defparamSyntax,
-                                                             entry.isImplicitString};
-            auto [it, inserted] = node->paramOverrides.emplace(entry.targetSyntax, newOverride);
-            if (inserted)
-                continue;
-
-            // If there are multiple defparams for the same parameter, the last one
-            // in source text wins. If they are in different compilation units the
-            // result is undefined, so we just keep the first one we found.
-            SLANG_ASSERT(it->second.defparam);
-            auto prevSyntax = it->second.defparam;
-            auto ignored = entry.defparamSyntax;
-            if (auto sm = c.getSourceManager()) {
-                auto isBefore = sm->isBeforeInCompilationUnit(
-                    prevSyntax->sourceRange().start(), entry.defparamSyntax->sourceRange().start());
-                if (isBefore.value_or(false)) {
-                    it->second = newOverride;
-                    ignored = prevSyntax;
-                }
-            }
-
-            if (isFinal) {
-                auto& diag = c.root->addDiag(diag::DuplicateDefparam, ignored->sourceRange());
-                diag.addNote(diag::NoteDefparamUsed, it->second.defparam->sourceRange());
-            }
-        }
-
-        for (auto& entry : binds) {
-            if (entry.definitionTarget) {
-                if (!entry.path.empty()) {
-                    // This is a nested definition, so we need to put the
-                    // bind into the override node.
-                    auto node = getNodeFor(entry.path, c);
-                    node->binds.push_back({entry.info, entry.definitionTarget});
-                }
-                else {
-                    auto def = c.getDefinition(*c.root, *entry.definitionTarget);
-                    if (def) {
-                        // const_cast is fine; we accessed the private data of the compilation
-                        // through a public interface that added the const on top.
-                        const_cast<DefinitionSymbol*>(def)->bindDirectives.push_back(entry.info);
-                    }
-                }
-            }
-            else {
-                auto node = getNodeFor(entry.path, c);
-                node->binds.push_back({entry.info, nullptr});
-            }
-        }
-    };
-
-    auto cloneInto = [&](Compilation& c) {
-        c.diagsDisabled = true;
-        c.options = options;
-        for (auto& tree : syntaxTrees)
-            c.addSyntaxTree(tree);
-
-        copyStateInto(c, false);
     };
 
     size_t numBindsSaved = 0;
@@ -877,7 +900,7 @@ void Compilation::resolveDefParamsAndBinds() {
 
     auto checkProblem = [&](const DefParamVisitor& visitor) {
         if (visitor.hierarchyProblem) {
-            auto& diag = root->addDiag(diag::MaxInstanceDepthExceeded,
+            auto& diag = state->diags.add(*root, diag::MaxInstanceDepthExceeded,
                                        visitor.hierarchyProblem->location);
             diag << visitor.hierarchyProblem->getDefinition().getKindString();
             diag << options.maxInstanceDepth;
@@ -921,7 +944,7 @@ void Compilation::resolveDefParamsAndBinds() {
 
         {
             Compilation initialClone({}, defaultLibPtr);
-            cloneInto(initialClone);
+            cloneInto(initialClone, state.get());
             auto activeTargetedBinds = getActiveTargetedBinds();
 
             while (true) {
@@ -929,7 +952,7 @@ void Compilation::resolveDefParamsAndBinds() {
                                   generateLevel, reachabilityResult, activeTargetedBinds);
                 initialClone.getRoot(/* skipDefParamsAndBinds */ true).visit(v);
                 if (checkProblem(v))
-                    return;
+                    return state;
 
                 currBlocksSeen = v.numBlocksSeen;
                 if (v.found.size() > numDefParamsSeen ||
@@ -971,14 +994,14 @@ void Compilation::resolveDefParamsAndBinds() {
         bool allSame = true;
         for (uint32_t i = 0; i < options.maxDefParamSteps; i++) {
             Compilation c({}, defaultLibPtr);
-            cloneInto(c);
+            cloneInto(c, state.get());
             auto activeTargetedBinds = getActiveTargetedBinds();
 
             DefParamVisitor v(options.maxInstanceDepth, options.maxDefParamBlocks, generateLevel,
                               reachabilityResult, activeTargetedBinds);
             c.getRoot(/* skipDefParamsAndBinds */ true).visit(v);
             if (checkProblem(v))
-                return;
+                return state;
 
             // The next level starts from the hierarchy that the settled values give.
             currBlocksSeen = v.numBlocksSeen;
@@ -993,7 +1016,7 @@ void Compilation::resolveDefParamsAndBinds() {
                     auto syntax = v.found.empty() ? overrides.back().defparamSyntax
                                                   : v.found.back()->getSyntax();
                     if (syntax)
-                        root->addDiag(diag::DefParamCycle, syntax->sourceRange());
+                        state->diags.add(*root, diag::DefParamCycle, syntax->sourceRange());
                 }
             }
 
@@ -1021,22 +1044,22 @@ void Compilation::resolveDefParamsAndBinds() {
                                          OpaqueInstancePath(*v.found[j]).entries))) {
                     allSame = false;
                     if (i == options.maxDefParamSteps - 1)
-                        root->addDiag(diag::DefParamCycle, getRange());
+                        state->diags.add(*root, diag::DefParamCycle, getRange());
                     break;
                 }
 
                 if (prevEntry.targetSyntax && targetNode && prevEntry.targetSyntax != targetNode) {
-                    auto& diag = root->addDiag(diag::DefParamTargetChange, getRange());
+                    auto& diag = state->diags.add(*root, diag::DefParamTargetChange, getRange());
                     diag << prevEntry.pathStr;
                     diag << target->getHierarchicalPath();
-                    return;
+                    return state;
                 }
 
                 // Use isIdentical so that values like NaN still compare as settled.
                 if (!prevEntry.value.isIdentical(v.found[j]->getValue())) {
                     allSame = false;
                     if (i == options.maxDefParamSteps - 1)
-                        root->addDiag(diag::DefParamCycle, getRange());
+                        state->diags.add(*root, diag::DefParamCycle, getRange());
                     break;
                 }
             }
@@ -1055,8 +1078,8 @@ void Compilation::resolveDefParamsAndBinds() {
             break;
     }
 
-    // We have our final overrides; copy them into the main compilation unit.
-    copyStateInto(*this, true);
+    state->isComplete = true;
+    return state;
 }
 
 } // namespace slang::ast

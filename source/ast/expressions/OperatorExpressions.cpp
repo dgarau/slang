@@ -1672,6 +1672,13 @@ Expression& ConditionalExpression::fromSyntax(Compilation& comp,
         }
     }
 
+    if (comp.isTrackingVirtualIfaces() && good) {
+        if (auto t = comp.createVifForConditional(*result->type, *lt, *rt, syntax,
+                                                       *context.scope, syntax.sourceRange())) {
+            result->type = t;
+        }
+    }
+
     if (!good) {
         auto& diag = context.addDiag(diag::BadConditionalExpression, syntax.question.location());
         diag << *lt << *rt;

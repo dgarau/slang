@@ -16,6 +16,8 @@
 
 namespace slang::ast {
 
+struct VirtualIfaceNode;
+
 class FieldSymbol;
 class InstanceSymbol;
 class ModportSymbol;
@@ -560,6 +562,13 @@ public:
     /// True if the interface was looked up in the library that the type is written in,
     /// because the configuration of the design has no library list.
     bool isFromOwnLibrary = false;
+
+    /// If the compilation tracks virtual interfaces: the interface that the type is written
+    /// with, which its body need not be, the node of the type, and where it is written.
+    const InstanceSymbol* identity = nullptr;
+    VirtualIfaceNode* node = nullptr;
+    const syntax::VirtualInterfaceTypeSyntax* syntax = nullptr;
+    const Scope* scope = nullptr;
 
     VirtualInterfaceType(const InstanceSymbol& iface, const ModportSymbol* modport,
                          bool isRealIface, SourceLocation loc) :

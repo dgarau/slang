@@ -541,6 +541,15 @@ void SubroutineSymbol::setOverride(const SubroutineSymbol& parentMethod) const {
     checkVirtualMethodMatch(*scope, parentMethod, *this);
 }
 
+// A type in a method and in its prototype, or in the method that it overrides, is one place for a
+// virtual interface that is passed.
+static void joinVirtualIfaces(const Scope& scope, const Type& a, const Type& b,
+                              SourceLocation location) {
+    auto& comp = scope.getCompilation();
+    comp.noteVirtualIfaceFlow(a, b, nullptr, scope, {location, location});
+    comp.noteVirtualIfaceFlow(b, a, nullptr, scope, {location, location});
+}
+
 void SubroutineSymbol::checkVirtualMethodMatch(const Scope& scope,
                                                const SubroutineSymbol& parentMethod,
                                                const SubroutineSymbol& derivedMethod) {
@@ -575,6 +584,8 @@ void SubroutineSymbol::checkVirtualMethodMatch(const Scope& scope,
         return;
     }
 
+    joinVirtualIfaces(scope, retType, parentRetType, derivedMethod.location);
+
     auto parentArgs = parentMethod.arguments;
     if (derivedMethod.arguments.size() != parentArgs.size()) {
         auto& diag = scope.addDiag(diag::VirtualArgCountMismatch, derivedMethod.location);
@@ -598,6 +609,7 @@ void SubroutineSymbol::checkVirtualMethodMatch(const Scope& scope,
         // Types must match.
         const Type& dt = da->getType();
         const Type& pt = pa->getType();
+        joinVirtualIfaces(scope, dt, pt, derivedMethod.location);
         if (!dt.isMatching(pt) && !dt.isError() && !pt.isError()) {
             auto& diag = scope.addDiag(diag::VirtualArgTypeMismatch, da->location);
             diag << da->name << dt << pt;
@@ -1302,6 +1314,8 @@ bool MethodPrototypeSymbol::checkMethodMatch(const Scope& scope,
         return false;
     }
 
+    joinVirtualIfaces(scope, defRetType, protoRetType, method.location);
+
     auto defArgs = method.getArguments();
     auto protoArgs = arguments;
     if (defArgs.size() != protoArgs.size()) {
@@ -1331,6 +1345,7 @@ bool MethodPrototypeSymbol::checkMethodMatch(const Scope& scope,
         // Types must match.
         const Type& dt = da->getType();
         const Type& pt = pa->getType();
+        joinVirtualIfaces(scope, dt, pt, method.location);
         if (!dt.isMatching(pt) && !dt.isError() && !pt.isError()) {
             auto& diag = scope.addDiag(diag::MethodArgTypeMismatch, da->location);
             diag << da->name << dt << pt;

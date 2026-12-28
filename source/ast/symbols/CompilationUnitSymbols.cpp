@@ -779,11 +779,11 @@ const ConfigRule* ConfigBlockSymbol::findRuleFromSyntax(const syntax::SyntaxNode
 }
 
 const ConfigBlockSymbol::InstanceOverride* ConfigBlockSymbol::findInstanceNode(
-    const InstanceSymbol& root, const Scope& startScope) const {
+    const InstanceSymbol& root, const Scope& startScope, const InstanceOverride* startNode) const {
 
     auto& overrides = getInstanceOverrides();
     auto rootIt = overrides.find(root.getDefinition().name);
-    if (rootIt == overrides.end())
+    if (rootIt == overrides.end() && !startNode)
         return nullptr;
 
     // Walk up our parent stack and record each symbol so we can walk
@@ -806,7 +806,7 @@ const ConfigBlockSymbol::InstanceOverride* ConfigBlockSymbol::findInstanceNode(
             return nullptr;
     }
 
-    auto node = &rootIt->second;
+    auto node = startNode ? startNode : &rootIt->second;
     for (auto it = parentStack.rbegin(); it != parentStack.rend(); ++it) {
         node = node->findChild(**it);
         if (!node)

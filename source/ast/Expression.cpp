@@ -22,6 +22,11 @@ namespace slang::ast {
 using namespace parsing;
 using namespace syntax;
 
+static VirtualIfaceNode* getVifNode(const Type& type) {
+    auto vit = type.getCanonicalType().as_if<VirtualInterfaceType>();
+    return vit ? vit->node : nullptr;
+}
+
 struct Expression::EvalVisitor {
     template<typename T>
     ConstantValue visit(const T& expr, EvalContext& context) {
@@ -454,6 +459,8 @@ const Expression& Expression::bindRefArg(const Type& lhs, bitmask<VariableFlags>
         return badExpr(comp, &expr);
     }
 
+    comp.noteVirtualIfaceFlow(lhs, *expr.type, nullptr, *context.scope, expr.sourceRange);
+    comp.noteVirtualIfaceFlow(*expr.type, lhs, nullptr, *context.scope, expr.sourceRange);
     if (!lhs.isEquivalent(*expr.type)) {
         auto& diag = context.addDiag(diag::RefTypeMismatch, expr.sourceRange);
         diag << *expr.type << lhs;
@@ -477,8 +484,17 @@ const Expression& Expression::bindArgument(const Type& argType, ArgumentDirectio
         case ArgumentDirection::In:
             return bindRValue(argType, syntax, {}, context);
         case ArgumentDirection::Out:
-        case ArgumentDirection::InOut:
-            return bindLValue(syntax, argType, context, direction == ArgumentDirection::InOut);
+        case ArgumentDirection::InOut: {
+            const bool isInOut = direction == ArgumentDirection::InOut;
+            auto& result = bindLValue(syntax, argType, context, isInOut);
+            // What goes in is not converted.
+            if (isInOut && result.kind == ExpressionKind::Assignment) {
+                context.getCompilation().noteVirtualIfaceFlow(
+                    argType, *result.as<AssignmentExpression>().left().type, nullptr,
+                    *context.scope, result.sourceRange);
+            }
+            return result;
+        }
         case ArgumentDirection::Ref:
             return bindRefArg(argType, argFlags, syntax, context);
     }
@@ -1407,6 +1423,7 @@ Expression& Expression::bindLookupResult(Compilation& comp, LookupResult& result
                                                                nullptr,
                                                                /* isRealIface */ true,
                                                                result.nameRange.start());
+                type->node = getVifNode(*accessViaExpr->type);
                 expr = comp.emplace<MemberAccessExpression>(*type, *accessViaExpr, *symbol,
                                                             result.nameRange);
                 break;
@@ -1426,9 +1443,11 @@ Expression& Expression::bindLookupResult(Compilation& comp, LookupResult& result
 
                 if (elem && elem->kind == SymbolKind::Instance &&
                     elem->as<InstanceSymbol>().isInterface()) {
-                    const Type* type = comp.emplace<VirtualInterfaceType>(
+                    auto elemType = comp.emplace<VirtualInterfaceType>(
                         elem->as<InstanceSymbol>(), nullptr,
                         /* isRealIface */ true, result.nameRange.start());
+                    elemType->node = getVifNode(*accessViaExpr->type);
+                    const Type* type = elemType;
                     type = &FixedSizeUnpackedArrayType::fromDims(comp, context, *type, dims,
                                                                  result.nameRange);
                     expr = comp.emplace<MemberAccessExpression>(*type, *accessViaExpr, *symbol,
@@ -1450,6 +1469,8 @@ Expression& Expression::bindLookupResult(Compilation& comp, LookupResult& result
                     auto type = comp.emplace<VirtualInterfaceType>(
                         vit.iface, &symbol->as<ModportSymbol>(),
                         /* isRealIface */ false, result.nameRange.start());
+                    type->node = vit.node;
+                    type->identity = vit.identity;
                     expr = &convertAssignment(context, *type, *accessViaExpr, result.nameRange);
                     break;
                 }
@@ -1465,11 +1486,13 @@ Expression& Expression::bindLookupResult(Compilation& comp, LookupResult& result
                 if (auto nested = nestedModportInstance(result, vit.iface, *symbol)) {
                     auto subType = comp.emplace<VirtualInterfaceType>(
                         *nested, nullptr, /* isRealIface */ true, result.nameRange.start());
+                    subType->node = vit.node;
                     auto& subExpr = *comp.emplace<MemberAccessExpression>(
                         *subType, *accessViaExpr, *nested, result.nameRange);
                     auto type = comp.emplace<VirtualInterfaceType>(
                         *nested, &symbol->as<ModportSymbol>(),
                         /* isRealIface */ false, result.nameRange.start());
+                    type->node = vit.node;
                     expr = &convertAssignment(context, *type, subExpr, result.nameRange);
                     break;
                 }
@@ -1792,12 +1815,15 @@ Expression* Expression::tryBindInterfaceRef(const ASTContext& context,
         }
 
         const InstanceBodySymbol* targetBody = nullptr;
+        const VirtualIfaceNode* targetNode = nullptr;
         if (targetType) {
             auto t = &targetType->getCanonicalType();
             while (t->isUnpackedArray())
                 t = &t->getArrayElementType()->getCanonicalType();
-            if (t->isVirtualInterface() && !t->as<VirtualInterfaceType>().isRealIface)
+            if (t->isVirtualInterface() && !t->as<VirtualInterfaceType>().isRealIface) {
                 targetBody = &t->as<VirtualInterfaceType>().iface.body;
+                targetNode = t->as<VirtualInterfaceType>().node;
+            }
         }
 
         SmallVector<const InstanceSymbol*, 4> leaves;
@@ -1806,13 +1832,21 @@ Expression* Expression::tryBindInterfaceRef(const ASTContext& context,
         else if (iface->parentInstance)
             leaves.push_back(iface->parentInstance);
 
+        if (targetType && comp.isTrackingVirtualIfaces()) {
+            auto real = comp.emplace<VirtualInterfaceType>(*iface->parentInstance, nullptr,
+                                                           /* isRealIface */ true,
+                                                           sourceRange.start());
+            comp.noteVirtualIfaceFlow(*targetType, *real, origSymbol, *context.scope,
+                                      sourceRange);
+        }
+
         // Config rules can change instances inside the interface, but those
         // instances might not have been created yet, so check this later. Every
         // element of an instance array is noted: each can be bound on its own.
         for (auto inst : leaves) {
             if (inst->resolvedConfig) {
                 comp.noteConfiguredVirtualIfaceAssignment(inst->body, targetBody, *context.scope,
-                                                          sourceRange);
+                                                          sourceRange, targetNode);
             }
         }
     }
