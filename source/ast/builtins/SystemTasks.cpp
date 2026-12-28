@@ -598,6 +598,8 @@ public:
         // Warn when the result of $cast is statically deterministic.
         auto& destType = *args[0]->type;
         auto& srcType = *args[1]->type;
+        comp.noteVirtualIfaceFlow(destType, srcType, args[1]->getSymbolReference(),
+                                  *context.scope, args[1]->sourceRange);
 
         auto reportWarning = [&](bool succeed) {
             auto& diag = context.addDiag(diag::DynamicCastConst, range) << srcType << destType;

@@ -35,6 +35,7 @@ add_executable(
   ast/SubroutineTests.cpp
   ast/SystemFuncTests.cpp
   ast/TypeTests.cpp
+  ast/VirtualIfaceTests.cpp
   ast/WarningTests.cpp
   parsing/CSTSerializerTests.cpp
   parsing/DiagnosticTests.cpp

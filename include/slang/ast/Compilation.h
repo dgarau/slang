@@ -54,6 +54,10 @@ struct AssertionInstanceDetails;
 struct ConfigRule;
 struct EnumDeclaration;
 struct ResolvedConfig;
+struct VirtualIfaceContext;
+struct VirtualIfaceNode;
+struct VirtualIfaceTracking;
+class VirtualInterfaceType;
 
 enum class IntegralFlags : uint8_t;
 enum class SymbolIndex : uint32_t;
@@ -943,13 +947,53 @@ public:
     /// instances bound otherwise than in that body.
     void noteConfiguredVirtualIfaceAssignment(const InstanceBodySymbol& iface,
                                               const InstanceBodySymbol* target,
-                                              const Scope& scope, SourceRange range);
+                                              const Scope& scope, SourceRange range,
+                                              const VirtualIfaceNode* node);
 
     /// Creates the configuration a virtual interface type's body is bound under
     /// (SVMake FIELD-d2): the design's configuration when every top instance is bound
     /// under a config block with the same library list and cell rules, otherwise nullptr.
     /// The result's root instance is @a virtualInstance itself.
-    const ResolvedConfig* createVirtualIfaceConfig(const InstanceSymbol& virtualInstance);
+    const ResolvedConfig* createVirtualIfaceConfig(const InstanceSymbol& virtualInstance,
+                                                   const VirtualIfaceContext* context = nullptr);
+
+    /// True if virtual interface types can have bodies that differ by the instances that are
+    /// assigned to them, so that these assignments have to be known (SVMake K-4788).
+    bool isTrackingVirtualIfaces() const { return vifTracking != nullptr; }
+
+    /// Returns false if the given instance is known not to get into any virtual interface type
+    /// with the given body. The two have the same type, but what is inside of them comes from
+    /// different libraries.
+    bool canArriveInVirtualIface(const InstanceSymbol& inst, const InstanceBodySymbol& body) const;
+
+    const InstanceSymbol& getVirtualIfaceRepresentative(const InstanceSymbol& body) const;
+    VirtualIfaceNode& getVirtualIfaceNode(const Scope& scope, const void* syntax, char kind);
+
+    /// Notes that values of one type get into another one, where that can be virtual interfaces.
+    void noteVirtualIfaceFlow(const Type& to, const Type& from, const Symbol* symbol,
+                              const Scope& scope, SourceRange range) {
+        if (vifTracking)
+            noteVirtualIfaceFlowImpl(to, from, symbol, scope, range);
+    }
+
+    void compareVirtualIfaceKeys(bool on);
+    void noteVirtualIfaceMatch(const VirtualInterfaceType& a, const VirtualInterfaceType& b);
+
+    const Type& createTrackedVif(const VirtualInterfaceType& type, VirtualIfaceNode& node,
+                                 bool isShared);
+    const Type& createVifForSpecialization(const Type& type, const Type& spec, size_t index);
+    void noteVifInSpecialization(const Type& type, const Type& spec, size_t index);
+    const Type* createVifForConditional(const Type& result, const Type& left, const Type& right,
+                                        const syntax::SyntaxNode& syntax, const Scope& scope,
+                                        SourceRange range);
+
+    /// Warns about a read through a virtual interface type in which nothing arrives, if the
+    /// configurations of the design give different answers for it.
+    void noteVirtualIfaceRead(const VirtualInterfaceType& type, std::string_view member,
+                              const Scope& scope, SourceRange range);
+
+    /// True if the instance is the body of a virtual interface type, or in one.
+    static bool isInVirtualIface(const InstanceSymbol& instance);
 
     /// Adds a set of diagnostics to the compilation's list of semantic diagnostics.
     void addDiagnostics(const Diagnostics& diagnostics);
@@ -1233,7 +1277,13 @@ private:
     void checkModportExports(
         std::span<const std::pair<const InterfacePortSymbol*, const ModportSymbol*>> modports);
     void checkElemTimeScales();
-    void resolveDefParamsAndBinds();
+
+    /// What defparams and binds come to, found before the design is elaborated.
+    struct OverrideState;
+    std::shared_ptr<const OverrideState> resolveDefParamsAndBinds();
+    static void applyOverrides(const OverrideState& state, Compilation& c, bool isFinal);
+    void cloneInto(Compilation& c, const OverrideState* overrides) const;
+
     const ResolvedConfig* getUnitBindConfig(const Scope& scope);
 
     // Returns true if a rule of the config block can give an instance another library list
@@ -1249,6 +1299,14 @@ private:
                                const ResolvedBind& resolvedBind);
     void checkVirtualIfaceInstance(const InstanceSymbol& instance);
     void checkConfiguredVirtualIfaceAssignments();
+    void noteVirtualIfaceFlowImpl(const Type& to, const Type& from, const Symbol* symbol,
+                                  const Scope& scope, SourceRange range);
+    void resolveVirtualIfaceChoices(std::shared_ptr<const OverrideState>& overrides);
+    const syntax::SyntaxNode* findVirtualIfaceArrivals(const OverrideState* overrides);
+    void chooseVirtualIfaces(VirtualIfaceTracking& result);
+    void checkVirtualIfaceArrivals();
+    void noteVirtualIfaceArrivals(Diagnostic& diag, const VirtualIfaceNode& node,
+                                  const InstanceSymbol& inst);
     InstanceSideEffects& getOrAddSideEffects(const Symbol& instanceBody);
     void noteCannotCache(const Scope& scope);
     DefinitionLookupResult lookupDefinition(std::string_view name, const Scope& scope,
@@ -1441,6 +1499,7 @@ private:
         const InstanceBodySymbol* target;
         not_null<const Scope*> scope;
         SourceRange range;
+        const VirtualIfaceNode* node;
     };
     std::vector<ConfiguredVirtualIfaceAssignment> configuredVirtualIfaceAssignments;
 
@@ -1453,6 +1512,9 @@ private:
     // of each top if all of them say the same, otherwise empty.
     std::vector<const ConfigBlockSymbol*> virtualIfaceConfigBlocks;
     std::span<const SourceLibrary* const> virtualIfaceLiblist;
+
+    // Only there if virtual interface types can have bodies that differ.
+    std::unique_ptr<VirtualIfaceTracking> vifTracking;
 
     // The number of top definitions, set before any instance is created.
     size_t numTopDefs = 0;

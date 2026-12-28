@@ -1401,6 +1401,14 @@ const Type& VirtualInterfaceType::fromSyntax(const ASTContext& context,
     auto result = comp.emplace<VirtualInterfaceType>(*iface, modport, /* isRealIface */ false, loc);
     result->isFromOwnLibrary = comp.isFoundInOwnLibrary(def->as<DefinitionSymbol>(),
                                                         *context.scope);
+    if (comp.isTrackingVirtualIfaces() && !context.scope->isUninstantiated()) {
+        result->syntax = &syntax;
+        result->scope = context.scope;
+        result->identity = &comp.getVirtualIfaceRepresentative(*iface);
+        return comp.createTrackedVif(*result,
+                                     comp.getVirtualIfaceNode(*context.scope, &syntax, 'T'),
+                                     !context.scope->getContainingInstance());
+    }
     return *result;
 }
 

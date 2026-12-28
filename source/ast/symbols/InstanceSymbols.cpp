@@ -241,13 +241,15 @@ void resolveInstanceOverrides(const ResolvedConfig& resolvedConfig, const ASTCon
                               const BindDirectiveInfo* bindInfo = nullptr) {
     // A virtual interface body has no place in the design hierarchy, so no instance
     // path rule can select anything in it (SVMake FIELD-d2).
-    if (resolvedConfig.isVirtualIface || resolvedConfig.isOutsideRoot)
+    if ((resolvedConfig.isVirtualIface && !resolvedConfig.instanceNode) ||
+        resolvedConfig.isOutsideRoot) {
         return;
+    }
 
     // If we find a node with children then there's more
     // work to figure out each individual instance.
-    auto overrideNode = resolvedConfig.useConfig.findInstanceNode(resolvedConfig.rootInstance,
-                                                                  *context.scope);
+    auto overrideNode = resolvedConfig.useConfig.findInstanceNode(
+        resolvedConfig.rootInstance, *context.scope, resolvedConfig.instanceNode);
     if (!overrideNode || overrideNode->childNodes.empty())
         return;
 
@@ -393,7 +395,8 @@ InstanceSymbol& InstanceSymbol::createDefault(Compilation& comp, const Definitio
 
 const InstanceSymbol* InstanceSymbol::createVirtual(
     const ASTContext& context, SourceLocation loc, const DefinitionSymbol& definition,
-    const ParameterValueAssignmentSyntax* paramAssignments) {
+    const ParameterValueAssignmentSyntax* paramAssignments,
+    const VirtualIfaceContext* configContext) {
 
     // A virtual interface type inside an instance can create another instance
     // that does the same thing, recursing forever (e.g. a parameter that defaults
@@ -433,7 +436,7 @@ const InstanceSymbol* InstanceSymbol::createVirtual(
     // Bind the body's nested instances under the design's configuration, if there is one,
     // as the configuration binds them by default (SVMake FIELD-d2): its liblist, its cell
     // rules and the parent-library fallback apply; instance path rules do not.
-    result.resolvedConfig = comp.createVirtualIfaceConfig(result);
+    result.resolvedConfig = comp.createVirtualIfaceConfig(result, configContext);
 
     // Allow the compilation to cache this virtual interface instance.
     auto& listed = comp.getOrAddVirtualIface(result);

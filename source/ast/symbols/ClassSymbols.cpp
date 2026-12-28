@@ -1384,9 +1384,28 @@ const Type* GenericClassDefSymbol::getSpecializationImpl(
             return it->second;
     }
     else {
+        comp.compareVirtualIfaceKeys(true);
         auto [it, inserted] = specMap.emplace(key, classType);
+        comp.compareVirtualIfaceKeys(false);
         classType->listedAs = &it->second->as<ClassType>();
         classType->listedAs->noteRequest(*context.scope);
+
+        if (comp.isTrackingVirtualIfaces()) {
+            // Every design that has this class uses the types that it is specialized with.
+            for (size_t i = 0; i < paramSymbols.size(); i++) {
+                if (paramSymbols[i]->kind != SymbolKind::TypeParameter)
+                    continue;
+
+                auto& target = const_cast<Symbol*>(paramSymbols[i])
+                                   ->as<TypeParameterSymbol>()
+                                   .targetType;
+                comp.noteVifInSpecialization(target.getType(), *classType->listedAs, i);
+                if (inserted) {
+                    target.setType(
+                        comp.createVifForSpecialization(target.getType(), *classType, i));
+                }
+            }
+        }
         if (!inserted)
             return it->second;
         specOrder.push_back(classType);

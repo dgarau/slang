@@ -3669,8 +3669,9 @@ endmodule
     CHECK(r16.total == 0);
     CHECK(lib16 == "lib1");
 
-    // D20 a liblist rule on an ancestor: u_m.i.j and u_m.k.g.ja bind lib2's J, the virtual
-    // bodies lib1's (fallback).
+    // D20 a liblist rule on an ancestor: lists are inherited downward (33.4.1.5), and the types
+    // stand in the same instance as u_m.i and u_m.k, so they all bind lib2's J. Refused before
+    // SVMake K-4941.
     constexpr std::string_view source20 = R"(
 interface J #(parameter int W = 1);
     logic [W-1:0] a;
@@ -3698,13 +3699,12 @@ module top;
 endmodule
 )";
     auto [r20, lib20] = vifTwoLibraries(
-        "config cfg; design top; instance top.u_m liblist lib2 lib1; endconfig", source20);
-    CHECK(r20.nested == 2);
-    CHECK(r20.nestedBindingNotes == 2);
-    CHECK(r20.total == 2);
+        "config cfg; design top; instance top.u_m liblist lib2 lib1; endconfig", source20, {},
+        "top.u_m.vi");
+    CHECK(r20.total == 0);
+    CHECK(lib20 == "lib2");
 
-    // D20b the same at depth two, below a pair that agrees: x.k is lib1's K on both sides,
-    // x.k.j differs.
+    // D20b the same at depth two: x.k is lib1's K on both sides, x.k.j lib2's J.
     auto [r20b, lib20b] = vifTwoLibraries(
         "config cfg; design top; instance top.u_m liblist lib2 lib1; endconfig", R"(
 interface J #(parameter int W = 1);
@@ -3725,12 +3725,11 @@ module top;
     m u_m();
 endmodule
 )");
-    CHECK(r20b.nested == 1);
-    CHECK(r20b.nestedBindingNotes == 1);
-    CHECK(r20b.total == 1);
+    CHECK(r20b.total == 0);
 
     // D21 a nested use of another library's same-named cell, on an instance named after its
-    // definition: the virtual body's j has the path top.I2.j too, and no instance rule may reach it.
+    // definition: the clause selects the j of that instance (33.4.1.3), and the type holds nothing
+    // else (25.9). Refused before SVMake K-4788.
     auto [r21, lib21] = vifTwoLibraries(
         "config cfg; design top; instance top.I2.j use lib2.J; endconfig", R"(
 interface J #(parameter int W = 1);
@@ -3746,10 +3745,27 @@ module top;
 endmodule
 )",
         {}, "top.vi");
-    CHECK(r21.nested == 1);
-    CHECK(r21.nestedBindingNotes == 1);
-    CHECK(r21.total == 1);
-    CHECK(lib21 == "lib1");
+    CHECK(r21.total == 0);
+    CHECK(lib21 == "lib2");
+
+    // D21b nothing is assigned to the type: its j has the path top.I2.j too, but an instance rule
+    // is for an instance, so this is the j of the list.
+    auto [r21b, lib21b] = vifTwoLibraries(
+        "config cfg; design top; instance top.I2.j use lib2.J; endconfig", R"(
+interface J #(parameter int W = 1);
+    logic [W-1:0] a;
+endinterface
+interface I2;
+    J j();
+endinterface
+module top;
+    I2 I2();
+    virtual I2 vi;
+endmodule
+)",
+        {}, "top.vi");
+    CHECK(r21b.total == 0);
+    CHECK(lib21b == "lib1");
 
     // D23 a comparison is not an assignment: R2b does not apply.
     auto [r23, lib23] = vifTwoLibraries(
@@ -3863,9 +3879,9 @@ endmodule
         CHECK(r28.total == 0);
     }
 
-    // D27 (closing review C2) a liblist rule on the interface instance itself: the real i.j
-    // binds lib2's J by the rule's liblist, the virtual body lib1's (no instance-path rule
-    // reaches it; the parent's library). Not an undecided rule, so R2b refuses it.
+    // D27 (closing review C2) a liblist rule on the interface instance itself: i.j inherits the
+    // list (33.4.1.5) and binds lib2's J, and so it does in the type that holds i. Refused before
+    // SVMake K-4788.
     auto [r27, lib27] = vifTwoLibraries(
         "config cfg; design top; instance top.i liblist lib2 lib1; endconfig", R"(
 interface J #(parameter int W = 1);
@@ -3882,10 +3898,9 @@ endmodule
 )",
         {}, "top.vi");
     CHECK(r27.rule == 0);
-    CHECK(r27.nested == 1);
-    CHECK(r27.nestedBindingNotes == 1);
-    CHECK(r27.total == 1);
-    CHECK(lib27 == "lib1");
+    CHECK(r27.nested == 0);
+    CHECK(r27.total == 0);
+    CHECK(lib27 == "lib2");
 }
 
 TEST_CASE("Configs with virtual interfaces: a bound instance (SVMake FIELD-d2)") {
@@ -3918,9 +3933,9 @@ endmodule
 
 TEST_CASE("Configs with virtual interfaces: the fallback picks another cell (SVMake FIELD-d2t)") {
     // D25b (closing review C1) three libraries: c (highest priority) holds an 8-bit J, a the
-    // design and the config, b a 4-bit J. The design's liblist (a) resolves no J in the virtual
-    // body, so it falls back to the config-less lookup and takes c's J; the instance's own
-    // liblist (a b) binds b's J. R2b refuses vi = i once.
+    // design and the config, b a 4-bit J. The design's liblist (a) resolves no J, and the library
+    // order would take c's. But the type stands in tb.u, whose own liblist (a b) binds b's J, as
+    // it does for tb.u.i. Refused before SVMake K-4941.
     auto libC = std::make_unique<SourceLibrary>("c", 1);
     auto libA = std::make_unique<SourceLibrary>("a", 2);
     auto libB = std::make_unique<SourceLibrary>("b", 3);
@@ -3958,9 +3973,8 @@ endmodule
 
     auto r = countVifDiags(compilation.getAllDiagnostics());
     CHECK(r.rule == 0);
-    CHECK(r.nested == 1);
-    CHECK(r.nestedBindingNotes == 1);
-    CHECK(r.total == 1);
+    CHECK(r.nested == 0);
+    CHECK(r.total == 0);
 
     auto& root = compilation.getRoot();
     auto& real = root.lookupName<InstanceSymbol>("tb.u.i.j");
@@ -3969,7 +3983,7 @@ endmodule
     auto& vit = var.getType().getCanonicalType().as<VirtualInterfaceType>();
     auto j = vit.iface.body.find("j");
     REQUIRE(j);
-    CHECK(j->as<InstanceSymbol>().getDefinition().sourceLibrary.name == "c");
+    CHECK(j->as<InstanceSymbol>().getDefinition().sourceLibrary.name == "b");
 }
 
 TEST_CASE("Copies of a bind in designs with different configs") {
@@ -4400,10 +4414,10 @@ module t3; hi #(1) c(); hi #(2) e(); p::C o; initial begin o = new; o.v = c; end
     CHECK(errorsOfDesigns(iface + bind + package + tops, {"c1:config", "c2:config"}).empty());
     CHECK(errorsOfDesigns(iface + bind + package + tops, {"c2:config", "c3:config"}).empty());
 
-    // Another child that the configs bind differently.
-    CHECK(errorsOfDesigns(iface + "ck k(); " + bind + package + tops,
-                          {"c1:config", "c2:config"}) ==
-          std::vector<DiagCode>{diag::VirtualIfaceConfigNested});
+    // Another child that the configs bind differently: only t2.c arrives in the type, so this is
+    // the child of t2 (25.9). Refused before SVMake K-4788.
+    CHECK(errorsOfDesigns(iface + "ck k(); " + bind + package + tops, {"c1:config", "c2:config"})
+              .empty());
 
     // The type has no member that only some of the designs have.
     const std::string reads = "package p; class C; virtual hi v; function int f(); "
@@ -4848,41 +4862,44 @@ TEST_CASE("Designs with one library list share the virtual interface types outsi
           "lb/lb lb/lb");
     CHECK(same("cell ck liblist la;") == "la/la la/la");
 
-    // What is not the same leaves the types as they are without a config, in the order in which
-    // the libraries are declared.
-    auto undecided = [&](std::string_view first, std::string_view second) {
+    // What is not the same has no answer as long as nothing is assigned, and then the types are as
+    // they are without a config, in the order in which the libraries are declared. That is only for
+    // what the designs do bind differently, here ck, or hi as well (SVMake K-4788).
+    const std::string byOrder = "la first: la/la la/la, lb first: lb/lb lb/lb";
+    const std::string hiByOrder = "la first: la/la la/la, lb first: lb/la lb/la";
+    const std::string ckOfList = "la first: la/lb la/lb, lb first: lb/lb lb/lb";
+    const std::string ckByOrder = "la first: la/la la/la, lb first: la/lb la/lb";
+    auto undecided = [&](std::string_view first, std::string_view second, std::string_view due) {
         const std::string configs = "config c1; design t1; " + std::string(first) +
                                     " endconfig\nconfig c2; design t2; " + std::string(second) +
                                     " endconfig\nconfig c3; design t1; endconfig "
                                     "module t1; endmodule module t2; endmodule\n";
         INFO(configs);
-        CHECK(designOfVirtualIface(configs + decls, {"c1:config", "c2:config"}) ==
-              "la first: la/la la/la, lb first: lb/lb lb/lb");
+        CHECK(designOfVirtualIface(configs + decls, {"c1:config", "c2:config"}) == due);
     };
-    undecided("default liblist la;", "default liblist lb;");
-    undecided("default liblist la;", "default liblist la lb;");
-    undecided(la, la + "cell ck use lb.ck;");
-    undecided(la + "cell ck use lb.ck;", la);
-    undecided(la + "cell ck use lb.ck;", la + "cell ck use la.ck;");
-    undecided(la + "cell ck use lb.ck;", la + "cell ck use lb.hi;");
-    undecided(la + "cell ck use lb.ck;", la + "cell ck use lb.ck:config;");
-    undecided(la + "cell ck liblist lb;", la + "cell ck liblist la;");
-    undecided(la + "cell ck liblist lb;", la + "cell ck use lb.ck;");
-    undecided(la + "cell la.ck use lb.ck;", la + "cell ck use lb.ck;");
-    undecided(la + "cell la.ck use lb.ck;", la + "cell lb.ck use lb.ck;");
-    undecided(la + "cell ck use lb.ck;", la + "cell x use lb.ck;");
-    undecided(la + "cell x use #(.P(1));", la + "cell x use #(.P(1));");
+    undecided("default liblist la;", "default liblist lb;", byOrder);
+    undecided("default liblist la;", "default liblist la lb;", "la/la la/la");
+    undecided(la, la + "cell ck use lb.ck;", ckByOrder);
+    undecided(la + "cell ck use lb.ck;", la, ckByOrder);
+    undecided(la + "cell ck use lb.ck;", la + "cell ck use la.ck;", ckByOrder);
+    undecided(la + "cell ck use lb.ck;", la + "cell ck use lb.hi;", ckByOrder);
+    undecided(la + "cell ck use lb.ck;", la + "cell ck use lb.ck:config;", byOrder);
+    undecided(la + "cell ck liblist lb;", la + "cell ck liblist la;", byOrder);
+    undecided(la + "cell ck liblist lb;", la + "cell ck use lb.ck;", ckOfList);
+    undecided(la + "cell la.ck use lb.ck;", la + "cell ck use lb.ck;", laLb);
+    undecided(la + "cell la.ck use lb.ck;", la + "cell lb.ck use lb.ck;", ckByOrder);
+    undecided(la + "cell ck use lb.ck;", la + "cell x use lb.ck;", ckByOrder);
+    undecided(la + "cell x use #(.P(1));", la + "cell x use #(.P(1));", "la/la la/la");
 
-    // Blocks that can give an instance another list: a type in there would have its children
-    // from the wrong one. That is so for each kind of clause, in either block.
-    for (auto clause : {"cell ck liblist lb;", "cell x use c3:config;", "cell la.x use c3:config;",
-                        "cell x use work.c3;"}) {
-        undecided(la + clause, la + clause);
-    }
+    // Blocks that can give an instance another list. A type in there has the list of the instance
+    // (SVMake K-4941). Those outside of the design are found by the order of the libraries still.
+    undecided(la + "cell ck liblist lb;", la + "cell ck liblist lb;", ckOfList);
+    for (auto clause : {"cell x use c3:config;", "cell la.x use c3:config;", "cell x use work.c3;"})
+        undecided(la + clause, la + clause, hiByOrder);
     for (std::string clause : {".n liblist lb;", ".n.g[1].m liblist lb;", ".n use c3:config;",
                                ".n use c3;"}) {
-        undecided(la + "instance t1" + clause, la);
-        undecided(la, la + "instance t2" + clause);
+        undecided(la + "instance t1" + clause, la, hiByOrder);
+        undecided(la, la + "instance t2" + clause, hiByOrder);
     }
 
     // So does a top without a config.
@@ -4923,18 +4940,17 @@ config n; design k; default liblist lb work; endconfig
     CHECK(designOfVirtualIface("config c; design t; instance t.c use lb.hi; endconfig " + assignB,
                                {"c:config"}, fromB) == "");
 
-    // A clause that changes only a child, with one config. Two of them share no configuration,
-    // as one of the clauses has a list, so the type is found as without a config.
+    // A clause that changes only a child, with one config and with two: the type has the child that
+    // is in the interface it is assigned (SVMake K-4788).
     std::string child = "package p; class Q; virtual hi v; endclass endpackage ";
     for (std::string n : {"1", "2"}) {
         child += "module t" + n + "; hi c(); p::Q o; initial o.v = c; endmodule config c" + n +
                  "; design t" + n + "; default liblist la work; instance t" + n +
                  ".c liblist la work; instance t" + n + ".c.b liblist lb; endconfig ";
     }
-    CHECK(designOfVirtualIface(child, {"c1:config"}) == "VirtualIfaceConfigNested,ck,lb,ck,la");
+    CHECK(designOfVirtualIface(child, {"c1:config"}) == "");
     CHECK(designOfVirtualIface(child, {"c1:config", "c2:config"}) ==
-          "la first: VirtualIfaceConfigNested,ck,lb,ck,la VirtualIfaceConfigNested,ck,lb,ck,la, "
-          "lb first: BadAssignment,hi,lb,hi,la BadAssignment,hi,lb,hi,la");
+          "la first:, lb first: BadAssignment,hi,lb,hi,la BadAssignment,hi,lb,hi,la");
 
     // So it is for a type in a module, where the list always counted.
     CHECK(designOfVirtualIface("config c; design t; default liblist la work; "
@@ -4962,8 +4978,8 @@ config n; design k; default liblist lb work; endconfig
 }
 
 TEST_CASE("A type in an instance with a library list of its own, below two config blocks") {
-    // The body of a type is under the list of the design (SVMake K-4941). Before the blocks were
-    // compared by what they say this ran in one order of the libraries, and it still has to.
+    // Lists are inherited downward (33.4.1.5), and the type stands in the same instance as the
+    // interface it is assigned (SVMake K-4941). This ran in one order of the libraries.
     auto run = [](std::string_view clause, bool swap) {
         SourceManager sm;
         SourceLibrary libA("la", swap ? 2 : 1), libB("lb", swap ? 1 : 2);
@@ -5013,7 +5029,7 @@ TEST_CASE("A type in an instance with a library list of its own, below two confi
                         "cell k use work.e:config;"}) {
         INFO(clause);
         CHECK(run(clause, true) == "lb/lb lb/lb ");
-        CHECK(run(clause, false) != "lb/lb lb/lb ");
+        CHECK(run(clause, false) == "lb/lb lb/lb ");
     }
 
     // Without such a clause the order of the libraries has no say.
@@ -5070,9 +5086,8 @@ config c2; design t2; default liblist la work; )" +
 }
 
 TEST_CASE("The interface of a type in the parameter override of a config") {
-    // The override of the design's config is under the list of the design. That of a nested config
-    // is not, and the interface is found as without a config; its child still has the list of the
-    // design (SVMake K-4941).
+    // The override of the design's config is under the list of the design, and that of a nested
+    // config under the list there, `lb work`: lb.hi with its own child (SVMake K-4941).
     const std::string text = R"(
 module k #(type T = int); hi c(); T v; initial v = c; endmodule
 module m; k #(virtual hi) y(); endmodule
@@ -5088,6 +5103,5 @@ module t; k y(); m n(); endmodule
                                "instance t.y use #(.T(virtual hi)); "
                                "instance t.n use work.e:config; endconfig " +
                                    text,
-                               {"c:config"}) == "la first: BadAssignment,hi,la,hi,lb, "
-                             "lb first: VirtualIfaceConfigNested,ck,lb,ck,la");
+                               {"c:config"}) == "la first: BadAssignment,hi,la,hi,lb, lb first:");
 }

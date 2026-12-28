@@ -592,13 +592,22 @@ bool Type::isMatching(const Type& rhs) const {
     if (l->isVirtualInterface() && r->isVirtualInterface()) {
         auto& lv = l->as<VirtualInterfaceType>();
         auto& rv = r->as<VirtualInterfaceType>();
-        if (!lv.iface.body.hasSameType(rv.iface.body))
+        // Two types match as they are written, whatever arrives in them.
+        const bool written = lv.identity && rv.identity && !lv.isRealIface && !rv.isRealIface;
+        if (!(written ? lv.identity->body.hasSameType(rv.identity->body)
+                      : lv.iface.body.hasSameType(rv.iface.body))) {
             return false;
+        }
 
-        if (lv.modport)
-            return rv.modport && lv.modport->name == rv.modport->name;
-        else
-            return !rv.modport;
+        if (lv.modport ? !rv.modport || lv.modport->name != rv.modport->name
+                       : rv.modport != nullptr) {
+            return false;
+        }
+
+        // Whoever takes a value of one type for one of the other asks this first.
+        if (lv.node && rv.node)
+            lv.iface.body.getCompilation().noteVirtualIfaceMatch(lv, rv);
+        return true;
     }
 
     return false;
@@ -771,8 +780,10 @@ bool Type::isAssignmentCompatible(const Type& rhs) const {
 
         auto& lv = l->as<VirtualInterfaceType>();
         auto& rv = r->as<VirtualInterfaceType>();
-        if (!lv.iface.body.hasSameType(rv.iface.body))
+        if (!lv.iface.body.hasSameType(rv.iface.body) &&
+            !(lv.identity && rv.identity && lv.identity->body.hasSameType(rv.identity->body))) {
             return false;
+        }
 
         // A virtual interface with no modport selected may be assigned to a
         // virtual interface with a modport selected.
@@ -1453,8 +1464,8 @@ size_t Type::hash() const {
     }
     else if (ct.kind == SymbolKind::VirtualInterfaceType) {
         auto& vi = ct.as<VirtualInterfaceType>();
-        hash_combine(h, &vi.iface);
-        hash_combine(h, vi.modport);
+        hash_combine(h, vi.identity ? vi.identity : &vi.iface);
+        hash_combine(h, vi.modport ? vi.modport->name : ""sv);
     }
     else if (ct.kind == SymbolKind::UnpackedStructType) {
         for (auto field : ct.as<UnpackedStructType>().fields) {

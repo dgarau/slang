@@ -17,6 +17,8 @@
 
 namespace slang::ast {
 
+struct VirtualIfaceContext;
+
 class AssertionExpr;
 class AttributeSymbol;
 class ConfigBlockSymbol;
@@ -162,7 +164,8 @@ public:
     /// Returns nullptr if creating it would exceed the maximum instance depth.
     static const InstanceSymbol* createVirtual(
         const ASTContext& context, SourceLocation loc, const DefinitionSymbol& definition,
-        const syntax::ParameterValueAssignmentSyntax* paramAssignments);
+        const syntax::ParameterValueAssignmentSyntax* paramAssignments,
+        const VirtualIfaceContext* configContext = nullptr);
 
     /// Creates a default-instantiated instance of a nested definition in the provided scope.
     static Symbol& createDefaultNested(const Scope& scope,
