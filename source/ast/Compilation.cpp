@@ -1687,21 +1687,25 @@ const SystemSubroutine* Compilation::getSystemMethod(SymbolKind typeKind,
 void Compilation::setAttributes(const Symbol& symbol,
                                 std::span<const AttributeSymbol* const> attributes) {
     attributeMap[&symbol] = attributes;
+    newAttributeKeys.push_back(&symbol);
 }
 
 void Compilation::setAttributes(const Statement& stmt,
                                 std::span<const AttributeSymbol* const> attributes) {
     attributeMap[&stmt] = attributes;
+    newAttributeKeys.push_back(&stmt);
 }
 
 void Compilation::setAttributes(const Expression& expr,
                                 std::span<const AttributeSymbol* const> attributes) {
     attributeMap[&expr] = attributes;
+    newAttributeKeys.push_back(&expr);
 }
 
 void Compilation::setAttributes(const PortConnection& conn,
                                 std::span<const AttributeSymbol* const> attributes) {
     attributeMap[&conn] = attributes;
+    newAttributeKeys.push_back(&conn);
 }
 
 std::span<const AttributeSymbol* const> Compilation::getAttributes(const Symbol& symbol) const {
@@ -2153,7 +2157,7 @@ const InstanceSymbol& Compilation::getOrAddVirtualIface(const InstanceSymbol& sy
     return *it->second;
 }
 
-bool Compilation::isVirtualIfaceNamedInDesign(const InstanceSymbol& symbol) const {
+bool Compilation::isVirtualIfaceNamedInDesign(const InstanceSymbol& symbol) {
     SmallSet<const Symbol*, 8> seen;
     std::function<bool(const InstanceSymbol&)> isNamed;
 
@@ -2189,9 +2193,15 @@ bool Compilation::isVirtualIfaceNamedInDesign(const InstanceSymbol& symbol) cons
     };
 
     isNamed = [&](const InstanceSymbol& inst) {
+        if (designVirtualIfaces.contains(&inst))
+            return true;
         auto it = virtualIfaceNamers.find(&inst);
-        return it != virtualIfaceNamers.end() && seen.insert(&inst).second &&
-               std::ranges::any_of(it->second, [&](auto scope) { return isScopeLive(*scope); });
+        if (it == virtualIfaceNamers.end() || !seen.insert(&inst).second ||
+            !std::ranges::any_of(it->second, [&](auto scope) { return isScopeLive(*scope); })) {
+            return false;
+        }
+        designVirtualIfaces.emplace(&inst);
+        return true;
     };
     return isNamed(symbol);
 }
@@ -3671,6 +3681,11 @@ void Compilation::checkBindTargetParams(const syntax::BindDirectiveSyntax& synta
 }
 
 void Compilation::checkVirtualIfaceInstance(const InstanceSymbol& instance) {
+    // Only naming the type is no error in most tools (SVMake K-5203). Upstream makes it one
+    // where the type is known before the class specializations are visited, and that stays.
+    if (instance.isNamedLate)
+        return;
+
     auto body = instance.getCanonicalBody();
     if (!body)
         body = &instance.body;

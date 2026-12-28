@@ -868,10 +868,15 @@ public:
     const InstanceSymbol& getOrAddVirtualIface(const InstanceSymbol& instance);
 
     /// Notes that virtual interface types of the given interface nest deeper than the max instance
-    /// depth, which has been reported; no more deep ones are visited (SVMake K-5203).
+    /// depth, which has been reported; whoever visits them can stop (SVMake K-5203).
     void noteEndlessVirtualIface(const DefinitionSymbol& definition) {
         endlessVirtualIfaces.emplace(&definition);
+        metEndlessVirtualIface = true;
     }
+
+    /// Whether a virtual interface type that is named from now on is one that only a class
+    /// specialization or an attribute was the first to name (SVMake K-5203).
+    bool areVirtualIfacesNamedLate() const { return virtualIfacesNamedLate; }
 
     /// Notes that the hierarchy above (and including) the given symbol doesn't end: every
     /// definition that occurs in it more than once is not instantiated beneath itself
@@ -1426,15 +1431,25 @@ private:
 
     std::vector<const InstanceSymbol*> virtualIfaceInstances;
 
-    // See noteEndlessVirtualIface.
+    // See noteEndlessVirtualIface. The flag is taken back by the visitor.
     flat_hash_set<const DefinitionSymbol*> endlessVirtualIfaces;
+    bool metEndlessVirtualIface = false;
 
-    // SVMake K-5203: the scopes that named each of these, apart from uninstantiated ones.
+    // See areVirtualIfacesNamedLate.
+    bool virtualIfacesNamedLate = false;
+
+    // SVMake K-5203: the scopes that named each of these, apart from uninstantiated ones, and those
+    // that are known to be named by the design. That is never taken back.
     flat_hash_map<const InstanceSymbol*, std::vector<const Scope*>> virtualIfaceNamers;
+    flat_hash_set<const InstanceSymbol*> designVirtualIfaces;
 
     // Whether the design names the type that the given virtual interface instance was made for,
     // rather than only code that isn't part of it (SVMake K-5203).
-    bool isVirtualIfaceNamedInDesign(const InstanceSymbol& symbol) const;
+    bool isVirtualIfaceNamedInDesign(const InstanceSymbol& symbol);
+
+    // The keys of attributeMap that DiagnosticVisitor has not looked at yet, oldest first
+    // (SVMake K-5203).
+    std::vector<const void*> newAttributeKeys;
 
     // SVMake K-4835: for the body of a virtual interface type, the class specializations that it
     // names and the scopes that got hold of one of its classes. Each of those asks for each of these,

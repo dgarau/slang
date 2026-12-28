@@ -365,6 +365,10 @@ public:
     /// invalidate a live iterator.
     SmallVector<const Type*> specializations() const;
 
+    /// Gets one of the first @a numSpecializations specializations, in the order in which they were
+    /// made (SVMake K-5203).
+    const Type& getSpecialization(size_t index) const { return *specOrder[index]; }
+
     void addForwardDecl(const ForwardingTypedefSymbol& decl) const;
     const ForwardingTypedefSymbol* getFirstForwardDecl() const { return firstForward; }
 

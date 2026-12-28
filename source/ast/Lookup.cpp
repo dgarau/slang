@@ -648,6 +648,10 @@ const InstanceSymbol* getContainingVirtualInstance(const Scope& scope) {
 // within them that reach outside the interface body can't be resolved. [25.9]
 void reportVirtualIfaceHierRef(const InstanceSymbol& virtualInst, SourceRange nameRange,
                                const ASTContext& context, LookupResult& result) {
+    // Such a name still finds nothing in this body, but only an instance runs (SVMake K-5203).
+    if (virtualInst.isNamedLate)
+        return;
+
     auto& diag = result.addDiag(*context.scope, diag::VirtualIfaceHierRef, virtualInst.location);
     diag.addNote(diag::NoteHierarchicalRef, nameRange);
 }

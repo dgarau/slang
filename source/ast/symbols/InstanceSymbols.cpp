@@ -393,6 +393,47 @@ InstanceSymbol& InstanceSymbol::createDefault(Compilation& comp, const Definitio
     return result;
 }
 
+static bool isInVirtualIfaceBody(const Scope& scope) {
+    for (const Scope* s = &scope; s; s = s->asSymbol().getHierarchicalParent()) {
+        auto& sym = s->asSymbol();
+        if (sym.kind == SymbolKind::InstanceBody &&
+            sym.as<InstanceBodySymbol>().flags.has(InstanceFlags::Virtual)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The number of members of the given type, with those of its members, as far as a cache key looks
+// into it. This stops counting past the given limit.
+static uint64_t countNestedMembers(const Type& type, uint64_t limit,
+                                   flat_hash_map<const Type*, uint64_t>& known) {
+    auto& ct = type.getCanonicalType();
+    if (ct.isUnpackedArray()) {
+        uint64_t count = 0;
+        if (auto index = ct.getAssociativeIndexType())
+            count += countNestedMembers(*index, limit, known);
+        if (auto elem = ct.getArrayElementType())
+            count += countNestedMembers(*elem, limit, known);
+        return count;
+    }
+
+    if (ct.kind != SymbolKind::UnpackedStructType && ct.kind != SymbolKind::UnpackedUnionType)
+        return 0;
+
+    if (auto it = known.find(&ct); it != known.end())
+        return it->second;
+
+    uint64_t count = 0;
+    for (auto& field : ct.as<Scope>().membersOfType<FieldSymbol>()) {
+        if (count > limit)
+            break;
+        count += 1 + countNestedMembers(field.getType(), limit, known);
+    }
+    known.emplace(&ct, count);
+    return count;
+}
+
 const InstanceSymbol* InstanceSymbol::createVirtual(
     const ASTContext& context, SourceLocation loc, const DefinitionSymbol& definition,
     const ParameterValueAssignmentSyntax* paramAssignments,
@@ -425,11 +466,32 @@ const InstanceSymbol* InstanceSymbol::createVirtual(
     // the instantiation scope. This "virtual" instance never actually gets
     // added to the scope the proper way as a member.
     result.setParent(*context.scope);
+    result.isNamedLate = comp.areVirtualIfacesNamedLate();
 
     // Bind the body's nested instances under the design's configuration, if there is one,
     // as the configuration binds them by default (SVMake FIELD-d2): its liblist, its cell
     // rules and the parent-library fallback apply; instance path rules do not.
     result.resolvedConfig = comp.createVirtualIfaceConfig(result, configContext);
+
+    // The type parameters of nested types can grow without an end as well, and faster than the
+    // nesting: a struct with two members of the previous type has 2**n of them. The key for the
+    // cache below visits each (SVMake K-5203). A type that a module names first is not checked.
+    if (comp.areVirtualIfacesNamedLate() || isInVirtualIfaceBody(*context.scope)) {
+        constexpr uint64_t MaxNestedMembers = 1 << 19;
+        flat_hash_map<const Type*, uint64_t> known;
+        for (auto param : result.body.getParameters()) {
+            if (param->isLocalParam() || param->symbol.kind != SymbolKind::TypeParameter)
+                continue;
+
+            auto& type = param->symbol.as<TypeParameterSymbol>().targetType.getType();
+            if (countNestedMembers(type, MaxNestedMembers, known) > MaxNestedMembers) {
+                context.addDiag(diag::RecursiveVirtualInterface, loc) << definition.name;
+                if (!context.scope->isUninstantiated())
+                    comp.noteEndlessVirtualIface(definition);
+                return nullptr;
+            }
+        }
+    }
 
     // Allow the compilation to cache this virtual interface instance.
     return &comp.getOrAddVirtualIface(result);
