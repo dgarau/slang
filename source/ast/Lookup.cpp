@@ -2059,7 +2059,8 @@ bool Lookup::withinClassRandomize(const ASTContext& context, const NameSyntax& s
             // block it resolves to the class member instead. Arguments of the
             // randomize call can only name class members so there's no ambiguity.
             if (details.inConstraintBlock && result.found && result.found->isValue()) {
-                auto localSym = Lookup::unqualified(*context.scope, name.text);
+                // Only look: the design doesn't refer to that name, so it must not import it.
+                auto localSym = Lookup::unqualified(*context.scope, name.text, LookupFlags::Peek);
                 if (localSym && localSym->isValue() &&
                     (localSym != result.found || isOtherInstanceMember(*localSym))) {
                     auto& diag = result.addDiag(*context.scope, diag::RandomizeConstraintShadow,
@@ -2287,40 +2288,6 @@ static bool isPossibleTarget(const Scope& scope, const Symbol& member,
     return true;
 }
 
-// If the given symbol is a constant of an enumeration, returns the syntax of that enumeration.
-// Only asks the syntax: the type may not exist yet, and must not be created from here.
-static const SyntaxNode* getEnumSyntax(const Symbol& symbol) {
-    if (symbol.kind != SymbolKind::EnumValue)
-        return nullptr;
-
-    auto declaration = symbol.as<EnumValueSymbol>().declaration;
-    return declaration ? &declaration->syntax : nullptr;
-}
-
-static std::string_view getTypedefName(const SyntaxNode& type) {
-    const SyntaxNode* parent = type.parent;
-    if (!parent || parent->kind != SyntaxKind::TypedefDeclaration)
-        return {};
-    return parent->as<TypedefDeclarationSyntax>().name.valueText();
-}
-
-// Checks whether the given type is, or is an alias of, the enumeration with the given syntax.
-//
-// NOTE: this can be asked while that enumeration, or anything else, is being resolved, so only
-// aliases that stand for another name are followed, and none that is in the middle of it.
-static bool namesEnum(const Symbol* type, const SyntaxNode& enumSyntax) {
-    while (type && type->kind == SymbolKind::TypeAlias) {
-        auto& target = type->as<TypeAliasType>().targetType;
-        auto syntax = target.getTypeSyntax();
-        if (syntax == &enumSyntax)
-            return true;
-        if (!syntax || syntax->kind != SyntaxKind::NamedType || target.isEvaluating())
-            return false;
-        type = &target.getType();
-    }
-    return false;
-}
-
 // Finds the member of a base class that a reference means when the class declares a member of
 // the same name only after it. The name map of the class has just the later one, but what is
 // inherited can be seen from the start of the class [8.13], and it hides what is outside.
@@ -2377,11 +2344,13 @@ static bool isUsableBefore(const Symbol* symbol, bitmask<LookupFlags> flags) {
 // is a decision for SVMake (EXT-D43), made because most tools take the member, and because
 // the same body written outside of the class sees all of the members [8.24].
 // It is about values only: a type name means what is declared above, in all tools (EXT-D50).
+// A constant of an enumeration goes with its type and means what is above as well (EXT-D59),
+// except where that is a type and only a value can stand (EXT-D60).
 //
 // A member that can't be meant, such as a variable where a type is needed, is passed over
 // (EXT-D46): taking it could only refuse a program that is legal by [26.3].
 bool Lookup::takeLaterClassMember(const Scope& scope, const Symbol& member, std::string_view name,
-                                  LookupLocation location, std::optional<SourceRange> sourceRange,
+                                  std::optional<SourceRange> sourceRange,
                                   bitmask<LookupFlags> flags, LookupResult& result,
                                   const Scope& originalScope, const SyntaxNode* originalSyntax) {
     auto method = getMethodOfBody(scope, originalScope, sourceRange, originalSyntax);
@@ -2400,6 +2369,12 @@ bool Lookup::takeLaterClassMember(const Scope& scope, const Symbol& member, std:
     if (base && base->getCanonicalType().kind == SymbolKind::ClassType)
         hidden = base->getCanonicalType().as<ClassType>().find(name);
 
+    // A local member of the base class isn't visible here [8.18], so it's not what an
+    // enumeration constant has to give way to.
+    const bool isEnumValue = unwrapMember(member).kind == SymbolKind::EnumValue;
+    if (hidden && isEnumValue && !isVisibleFrom(*hidden, originalScope))
+        hidden = nullptr;
+
     if (!hidden) {
         LookupLocation parent = LookupLocation::after(scope.asSymbol());
         if (parent.getScope()) {
@@ -2417,33 +2392,14 @@ bool Lookup::takeLaterClassMember(const Scope& scope, const Symbol& member, std:
     // class [26.3], so a method is found in any case.
     const bool isMethod = member.kind == SymbolKind::Subroutine ||
                           member.kind == SymbolKind::MethodPrototype;
+    if (isEnumValue && !(hidden && !isUsableBefore(hidden, flags)))
+        return false;
     if (!hidesSomething)
         return isMethod;
 
     // Where a type can be meant, a later value doesn't hide one (EXT-D56).
     if (hidden && flags.has(LookupFlags::AllowType) && isTypeName(*hidden))
         return false;
-
-    // When the name of an enumeration is declared again, the type is the one above, so its
-    // constants have to be as well: the two types don't fit together (EXT-D56). The name above
-    // can also be an alias of the enumeration that the hidden constant belongs to.
-    auto memberEnum = getEnumSyntax(unwrapMember(member));
-    auto hiddenEnum = hidden ? getEnumSyntax(*hidden) : nullptr;
-    if (memberEnum && hiddenEnum) {
-        if (auto typeName = getTypedefName(*memberEnum); !typeName.empty()) {
-            // This can't come back here, since a later type is never taken.
-            LookupResult type;
-            unqualifiedImpl(scope, typeName, location, sourceRange,
-                            LookupFlags::Type | LookupFlags::Peek, {}, type, originalScope,
-                            originalSyntax);
-
-            // A forward declaration above the method makes the name mean the later enumeration.
-            if (!namesEnum(type.found, *memberEnum) &&
-                (typeName == getTypedefName(*hiddenEnum) || namesEnum(type.found, *hiddenEnum))) {
-                return false;
-            }
-        }
-    }
 
     if (isMethod && hidden &&
         (hidden->kind == SymbolKind::Subroutine || hidden->kind == SymbolKind::MethodPrototype)) {
@@ -2636,8 +2592,8 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
         const bool anyOrder = flags.has(LookupFlags::AllowDeclaredAfter);
         if (!locationGood && scope.asSymbol().kind == SymbolKind::ClassType &&
             (!anyOrder || flags.has(LookupFlags::PreferDeclaredBefore))) {
-            locationGood = takeLaterClassMember(scope, *symbol, name, location, sourceRange, flags,
-                                                result, originalScope, originalSyntax);
+            locationGood = takeLaterClassMember(scope, *symbol, name, sourceRange, flags, result,
+                                                originalScope, originalSyntax);
             if (!locationGood) {
                 const auto before = declaredBefore(flags);
                 auto inherited = findInherited(scope, *symbol, name, sourceRange, before,

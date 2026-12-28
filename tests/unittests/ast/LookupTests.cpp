@@ -4115,7 +4115,7 @@ endmodule
 
     // One warning for each value, except for the calls of a method that hides a function or nothing.
     auto& diags = compilation.getAllDiagnostics();
-    CHECK(diags.size() == 4);
+    CHECK(diags.size() == 3);
     for (auto& diag : diags) {
         CHECK(diag.code == diag::LaterClassMember);
         CHECK(diag.notes.size() == 2);
@@ -4125,9 +4125,10 @@ endmodule
     for (auto name : {"A", "B", "C", "D", "F", "G", "H", "J", "K"}) {
         INFO(name);
         // C, F and G name a type or a class, which has to be declared before its use [26.3].
-        const bool isType = "CFG"sv.find(name) != std::string_view::npos;
+        // D names a constant of an enumeration, which goes with its type (EXT-D59).
+        const bool isAbove = "CDFG"sv.find(name) != std::string_view::npos;
         auto& param = root.lookupName<ParameterSymbol>("top."s + name);
-        CHECK(param.getValue().integer() == (isType ? 7 : 3));
+        CHECK(param.getValue().integer() == (isAbove ? 7 : 3));
     }
 }
 
@@ -4732,26 +4733,36 @@ endmodule
     }
 }
 
-TEST_CASE("SVMake K-5185: a forward declaration above makes the later enumeration the one that is meant") {
-    auto tree = SyntaxTree::fromText(R"(
+TEST_CASE("SVMake K-5176: a forward declaration above announces a type and not its constants") {
+    // The type is the later one, X the one above, and the two don't fit together (EXT-D60).
+    for (auto body : {"st s = X; return s;", "return X;"}) {
+        auto text = R"(
 typedef enum { A, X } st;
 class c;
     typedef enum st;
-    static function automatic int f(); st s = X; return s; endfunction
+    static function automatic int f(); )"s + body + R"( endfunction
     typedef enum { A = 2, X } st;
 endclass
 module top;
     localparam int V = c::f();
 endmodule
-)");
+)";
+        INFO(text);
+        auto tree = SyntaxTree::fromText(std::string_view(text));
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
 
-    Compilation compilation;
-    compilation.addSyntaxTree(tree);
-
-    auto& diags = compilation.getAllDiagnostics();
-    REQUIRE(diags.size() == 1);
-    CHECK(diags[0].code == diag::LaterClassMember);
-    CHECK(compilation.getRoot().lookupName<ParameterSymbol>("top.V").getValue().integer() == 3);
+        auto& diags = compilation.getAllDiagnostics();
+        if (body == "return X;"sv) {
+            CHECK(report(diags) == "");
+            auto& param = compilation.getRoot().lookupName<ParameterSymbol>("top.V");
+            CHECK(param.getValue().integer() == 1);
+        }
+        else {
+            REQUIRE(diags.size() == 1);
+            CHECK(diags[0].code == diag::NoImplicitConversion);
+        }
+    }
 }
 
 TEST_CASE("SVMake K-5185: the constants of an enumeration come from the same place as its type") {
@@ -4788,12 +4799,12 @@ TEST_CASE("SVMake K-5185: the constants of an enumeration come from the same pla
          "typedef enum { A = 3, X } st;", 1},
         // The type of that name has nothing to do with the constant.
         {"typedef bit st; typedef enum { E = 7 } outer_t;", "", "return E;",
-         "typedef enum { E = 3 } st;", 3},
-        // Another enumeration is just a value, which is taken from further down (EXT-D43).
-        {"typedef enum { E = 7 } outer_t;", "", "return E;", "typedef enum { E = 3 } inner_t;", 3},
-        {"typedef enum { E = 7 } outer_t;", "", "return E;", "static enum { E = 3 } v;", 3},
-        {"enum { E = 7 } v;", "", "return E;", "static enum { E = 3 } v;", 3},
-        {"localparam int E = 7;", "", "return E;", "typedef enum { E = 3 } inner_t;", 3},
+         "typedef enum { E = 3 } st;", 7},
+        // Whatever the later enumeration is called, and whatever is above (EXT-D59).
+        {"typedef enum { E = 7 } outer_t;", "", "return E;", "typedef enum { E = 3 } inner_t;", 7},
+        {"typedef enum { E = 7 } outer_t;", "", "return E;", "static enum { E = 3 } v;", 7},
+        {"enum { E = 7 } v;", "", "return E;", "static enum { E = 3 } v;", 7},
+        {"localparam int E = 7;", "", "return E;", "typedef enum { E = 3 } inner_t;", 7},
     };
 
     for (auto& c : cases) {
@@ -4811,14 +4822,218 @@ TEST_CASE("SVMake K-5185: the constants of an enumeration come from the same pla
             Compilation compilation(options);
             compilation.addSyntaxTree(tree);
 
-            auto& diags = compilation.getAllDiagnostics();
-            CHECK(diags.size() == (c.expected == 3 && !anyOrder ? 1 : 0));
-            for (auto& diag : diags)
-                CHECK(diag.code == diag::LaterClassMember);
+            CHECK(report(compilation.getAllDiagnostics()) == "");
             auto& param = compilation.getRoot().lookupName<ParameterSymbol>("top.A");
             CHECK(param.getValue().integer() == c.expected);
         }
     }
+}
+
+TEST_CASE("SVMake K-5176: a constant of an enumeration comes from above, as its type does") {
+    // What is outside of the class is 7, the base class has 5, and the class declares 3 below.
+    struct Case {
+        const char* above;
+        const char* base;
+        const char* body;
+        const char* later;
+        int expected;
+        // What --allow-use-before-declare gives, if that is something else.
+        int anyOrder = 0;
+    };
+    const int error = -1;
+    const auto e0 = "typedef enum int { A = 1, X = 7 } e0;";
+    const auto eb = "typedef enum int { B = 4, X = 5 } eb;";
+    const auto st = "typedef enum int { C = 2, X = 3 } st;";
+    const auto ret = "return X;";
+    const Case cases[] = {
+        {e0, "", "e0 s = X; return s;", st, 7},
+        {e0, "", "e0 s; s = s.last(); return s == X ? 7 : 3;", st, 7},
+        {e0, "", "e0 s; s = s.last(); case (s) X: return 7; default: return 3; endcase", st, 7},
+        {e0, "", "bit [X-1:0] v; return $bits(v);", st, 7},
+        {e0, "", "return $bits(X'(1));", st, 7},
+        {e0, "", "for (int i = 0; i < 1; i++) return X; return 0;", st, 7},
+        {e0, "", ret, "typedef enum int { C = 2, X = f() } st;", 7},
+        {"typedef enum int { X[0:1] = 7 } e0;", "", "return X0;",
+         "typedef enum int { X[0:1] = 3 } st;", 7},
+        // The later name of the type stands for an enumeration with another name.
+        {"typedef enum int { A = 1, X = 7 } st;", "", "st s = X; return s;",
+         "typedef enum int { C = 2, X = 3 } e3; typedef e3 st;", 7},
+        // Imports.
+        {"package p; typedef enum int { X = 7 } e0; endpackage import p::*;", "",
+         "e0 s = X; return s;", st, 7},
+        {"package p; typedef enum int { X = 7 } e0; endpackage import p::X;", "", ret, st, 7},
+        // The base class comes before what is outside.
+        {"", eb, ret, st, 5},
+        {e0, eb, "eb s = X; return s;", st, 5},
+        // The type is an alias of a type parameter (K-5177).
+        {"typedef enum int { A = 1, X = 7 } e0; class g #(type T = int); typedef T gt; endclass", "",
+         "g#(e0)::gt s = X; return s;", st, 7},
+        // What is above is no constant of an enumeration.
+        {"localparam int X = 7;", "", ret, st, 7},
+        {"", "static function automatic int X(); return 5; endfunction", ret, st, 5},
+        // A type above, where a type can stand and where only a value can.
+        {"typedef bit [6:0] X;", "", "return $bits(X);", st, 7},
+        {"typedef bit [6:0] X;", "", ret, st, 3},
+        {"", "typedef bit [4:0] X;", ret, st, 3},
+        {e0, "typedef bit [4:0] X;", ret, st, 3},
+        // A local member of the base class isn't visible [8.18].
+        {e0, "local static const int X = 5;", ret, st, 7},
+        {e0, "local typedef bit [4:0] X;", ret, st, 7},
+        {"typedef bit [6:0] X;", "local static const int X = 5;", ret, st, 3},
+        {"typedef bit [6:0] X;", "local typedef bit [4:0] X;", ret, st, 3},
+        {"", "local static const int X = 5;", ret, st, error, 3},
+        // Nothing is above, or two things are [26.3].
+        {"", "", ret, st, error, 3},
+        {"package p; localparam int X = 7; endpackage package q; localparam int X = 7; endpackage "
+         "import p::*; import q::*;",
+         "", ret, st, error, 3},
+        // Other values are still taken from further down (EXT-D43).
+        {e0, "", ret, "localparam int X = 3;", 3},
+        {e0, eb, ret, "localparam int X = 3;", 3},
+        {e0, "", ret, "static function automatic int X(); return 3; endfunction", 3},
+    };
+
+    for (auto& c : cases) {
+        auto text = c.above + "\nclass base; "s + c.base +
+                    " endclass\nclass c extends base;\n    static function automatic int f(); " +
+                    c.body + " endfunction\n    " + c.later +
+                    "\nendclass\nmodule top;\n    localparam int R = c::f();\nendmodule\n";
+        INFO(text);
+        auto tree = SyntaxTree::fromText(std::string_view(text));
+        for (bool anyOrder : {false, true}) {
+            CompilationOptions options;
+            if (anyOrder)
+                options.flags |= CompilationFlags::AllowUseBeforeDeclare;
+            INFO(anyOrder);
+            Compilation compilation(options);
+            compilation.addSyntaxTree(tree);
+
+            auto& diags = compilation.getAllDiagnostics();
+            const int expected = anyOrder && c.anyOrder ? c.anyOrder : c.expected;
+            if (expected == error) {
+                REQUIRE(diags.size() == 1);
+                CHECK((diags[0].code == diag::UsedBeforeDeclared ||
+                       diags[0].code == diag::AmbiguousWildcardImport));
+                continue;
+            }
+
+            // Only a member that is taken from further down is reported.
+            CHECK(diags.size() == (expected == 3 && !anyOrder ? 1 : 0));
+            for (auto& diag : diags)
+                CHECK(diag.code == diag::LaterClassMember);
+            auto& param = compilation.getRoot().lookupName<ParameterSymbol>("top.R");
+            CHECK(param.getValue().integer() == expected);
+        }
+    }
+}
+
+TEST_CASE("SVMake K-5176: a variable, an instance or a class around is above as well") {
+    auto tree = SyntaxTree::fromText(R"(
+module sub; int v; endmodule
+
+module top;
+    int W;
+    sub S();
+    class c;
+        function void f();
+            W = 1;
+            W++;
+            S.v = 2;
+        endfunction
+        typedef enum { W, S } st;
+    endclass
+
+    // A nested class sees the local members of the class around it, which it extends here.
+    class b;
+        local typedef enum { X = 5 } eb;
+        class n extends b;
+            static function int f(); return X; endfunction
+            typedef enum { X = 3 } st;
+        endclass
+    endclass
+    localparam int N = b::n::f();
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+    CHECK(compilation.getRoot().lookupName<ParameterSymbol>("top.N").getValue().integer() == 5);
+}
+
+TEST_CASE("SVMake K-5176: what is above can't be used everywhere a later constant could") {
+    // An inherited variable in a static method [8.10], and a variable where a constant is needed.
+    auto tree = SyntaxTree::fromText(R"(
+int V;
+class b; int X; endclass
+class c extends b;
+    static function int f(); return X; endfunction
+    function void g(); bit [V:0] a; endfunction
+    typedef enum { X, V } st;
+endclass
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    auto& diags = compilation.getAllDiagnostics();
+    REQUIRE(diags.size() == 2);
+    CHECK(diags[0].code == diag::NonStaticClassProperty);
+    CHECK(diags[1].code == diag::ConstEvalNonConstVariable);
+}
+
+TEST_CASE("SVMake K-5176: a use that imports a name makes a later declaration of it illegal") {
+    // [26.3]: "any later locally visible declaration of the same name in that scope shall be illegal".
+    auto tree = SyntaxTree::fromText(R"(
+package p; typedef enum { X = 7 } e0; endpackage
+module top;
+    import p::*;
+    class c;
+        static function int f(); return X; endfunction
+        typedef enum { X = 3 } st;
+    endclass
+    localparam int A = c::f();
+    localparam int X = 9;
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    auto& diags = compilation.getAllDiagnostics();
+    REQUIRE(diags.size() == 1);
+    CHECK(diags[0].code == diag::ImportNameCollision);
+}
+
+TEST_CASE("SVMake K-5176: the check for a shadowed name in a constraint imports nothing") {
+    auto tree = SyntaxTree::fromText(R"(
+package p; localparam int X = 7; endpackage
+package q; localparam int X = 8; endpackage
+class t; rand int x; int X; endclass
+
+module top;
+    import p::*;
+    class c;
+        function void f(t h);
+            void'(h.randomize() with { x == X; });
+        endfunction
+        typedef enum { X = 3 } st;
+    endclass
+    import q::*;
+    localparam int B = X;
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    // The X of the constraint is the one of t, so the X of the module is still ambiguous [26.3].
+    // The report about the shadowed name itself stays.
+    std::vector<DiagCode> codes;
+    for (auto& diag : compilation.getAllDiagnostics())
+        codes.push_back(diag.code);
+    CHECK(codes == std::vector<DiagCode>{diag::RandomizeConstraintShadow,
+                                         diag::AmbiguousWildcardImport});
 }
 
 TEST_CASE("SVMake K-4410: allowing use before declaration doesn't change what a name means") {
