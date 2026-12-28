@@ -547,6 +547,7 @@ const Type& Compilation::createTrackedVif(const VirtualInterfaceType& type, Virt
                                           bool isShared) {
     // The type as it is written says which interface is meant.
     auto& identity = type.identity ? *type.identity : type.iface;
+    node.canChangeDef |= isShared;
     node.isShared |= isShared || node.key[0] == 'S';
 
     auto iface = &type.iface;
@@ -573,7 +574,8 @@ const Type& Compilation::createTrackedVif(const VirtualInterfaceType& type, Virt
                 ASTContext(*type.scope, LookupLocation::max), type.location, *def,
                 type.syntax->parameters, &ctx);
 
-            if (inst)
+            // The modport is a part of the type [25.9], so an interface without it is no choice.
+            if (inst && (!type.modport || findModport(*inst, type.modport->name)))
                 iface = inst;
         }
     }
