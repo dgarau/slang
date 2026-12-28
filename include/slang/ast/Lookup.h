@@ -403,7 +403,7 @@ private:
     Lookup() = default;
 
     static bool takeLaterClassMember(const Scope& scope, const Symbol& member,
-                                     std::string_view name, LookupLocation location,
+                                     std::string_view name,
                                      std::optional<SourceRange> sourceRange,
                                      bitmask<LookupFlags> flags, LookupResult& result,
                                      const Scope& originalScope,
