@@ -147,7 +147,10 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
     }
 
     void handle(const ElabSystemTaskSymbol& symbol) {
-        if (!handleDefault(symbol))
+        // The body of a virtual interface type isn't part of the elaborated model, so its
+        // elaboration tasks aren't executed (1800-2023 20.10.1, 25.9). Upstream does execute them
+        // where the type is known before finalize(), and that stays (SVMake K-5203).
+        if ((visitingVirtualIfaceExample && inLateRound) || !handleDefault(symbol))
             return;
         symbol.issueDiagnostic();
     }
@@ -446,6 +449,62 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
         // for example in a generic class's methods (SVMake K-4501).
         SmallSet<const Type*, 8> visitedSpecs;
         SmallSet<const GenericClassDefSymbol*, 8> visitedInvalid;
+
+        // Virtual interface types that a specialization was the first to name are visited only
+        // if the design names them; the others wait here, since that can change in every round
+        // (SVMake K-5203).
+        SmallVector<const InstanceSymbol*> waitingIfaces;
+        auto takeVirtualIfaces = [&] {
+            waitingIfaces.append_range(compilation.virtualIfaceInstances);
+            compilation.virtualIfaceInstances.clear();
+
+            // Types that nest without an end can branch as well. From some depth on take one at
+            // a time, a deepest one, so that the depth limit is met before their number explodes,
+            // and none any more once it has been met for their interface.
+            constexpr uint32_t MaxDepthAtOnce = 8;
+
+            std::vector<const InstanceSymbol*> taken;
+            SmallVector<const InstanceSymbol*> stillWaiting;
+            for (auto inst : waitingIfaces) {
+                if (inst->instanceDepth > MaxDepthAtOnce &&
+                    compilation.endlessVirtualIfaces.contains(&inst->getDefinition())) {
+                    continue;
+                }
+                if (!inLateRound || compilation.isVirtualIfaceNamedInDesign(*inst))
+                    taken.push_back(inst);
+                else
+                    stillWaiting.push_back(inst);
+            }
+
+            auto deepest = std::ranges::max_element(taken, {}, &InstanceSymbol::instanceDepth);
+            if (deepest != taken.end() && (*deepest)->instanceDepth > MaxDepthAtOnce) {
+                auto inst = *deepest;
+                taken.erase(deepest);
+                stillWaiting.append_range(taken);
+                taken.assign({inst});
+            }
+            waitingIfaces = std::move(stillWaiting);
+            return taken;
+        };
+
+        // Visit all attributes and force their values to resolve. Such a value can be the first
+        // to name a specialization, so everything runs again if there were any (SVMake K-5203).
+        size_t numAttributesResolved = 0;
+        auto resolveAttributes = [&] {
+            // Map is copied in case binding the expression causes map mutation
+            auto attributeMap = compilation.attributeMap;
+            if (attributeMap.size() == numAttributesResolved)
+                return false;
+
+            numAttributesResolved = attributeMap.size();
+            for (auto& [_, attrList] : attributeMap) {
+                for (auto attr : attrList)
+                    attr->getValue();
+            }
+            return true;
+        };
+
+        bool visitedLateIface;
         do {
             // For all hierarchical assignments, make sure we actually visited their
             // target instances and didn't skip them due to caching.
@@ -493,15 +552,8 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
             }
 
             // Check the validity of virtual interface assignments.
-            while (!compilation.virtualIfaceInstances.empty()) {
-                auto vii = std::move(compilation.virtualIfaceInstances);
-                compilation.virtualIfaceInstances.clear();
-
-                for (auto inst : vii) {
-                    visitingVirtualIfaceExample = true;
-                    inst->visit(*this);
-                    visitingVirtualIfaceExample = false;
-                    compilation.checkVirtualIfaceInstance(*inst);
+            if (!inLateRound) {
+                while (visitVirtualIfaces(takeVirtualIfaces())) {
                 }
             }
 
@@ -541,20 +593,28 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
                     }
                 }
             } while (didSomething);
-        } while (revisitUncacheable() || !compilation.hierarchicalAssignments.empty() ||
-                 !compilation.methodCallTargets.empty());
 
-        // Visit all attributes and force their values to resolve.
-        // Map is copied in case binding the expression causes map mutation
-        auto attributeMap = compilation.attributeMap;
-        for (auto& [_, attrList] : attributeMap) {
-            for (auto attr : attrList)
-                attr->getValue();
-        }
+            // What the specializations were the first to name. This can bring in more of them, which
+            // are visited before the next types are taken.
+            inLateRound = true;
+            visitedLateIface = visitVirtualIfaces(takeVirtualIfaces());
+        } while (visitedLateIface || revisitUncacheable() || !compilation.hierarchicalAssignments.empty() ||
+                 !compilation.methodCallTargets.empty() || resolveAttributes());
 
         // Everything has been created by now, so we can see which interface
         // instances assigned to virtual interfaces have config rules inside them.
         compilation.checkConfiguredVirtualIfaceAssignments();
+    }
+
+    // Visits the bodies of the given virtual interface types. Returns true if there were any.
+    bool visitVirtualIfaces(const std::vector<const InstanceSymbol*>& vii) {
+        for (auto inst : vii) {
+            visitingVirtualIfaceExample = true;
+            inst->visit(*this);
+            visitingVirtualIfaceExample = false;
+            compilation.checkVirtualIfaceInstance(*inst);
+        }
+        return !vii.empty();
     }
 
     // Takes the canonical body away from the given instance and visits its own. Only this
@@ -716,6 +776,9 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
     const InstanceSymbol* forceVisit = nullptr;
     bool disableCache = false;
     bool visitingVirtualIfaceExample = false;
+
+    /// Set in finalize() once the class specializations have been visited (SVMake K-5203).
+    bool inLateRound = false;
     flat_hash_map<InstanceCacheKey, InstanceCacheEntry> instanceCache;
     SmallVector<const InstanceSymbol*> reusingInstances;
 

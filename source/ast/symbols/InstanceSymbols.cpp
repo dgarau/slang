@@ -404,18 +404,11 @@ const InstanceSymbol* InstanceSymbol::createVirtual(
     // parameter increments each time). Virtual instances count as one level deeper
     // than the instance that declares them, so the max instance depth stops this.
     auto& comp = context.getCompilation();
-    uint32_t instanceDepth = 0;
-    for (const Scope* scope = context.scope; scope;
-         scope = scope->asSymbol().getHierarchicalParent()) {
-        auto& sym = scope->asSymbol();
-        if (sym.kind == SymbolKind::InstanceBody) {
-            instanceDepth = sym.as<InstanceBodySymbol>().parentInstance->instanceDepth + 1;
-            break;
-        }
-    }
-
+    const uint32_t instanceDepth = ClassType::getVirtualIfaceDepth(*context.scope);
     if (instanceDepth > comp.getOptions().maxInstanceDepth) {
         context.addDiag(diag::RecursiveVirtualInterface, loc) << definition.name;
+        if (!context.scope->isUninstantiated())
+            comp.noteEndlessVirtualIface(definition);
         return nullptr;
     }
 

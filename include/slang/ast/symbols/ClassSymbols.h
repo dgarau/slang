@@ -218,6 +218,11 @@ public:
     /// there, and, for a class declared in the interface, whatever the interface's body names.
     static void noteAccess(const Type& type, const Scope& scope);
 
+    /// SVMake K-5203: how deep a virtual interface type named in the given scope is, in terms of
+    /// the max instance depth. A specialization is as deep as the scope that made it, so that a
+    /// recursion of specializations through virtual interfaces comes to an end.
+    static uint32_t getVirtualIfaceDepth(const Scope& scope);
+
     ConstantValue getDefaultValueImpl() const;
 
     void serializeTo(ASTSerializer& serializer) const;
@@ -227,6 +232,7 @@ public:
 private:
     friend class Scope;
     friend class GenericClassDefSymbol;
+    friend class Compilation;
     friend class ClassBuilder;
 
     void populate(const Scope& scope, const syntax::ClassDeclarationSyntax& syntax);
@@ -256,6 +262,9 @@ private:
     // Chains of these detect specializations of mutually recursive generic classes that never
     // reach a fixed point (SVMake FRONT, D-063).
     mutable const ClassType* specializationRequester = nullptr;
+
+    // See getVirtualIfaceDepth.
+    uint32_t virtualIfaceDepth = 0;
 
     // One scope that asked for this specialization (SVMake K-1635). Allocated in the compilation.
     struct Request {

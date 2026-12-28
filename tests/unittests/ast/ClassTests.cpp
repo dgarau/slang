@@ -7777,3 +7777,135 @@ endmodule
     CHECK(same("g1", "g3"));
     CHECK(same("h1", "h2"));
 }
+
+// The codes of the errors in the given text, which is finished in any case.
+static std::vector<DiagCode> k5203Errors(const std::string& text) {
+    Compilation compilation;
+    compilation.addSyntaxTree(SyntaxTree::fromText(text));
+    std::vector<DiagCode> codes;
+    for (auto& diag : compilation.getAllDiagnostics()) {
+        if (diag.isError())
+            codes.push_back(diag.code);
+    }
+    return codes;
+}
+
+TEST_CASE("SVMake K-5203: a virtual interface body that a specialization names first is visited") {
+    auto tree = SyntaxTree::fromText(R"(
+class S #(type T = int); static int s = 1; endclass
+class S2 #(type T = int); static int s = 1; endclass
+interface wi #(type T = int); class K2; S2 #(T) h; endclass K2 k2; endinterface
+class g2 #(type U = int); static virtual wi #(U) w; typedef type(w.k2) rt; endclass
+interface vi #(type T = int); class K; S #(T) h; g2 #(T) z; endclass K k; endinterface
+class g #(type U = int); static virtual vi #(U) w; typedef type(w.k) rt; endclass
+module t; g #(int) o; endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    std::function<bool(const Symbol&)> isLive = [&](const Symbol& asker) {
+        return asker.kind != SymbolKind::ClassType || asker.as<ClassType>().isRequestedBy(isLive);
+    };
+    for (auto name : {"S", "S2"}) {
+        auto& unit = *compilation.getRoot().compilationUnits[0];
+        auto specs = unit.find(name)->as<GenericClassDefSymbol>().specializations();
+        // The body of an interface without an instance asks for one too, from outside the design.
+        CHECK(std::ranges::count_if(specs, [&](auto spec) {
+                  return spec->template as<ClassType>().isRequestedBy(isLive);
+              }) == 1);
+    }
+}
+
+TEST_CASE("SVMake K-5203: which code makes an illegal virtual interface body an error") {
+    const std::string decls = R"(
+interface vi #(int W = 1); logic q[W - 3]; endinterface
+class g #(int W = 1); static virtual vi #(W) w; endclass
+)";
+    const std::vector<DiagCode> none, one = {diag::ValueMustBePositive};
+
+    CHECK(k5203Errors(decls + "module t; g #(4) o; endmodule") == none);
+    CHECK(k5203Errors(decls + "module t; g #(3) o; endmodule") == one);
+    CHECK(k5203Errors(decls + "class h #(int V = 1); g #(V) o; endclass module t; h #(3) o; endmodule") == one);
+
+    // Nothing that is part of the design names it.
+    CHECK(k5203Errors(decls + "class u #(int Z = 1); static virtual vi #(3) w; endclass module t; endmodule") == none);
+    CHECK(k5203Errors(decls + "class u #(int Z = 1); g #(3) o; endclass module t; endmodule") == none);
+    CHECK(k5203Errors(decls + "module t; if (0) begin g #(3) o; end endmodule") == none);
+    CHECK(k5203Errors(decls + "module t; if (0) begin class D; typedef g #(3) o; endclass end endmodule") == none);
+
+    // Nor does the body of a type that only such code names, or that nobody looks into.
+    const std::string outer = decls + "interface oi #(int V = 1); class K; typedef g #(V) o; endclass K k; endinterface\n";
+    CHECK(k5203Errors(outer + "module t; virtual oi #(3) v; endmodule") == none);
+    CHECK(k5203Errors(outer + "module t; if (0) begin virtual oi #(3) v; end endmodule") == none);
+    CHECK(k5203Errors(outer + "module t; virtual oi #(3) v; typedef type(v.k) rt; endmodule") == one);
+
+    // Dead code names it first, live code after it, and the other way round.
+    const std::string dead = "if (0) begin class D; typedef g #(3) o; endclass end ";
+    CHECK(k5203Errors(decls + "module t; " + dead + "g #(3) o; endmodule") == one);
+    CHECK(k5203Errors(decls + "module t; g #(3) o; " + dead + "endmodule") == one);
+
+    // The same with another specialization than the live one.
+    const std::string two = decls + "class h #(int W = 1); static virtual vi #(W) w; endclass\n";
+    const std::string deadH = "if (0) begin class D; typedef h #(3) o; endclass end ";
+    CHECK(k5203Errors(two + "module t; " + deadH + "endmodule") == none);
+    CHECK(k5203Errors(two + "module t; " + deadH + "g #(3) o; endmodule") == one);
+    CHECK(k5203Errors(two + "module t; g #(3) o; " + deadH + "endmodule") == one);
+    // Specializations are visited in the order of their classes, so here the dead one is first.
+    const std::string deadFirst = "class h #(int W = 1); static virtual vi #(W) w; endclass" + decls;
+    CHECK(k5203Errors(deadFirst + "module t; " + deadH + "endmodule") == none);
+    CHECK(k5203Errors(deadFirst + "module t; " + deadH + "g #(3) o; endmodule") == one);
+}
+
+TEST_CASE("SVMake K-5203: no elaboration task runs in a virtual interface body that is visited late") {
+    const std::string decls = R"(
+interface vi #(int W = 1); if (W == 3) $error("bad W"); endinterface
+class g #(int W = 1); static virtual vi #(W) w; endclass
+)";
+    CHECK(k5203Errors(decls + "module t; g #(3) o; endmodule").empty());
+    // An instance is part of the elaborated model.
+    CHECK(k5203Errors(decls + "module t; g #(3) o; vi #(3) i(); endmodule") ==
+          std::vector<DiagCode>{diag::ErrorTask});
+}
+
+TEST_CASE("SVMake K-5203: a recursion through specializations and virtual interfaces ends") {
+    auto design = [](std::string_view next, std::string_view rest) {
+        return fmt::format(R"(
+typedef class g;
+interface vi #(int W = 1); class K; g #({}) x; endclass K k; endinterface
+class g #(int W = 1); static virtual vi #(W) w; typedef type(w.k) kt; endclass
+module t; g #(1) o; {} endmodule
+)",
+                           next, rest);
+    };
+    // The design gets hold of every x, or a module names the first type.
+    const std::string hold = "typedef type(o.w.k.x) rt;", named = "virtual vi #(1) v;";
+    const std::vector<DiagCode> none, one = {diag::RecursiveVirtualInterface};
+    for (auto& rest : {hold, named}) {
+        CHECK(k5203Errors(design("W + 1", rest)) == one);
+        CHECK(k5203Errors(design("W", rest)) == none);
+        CHECK(k5203Errors(design("W < 40 ? W + 1 : W", rest)) == none);
+        // Two at every level: the limit is met before there are 2**128 of them.
+        CHECK(k5203Errors(design("2 * W) x2; g #(2 * W + 1", rest)) == one);
+        // Two that are independent of each other are both reported.
+        CHECK(k5203Errors(design("W + 1", rest + R"(
+g2 #(1) p; typedef type(p.w.k.x) pt; endmodule
+typedef class g2;
+interface vi2 #(int W = 1); class K; g2 #(W + 1) x; endclass K k; endinterface
+class g2 #(int W = 1); static virtual vi2 #(W) w; typedef type(w.k) kt; endclass
+module n;)")).size() == 2);
+    }
+}
+
+TEST_CASE("SVMake K-5203: a specialization that only an attribute names is visited") {
+    const std::string decls = R"(
+class C #(int W = 1); localparam P = W; logic q[W - 3]; endclass
+interface vi #(int W = 1); logic q[W - 5]; endinterface
+class g #(int W = 1); static virtual vi #(W) w; localparam P = W; endclass
+)";
+    const std::vector<DiagCode> none, one = {diag::ValueMustBePositive};
+    CHECK(k5203Errors(decls + "module t; (* a = C#(4)::P *) logic q; endmodule") == none);
+    CHECK(k5203Errors(decls + "module t; (* a = C#(3)::P *) logic q; endmodule") == one);
+    CHECK(k5203Errors(decls + "module t; (* a = g#(5)::P *) logic q; endmodule") == one);
+    CHECK(k5203Errors(decls + "module t; if (0) begin (* a = C#(3)::P *) logic q; end endmodule") == none);
+}
