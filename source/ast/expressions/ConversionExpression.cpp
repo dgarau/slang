@@ -190,7 +190,8 @@ static std::pair<const Symbol*, const Symbol*> findDifferingIfaceParam(const Typ
 }
 
 static void noteDifferingIfaceParam(Diagnostic& diag, const Symbol& value, const Symbol& target) {
-    if (value.kind != target.kind)
+    // A parameter without a name is an error of its own, and there is nothing to call it by.
+    if (value.kind != target.kind || target.name.empty())
         return;
 
     if (value.kind == SymbolKind::Parameter) {
