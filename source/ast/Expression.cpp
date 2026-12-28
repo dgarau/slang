@@ -1126,6 +1126,9 @@ Expression& Expression::bindName(Compilation& comp, const NameSyntax& syntax,
     if (context.flags.has(ASTFlags::StaticInitializer))
         flags |= LookupFlags::StaticInitializer;
 
+    if (context.flags.has(ASTFlags::AllowDataType))
+        flags |= LookupFlags::AllowType;
+
     if (context.flags.has(ASTFlags::AllowCoverpoint))
         flags |= LookupFlags::AllowCoverpoints;
 
