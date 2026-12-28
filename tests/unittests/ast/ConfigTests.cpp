@@ -4866,8 +4866,6 @@ TEST_CASE("Designs with one library list share the virtual interface types outsi
     // they are without a config, in the order in which the libraries are declared. That is only for
     // what the designs do bind differently, here ck, or hi as well (SVMake K-4788).
     const std::string byOrder = "la first: la/la la/la, lb first: lb/lb lb/lb";
-    const std::string hiByOrder = "la first: la/la la/la, lb first: lb/la lb/la";
-    const std::string ckOfList = "la first: la/lb la/lb, lb first: lb/lb lb/lb";
     const std::string ckByOrder = "la first: la/la la/la, lb first: la/lb la/lb";
     auto undecided = [&](std::string_view first, std::string_view second, std::string_view due) {
         const std::string configs = "config c1; design t1; " + std::string(first) +
@@ -4883,23 +4881,23 @@ TEST_CASE("Designs with one library list share the virtual interface types outsi
     undecided(la + "cell ck use lb.ck;", la, ckByOrder);
     undecided(la + "cell ck use lb.ck;", la + "cell ck use la.ck;", ckByOrder);
     undecided(la + "cell ck use lb.ck;", la + "cell ck use lb.hi;", ckByOrder);
-    undecided(la + "cell ck use lb.ck;", la + "cell ck use lb.ck:config;", byOrder);
-    undecided(la + "cell ck liblist lb;", la + "cell ck liblist la;", byOrder);
-    undecided(la + "cell ck liblist lb;", la + "cell ck use lb.ck;", ckOfList);
+    undecided(la + "cell ck use lb.ck;", la + "cell ck use lb.ck:config;", ckByOrder);
+    undecided(la + "cell ck liblist lb;", la + "cell ck liblist la;", ckByOrder);
+    undecided(la + "cell ck liblist lb;", la + "cell ck use lb.ck;", laLb);
     undecided(la + "cell la.ck use lb.ck;", la + "cell ck use lb.ck;", laLb);
     undecided(la + "cell la.ck use lb.ck;", la + "cell lb.ck use lb.ck;", ckByOrder);
     undecided(la + "cell ck use lb.ck;", la + "cell x use lb.ck;", ckByOrder);
     undecided(la + "cell x use #(.P(1));", la + "cell x use #(.P(1));", "la/la la/la");
 
     // Blocks that can give an instance another list. A type in there has the list of the instance
-    // (SVMake K-4941). Those outside of the design are found by the order of the libraries still.
-    undecided(la + "cell ck liblist lb;", la + "cell ck liblist lb;", ckOfList);
+    // (SVMake K-4941), and those outside of the design are as both blocks say.
+    CHECK(same("cell ck liblist lb;") == laLb);
     for (auto clause : {"cell x use c3:config;", "cell la.x use c3:config;", "cell x use work.c3;"})
-        undecided(la + clause, la + clause, hiByOrder);
+        CHECK(same(clause) == "la/la la/la");
     for (std::string clause : {".n liblist lb;", ".n.g[1].m liblist lb;", ".n use c3:config;",
                                ".n use c3;"}) {
-        undecided(la + "instance t1" + clause, la, hiByOrder);
-        undecided(la, la + "instance t2" + clause, hiByOrder);
+        undecided(la + "instance t1" + clause, la, "la/la la/la");
+        undecided(la, la + "instance t2" + clause, "la/la la/la");
     }
 
     // So does a top without a config.
@@ -4910,9 +4908,10 @@ TEST_CASE("Designs with one library list share the virtual interface types outsi
           "la first: la/la la/la, lb first: lb/lb lb/lb");
 }
 
-TEST_CASE("An interface from another library than the list is not of a type in a package") {
-    // The type follows the list of the design alone, the instance its clauses, as for a type in
-    // a module ("Config cell rules don't apply to virtual interface types").
+TEST_CASE("An interface from another library than the list and a type in a package") {
+    // The type follows the list of the design, the instance its clauses. A type outside of the
+    // design is what arrives in it, so this is right in both orders of the libraries; a type in a
+    // module is in the design and keeps the interface of its list. Refused before SVMake K-4788.
     const std::string text = R"(
 package p; class Q; virtual hi v; endclass endpackage
 module k; hi c(); p::Q o; initial begin o = new; o.v = c; end endmodule
@@ -4925,16 +4924,16 @@ config n; design k; default liblist lb work; endconfig
         INFO(clause);
         CHECK(designOfVirtualIface("config c; design t; default liblist la work lb; " +
                                        std::string(clause) + " endconfig\n" + text,
-                                   {"c:config"}) == "BadAssignment,hi,la,hi,lb");
+                                   {"c:config"}) == "");
     }
 
-    // Without a list the type has the interface of the library that it is written in, and the
-    // message says so. The first runs with a list, or with a clause for the instance.
+    // Without a list the type has the interface of the library that it is written in, if nothing
+    // else arrives.
     const std::string fromB = "package pb; class Q; virtual hi v; endclass endpackage ";
     const std::string assignB = "module t; hi c(); pb::Q o; initial o.v = c; endmodule "
                                 "interface hi; endinterface";
     CHECK(designOfVirtualIface("config c; design t; endconfig " + assignB, {"c:config"},
-                               fromB) == "BadAssignment,hi,lb,hi,work,lb");
+                               fromB) == "");
     CHECK(designOfVirtualIface("config c; design t; default liblist work lb; endconfig " + assignB,
                                {"c:config"}, fromB) == "");
     CHECK(designOfVirtualIface("config c; design t; instance t.c use lb.hi; endconfig " + assignB,
@@ -4949,8 +4948,7 @@ config n; design k; default liblist lb work; endconfig
                  ".c liblist la work; instance t" + n + ".c.b liblist lb; endconfig ";
     }
     CHECK(designOfVirtualIface(child, {"c1:config"}) == "");
-    CHECK(designOfVirtualIface(child, {"c1:config", "c2:config"}) ==
-          "la first:, lb first: BadAssignment,hi,lb,hi,la BadAssignment,hi,lb,hi,la");
+    CHECK(designOfVirtualIface(child, {"c1:config", "c2:config"}) == "");
 
     // So it is for a type in a module, where the list always counted.
     CHECK(designOfVirtualIface("config c; design t; default liblist la work; "
@@ -4969,12 +4967,12 @@ config n; design k; default liblist lb work; endconfig
                                "module t; pi #(2) c(); p::Q o; initial o.v = c; endmodule",
                                {"c:config"}) == "BadAssignment");
 
-    // An array of them says it too.
+    // An array of them has one type for all elements.
     CHECK(designOfVirtualIface("config c; design t; default liblist la work; "
                                "instance t.c liblist lb; endconfig "
                                "package p; class Q; virtual hi v[2]; endclass endpackage "
                                "module t; hi c[2](); p::Q o; initial o.v = c; endmodule",
-                               {"c:config"}) == "BadAssignment,hi,la,hi,lb");
+                               {"c:config"}) == "");
 }
 
 TEST_CASE("A type in an instance with a library list of its own, below two config blocks") {
@@ -5103,5 +5101,5 @@ module t; k y(); m n(); endmodule
                                "instance t.y use #(.T(virtual hi)); "
                                "instance t.n use work.e:config; endconfig " +
                                    text,
-                               {"c:config"}) == "la first: BadAssignment,hi,la,hi,lb, lb first:");
+                               {"c:config"}) == "");
 }

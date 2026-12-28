@@ -750,6 +750,22 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
                 });
             });
         };
+        // A type in an instance follows the list around it when this is tracked, so rules for
+        // instances don't keep blocks from being the same for the types outside of them.
+        auto isAgreed = [&] {
+            return std::ranges::all_of(topDefs, [&](auto& entry) {
+                auto& result = entry.first;
+                return result.configRoot && first.configRoot &&
+                       std::ranges::equal(liblistOf(result), liblistOf(first)) &&
+                       result.configRoot->hasSameCellRules(*first.configRoot);
+            });
+        };
+        if (!same && (vifTracking || isNeeded()) && isAgreed()) {
+            for (auto& [result, _] : topDefs)
+                virtualIfaceConfigBlocks.push_back(result.configRoot);
+            virtualIfaceLiblist = liblistOf(first);
+        }
+
         if (!vifTracking && isNeeded()) {
             vifTracking = std::make_unique<VirtualIfaceTracking>();
             if (!skipDefParamsAndBinds && !sawFatalError)
@@ -999,10 +1015,7 @@ Compilation::DefinitionLookupResult Compilation::getDefinitionIgnoringConfig(
             if (auto def = findInDesign(virtualIfaceLiblist))
                 return def;
         }
-        else if (vifTracking &&
-                 std::ranges::none_of(vifTracking->designs, [&](auto& design) {
-                     return design.config && canChangeLiblist(*design.config, design.liblist);
-                 })) {
+        else if (vifTracking) {
             // Designs with other lists can still mean the same interface (SVMake K-4788).
             const Symbol* common = nullptr;
             for (auto& design : vifTracking->designs) {

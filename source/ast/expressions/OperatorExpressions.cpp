@@ -1672,8 +1672,13 @@ Expression& ConditionalExpression::fromSyntax(Compilation& comp,
         }
     }
 
-    if (comp.isTrackingVirtualIfaces() && good) {
-        if (auto t = comp.createVifForConditional(*result->type, *lt, *rt, syntax,
+    if (comp.isTrackingVirtualIfaces()) {
+        if (!good) {
+            // The two can still turn out to be of one type, by what arrives in them.
+            comp.noteVirtualIfaceFlow(*lt, *rt, nullptr, *context.scope, syntax.sourceRange());
+            comp.noteVirtualIfaceFlow(*rt, *lt, nullptr, *context.scope, syntax.sourceRange());
+        }
+        else if (auto t = comp.createVifForConditional(*result->type, *lt, *rt, syntax,
                                                        *context.scope, syntax.sourceRange())) {
             result->type = t;
         }

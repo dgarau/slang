@@ -122,11 +122,11 @@ bool isRefused(std::string_view result) {
 std::string ways(std::string_view package, std::string_view members, bool both,
                  std::vector<std::string> vars = {"p::g"}) {
     std::string text = std::string(TwoDesigns) + "package p; virtual hi g; virtual hi z; virtual ck k; " +
-                       std::string(package) + " endpackage\n";
+                       "virtual ck zk; " + std::string(package) + " endpackage\n";
     for (auto top : {"t1", "t2"}) {
         text += "module " + std::string(top) + "; hi c(); " +
                 (both || top == "t1"sv ? std::string(members)
-                                         : "initial p::z = c;") +
+                                         : "initial begin p::z = c; p::zk = c.b; end") +
                 " endmodule\n";
     }
     INFO(text);
@@ -501,4 +501,106 @@ module t2; hi c(); initial p::h = c; endmodule
     CHECK(isRefused(run("p::u.m : p::h.m")));
     CHECK(isRefused(run("p::h.m : p::u.m")));
     CHECK(run("p::u.m : p::u.m") == "");
+}
+TEST_CASE("A child of an interface in a virtual interface is of the kind that arrived") {
+    // The type of `u.b` is a part of what `u` holds. It can get to another type without any
+    // conversion: as the default of a pattern, or as an operand of a conditional expression
+    // that has the type of the other operand.
+    struct Way {
+        const char* package;
+        const char* members;
+    };
+    const Way toK[] = {
+        {"", "virtual hi u; initial begin u = c; p::k = u.b; end"},
+        {"", "virtual hi u; initial begin u = c; p::k = u.r[1]; end"},
+        {"virtual hi h;", "virtual hi u; int n; initial begin u = c; p::h = c; "
+                          "p::k = n ? u.b : p::h.b; end"},
+        {"virtual ck a[2];", "virtual hi u; int n; initial begin u = c; p::a = n ? u.r : u.r; "
+                             "p::k = p::a[0]; end"},
+        {"virtual ck a[2];",
+         "virtual hi u; initial begin u = c; p::a = '{default: u.b}; p::k = p::a[0]; end"},
+        {"typedef struct { virtual ck x; virtual ck y[2]; } S; S s;",
+         "virtual hi u; initial begin u = c; p::s = '{default: u.b}; p::k = p::s.y[0]; end"},
+        {"virtual ck a[2][2];",
+         "virtual hi u; initial begin u = c; p::a = '{default: u.r}; p::k = p::a[0][0]; end"},
+        {"class db #(type T = int); static T q; endclass",
+         "virtual hi u; initial begin u = c; p::db#(virtual ck)::q = u.b; "
+         "p::k = p::db#(virtual ck)::q; end"},
+    };
+    for (auto& way : toK) {
+        CHECK(ways(way.package, way.members, false, {"p::k"}) == "la");
+        auto both = ways(way.package, way.members, true, {"p::k"});
+        INFO(both);
+        CHECK(isRefused(both));
+    }
+
+    // Two operands of different kinds have no type in common, in either order.
+    for (auto operands : {"p::u.b : p::h.b", "p::h.b : p::u.b"}) {
+        const std::string text = std::string(TwoDesigns) +
+                                 "package p; virtual hi u; virtual hi h; endpackage\n"
+                                 "module t1; hi c(); int n; initial begin p::u = c; "
+                                 "$display($bits((n ? " +
+                                 operands +
+                                 ").s)); end endmodule\n"
+                                 "module t2; hi c(); initial p::h = c; endmodule\n";
+        auto result = arrivalsOf(text, {.vars = {"p::u", "p::h"}});
+        INFO(result);
+        CHECK(result.starts_with("la lb "));
+        CHECK(result.size() > 6);
+    }
+}
+
+TEST_CASE("A type outside of the design is the interface that arrives, from any library") {
+    // The type follows the library list of the design. Clauses can bring an interface of the same
+    // name from another library, and then that is what the type stands for.
+    Setup setup{.tops = {"c:config"},
+                .inLibA = "interface hi; ck b(); logic z; modport m(input z); endinterface\n",
+                .inLibB = "interface hi; ck b(); logic z; modport n(input z); int only; "
+                           "endinterface\n"};
+    auto run = [&](std::string_view clause, std::string_view package, std::string_view members,
+                   std::string var = "p::g") {
+        setup.vars = {std::move(var)};
+        return arrivalsOf("config c; design t; default liblist la lb work; " +
+                              std::string(clause) + " endconfig\npackage p; " +
+                              std::string(package) + " endpackage\nmodule t; hi c(); " +
+                              std::string(members) + " endmodule\n",
+                          setup);
+    };
+
+    // The child still follows the list: a use clause names no list for what is below (33.4.1.6).
+    const std::string g = "virtual hi g; ";
+    CHECK(run("instance t.c use lb.hi;", g + "int n = $bits(g.only);", "initial p::g = c;") ==
+          "la");
+    CHECK(run("instance t.c liblist lb;", g + "int n = $bits(g.only);", "initial p::g = c;") ==
+          "lb");
+    CHECK(run("cell hi liblist lb;", g + "int n = $bits(g.only);", "initial p::g = c;") == "lb");
+    CHECK(run("instance t.c liblist lb;",
+              g + "class db #(type T = int); static T q; endclass typedef db#(virtual hi) D;",
+              "initial begin p::D::q = c; p::g = p::D::q; end") == "lb");
+    CHECK(run("instance t.c liblist lb;", "virtual hi g, h;",
+              "virtual hi v; int n; initial begin p::h = c; p::g = n ? p::h : p::g; end") == "lb");
+
+    // One class, though the type that it is named with has the interface of another library.
+    CHECK(run("instance t.c liblist lb;",
+              "typedef virtual hi V; V g; virtual hi h; virtual hi i; "
+              "class db #(type T = int); static T q; endclass",
+              "hi d(); initial begin p::g = c; p::h = d; p::db#(p::V)::q = p::g; "
+              "p::i = p::db#(virtual hi)::q; end",
+              "p::i") == "lb");
+
+    // The modport is a part of the type [25.9], and an interface without it is of another type.
+    CHECK(run("instance t.c liblist lb;", "virtual hi.m g;", "initial p::g = c;")
+              .find("BadAssignment") != std::string::npos);
+    CHECK(run("instance t.c liblist lb;", "virtual hi.m g; virtual hi h;", "initial p::h = c;") ==
+          "la");
+    CHECK(run("instance t.c liblist lb;", "virtual hi.n g; virtual hi h;", "initial p::h = c;")
+              .find("NotAModport") != std::string::npos);
+
+    // Two interfaces from two libraries are still two types.
+    CHECK(run("instance t.c liblist lb;", g, "hi d(); initial begin p::g = c; p::g = d; end")
+              .find("BadAssignment") != std::string::npos);
+
+    // A type in a module is in the design and has the interface of its list.
+    CHECK(run("instance t.c liblist lb;", g, "virtual hi v; initial v = c;", "t.v") ==
+          "la BadAssignment");
 }
