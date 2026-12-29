@@ -1507,6 +1507,23 @@ const Type* GenericClassDefSymbol::getSpecializationImpl(
         comp.compareVirtualIfaceKeys(true);
         auto [it, inserted] = specMap.emplace(key, classType);
         comp.compareVirtualIfaceKeys(false);
+
+        // A virtual interface type can lead to any number of specializations (SVMake K-5203).
+        // Where no error is reported there is no limit either.
+        if (inserted && comp.specializationLimit &&
+            comp.numClassSpecializations >= comp.specializationLimit->first) {
+            if (!comp.metTooManySpecializations) {
+                const auto numErrors = comp.numErrors;
+                context.addDiag(diag::TooManyVirtualInterfaces, instanceLoc)
+                    << comp.specializationLimit->second << "class specializations"sv;
+                comp.metTooManySpecializations = comp.numErrors != numErrors;
+            }
+            if (comp.metTooManySpecializations) {
+                specMap.erase(it);
+                return &comp.getErrorType();
+            }
+        }
+
         classType->listedAs = &it->second->as<ClassType>();
         classType->listedAs->noteRequest(*context.scope);
 
@@ -1529,6 +1546,7 @@ const Type* GenericClassDefSymbol::getSpecializationImpl(
         if (!inserted)
             return it->second;
         specOrder.push_back(classType);
+        comp.numClassSpecializations++;
     }
 
     // Not found, so this is a new entry. Fill in its members and store the

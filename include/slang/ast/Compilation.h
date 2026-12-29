@@ -868,10 +868,16 @@ public:
     const InstanceSymbol& getOrAddVirtualIface(const InstanceSymbol& instance);
 
     /// Notes that virtual interface types of the given interface nest deeper than the max instance
-    /// depth, which has been reported; whoever visits them can stop (SVMake K-5203).
-    void noteEndlessVirtualIface(const DefinitionSymbol& definition) {
-        endlessVirtualIfaces.emplace(&definition);
-        metEndlessVirtualIface = true;
+    /// depth; whoever visits them can stop. In code that isn't instantiated that is no error, and
+    /// nothing else may be left out for it (SVMake K-5203).
+    void noteEndlessVirtualIface(const DefinitionSymbol& definition, bool isReported) {
+        if (isReported) {
+            endlessVirtualIfaces.emplace(&definition);
+            metEndlessVirtualIface = true;
+        }
+        else {
+            deadEndlessVirtualIfaces.emplace(&definition);
+        }
     }
 
     /// Whether a virtual interface type that is named from now on is one that only a class
@@ -1165,6 +1171,7 @@ private:
     friend class Scope;
     friend class ClassType;
     friend class GenericClassDefSymbol;
+    friend class InstanceSymbol;
     friend struct DiagnosticVisitor;
 
     // Collected information about a resolved bind directive.
@@ -1431,8 +1438,9 @@ private:
 
     std::vector<const InstanceSymbol*> virtualIfaceInstances;
 
-    // See noteEndlessVirtualIface. The flag is taken back by the visitor.
+    // See noteEndlessVirtualIface. The visitor takes the flag back before each step.
     flat_hash_set<const DefinitionSymbol*> endlessVirtualIfaces;
+    flat_hash_set<const DefinitionSymbol*> deadEndlessVirtualIfaces;
     bool metEndlessVirtualIface = false;
 
     // See areVirtualIfacesNamedLate.
@@ -1443,9 +1451,20 @@ private:
     flat_hash_map<const InstanceSymbol*, std::vector<const Scope*>> virtualIfaceNamers;
     flat_hash_set<const InstanceSymbol*> designVirtualIfaces;
 
+    // How many members the type parameters of such an instance have, all the way down, if these are
+    // many.
+    flat_hash_map<const InstanceSymbol*, uint64_t> virtualIfaceMembers;
+
     // Whether the design names the type that the given virtual interface instance was made for,
     // rather than only code that isn't part of it (SVMake K-5203).
     bool isVirtualIfaceNamedInDesign(const InstanceSymbol& symbol);
+
+    // SVMake K-5203: the number of specializations that all generic classes have together. Once
+    // it gets to the first number of the limit, if there is one, no other is made and that is an
+    // error, which names the second.
+    size_t numClassSpecializations = 0;
+    std::optional<std::pair<uint64_t, uint64_t>> specializationLimit;
+    bool metTooManySpecializations = false;
 
     // The keys of attributeMap that DiagnosticVisitor has not looked at yet, oldest first
     // (SVMake K-5203).

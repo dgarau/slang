@@ -404,34 +404,52 @@ static bool isInVirtualIfaceBody(const Scope& scope) {
     return false;
 }
 
-// The number of members of the given type, with those of its members, as far as a cache key looks
-// into it. This stops counting past the given limit.
+// The number of members that the given type has, all the way down. The index of an associative
+// array counts as one; class and virtual interface types are only names here. Whoever walks over
+// a type, such as the key of a cache or what prints it, meets each member as often as it occurs,
+// while this looks once at a type that occurs again. It stops counting past the given limit.
 static uint64_t countNestedMembers(const Type& type, uint64_t limit,
                                    flat_hash_map<const Type*, uint64_t>& known) {
     auto& ct = type.getCanonicalType();
-    if (ct.isUnpackedArray()) {
-        uint64_t count = 0;
-        if (auto index = ct.getAssociativeIndexType())
-            count += countNestedMembers(*index, limit, known);
-        if (auto elem = ct.getArrayElementType())
-            count += countNestedMembers(*elem, limit, known);
-        return count;
-    }
-
-    if (ct.kind != SymbolKind::UnpackedStructType && ct.kind != SymbolKind::UnpackedUnionType)
+    const bool isArray = ct.isArray();
+    if (!isArray && !ct.isStruct() && !ct.isUnion())
         return 0;
 
     if (auto it = known.find(&ct); it != known.end())
         return it->second;
 
     uint64_t count = 0;
-    for (auto& field : ct.as<Scope>().membersOfType<FieldSymbol>()) {
-        if (count > limit)
-            break;
-        count += 1 + countNestedMembers(field.getType(), limit, known);
+    if (isArray) {
+        count = countNestedMembers(*ct.getArrayElementType(), limit, known);
+        if (auto index = ct.getAssociativeIndexType())
+            count += 1 + countNestedMembers(*index, limit, known);
     }
+    else {
+        for (auto& field : ct.as<Scope>().membersOfType<FieldSymbol>()) {
+            if (count > limit)
+                break;
+            count += 1 + countNestedMembers(field.getType(), limit, known);
+        }
+    }
+
     known.emplace(&ct, count);
     return count;
+}
+
+// Whether an error in the given scope is reported. Scope::isUninstantiated doesn't look at what is
+// around a class, and a class in a generate block that isn't instantiated is no error either.
+static bool isErrorReported(const Scope& scope) {
+    if (scope.isUninstantiated())
+        return false;
+
+    for (const Scope* s = &scope; s; s = s->asSymbol().getParentScope()) {
+        auto& sym = s->asSymbol();
+        if (sym.kind == SymbolKind::GenerateBlock)
+            return !sym.as<GenerateBlockSymbol>().isUninstantiated;
+        if (sym.kind == SymbolKind::InstanceBody)
+            break;
+    }
+    return true;
 }
 
 const InstanceSymbol* InstanceSymbol::createVirtual(
@@ -448,8 +466,7 @@ const InstanceSymbol* InstanceSymbol::createVirtual(
     const uint32_t instanceDepth = ClassType::getVirtualIfaceDepth(*context.scope);
     if (instanceDepth > comp.getOptions().maxInstanceDepth) {
         context.addDiag(diag::RecursiveVirtualInterface, loc) << definition.name;
-        if (!context.scope->isUninstantiated())
-            comp.noteEndlessVirtualIface(definition);
+        comp.noteEndlessVirtualIface(definition, isErrorReported(*context.scope));
         return nullptr;
     }
 
@@ -479,17 +496,26 @@ const InstanceSymbol* InstanceSymbol::createVirtual(
     if (comp.areVirtualIfacesNamedLate() || isInVirtualIfaceBody(*context.scope)) {
         constexpr uint64_t MaxNestedMembers = 1 << 19;
         flat_hash_map<const Type*, uint64_t> known;
+        uint64_t numMembers = 0;
         for (auto param : result.body.getParameters()) {
             if (param->isLocalParam() || param->symbol.kind != SymbolKind::TypeParameter)
                 continue;
 
             auto& type = param->symbol.as<TypeParameterSymbol>().targetType.getType();
-            if (countNestedMembers(type, MaxNestedMembers, known) > MaxNestedMembers) {
+            const auto count = countNestedMembers(type, MaxNestedMembers, known);
+            if (count > MaxNestedMembers) {
                 context.addDiag(diag::RecursiveVirtualInterface, loc) << definition.name;
-                if (!context.scope->isUninstantiated())
-                    comp.noteEndlessVirtualIface(definition);
+                comp.noteEndlessVirtualIface(definition, isErrorReported(*context.scope));
                 return nullptr;
             }
+            numMembers += count;
+        }
+
+        if (numMembers >= 1024) {
+            auto& type = comp.getOrAddVirtualIface(result);
+            if (&type == &result)
+                comp.virtualIfaceMembers.emplace(&result, numMembers);
+            return &type;
         }
     }
 
