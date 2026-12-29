@@ -519,7 +519,7 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
             // its enclosing class) so those need to be part of the same loop.
             bool didSomething;
             do {
-                didSomething = visitSpecializations(0);
+                didSomething = visitSpecializations();
                 if (!didSomething && !compilation.hasFlag(CompilationFlags::IgnoreUnusedCode)) {
                     for (size_t i = 0; i < genericClasses.size(); i++) {
                         auto symbol = genericClasses[i];
@@ -533,11 +533,20 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
             } while (didSomething);
 
             // What the specializations were the first to name.
-            inLateRound = true;
+            if (!std::exchange(inLateRound, true)) {
+                std::erase_if(waitingAttributes, [&](auto& waiting) {
+                    if (!waiting.walk)
+                        return false;
+                    waiting.order = numSteps++;
+                    pushStep(std::move(waiting));
+                    return true;
+                });
+            }
             collectVirtualIfaces(0);
-        } while (visitVirtualIfaces() || revisitUncacheable() ||
-                 !compilation.hierarchicalAssignments.empty() ||
-                 !compilation.methodCallTargets.empty() || resolveNextAttributes());
+        } while (!finishedEarly() &&
+                 (visitVirtualIfaces() || revisitUncacheable() ||
+                  !compilation.hierarchicalAssignments.empty() ||
+                  !compilation.methodCallTargets.empty() || resolveNextAttributes()));
 
         // Everything has been created by now, so we can see which interface
         // instances assigned to virtual interfaces have config rules inside them.
@@ -546,84 +555,173 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
 
     // SVMake K-5203: virtual interface types can nest without an end, through classes, class
     // specializations and attributes, and branch while doing so. The max instance depth stops the
-    // nesting, but that only helps if it is met before the number of types explodes. So their
-    // bodies are visited depth first: whatever visiting one brings in is visited before anything
-    // that has been waiting. Each type that was named elsewhere is the root of a walk of its own,
-    // which is over once it meets the limit; an error has been reported then.
-    struct PendingIface {
-        const InstanceSymbol* inst;
-        uint32_t walk; // Zero if this is the root of a new one.
+    // nesting, but that only helps if it is met before the number of types explodes. On the other
+    // hand types can refer to each other in a mesh, and a type is as deep as the one that was the
+    // first to name it, so a finite mesh meets the limit too if it is walked along a long way.
+    //
+    // So the least deep body is visited first as long as there are few types, and each of them is
+    // as deep as its shortest way then. Once there are MaxBreadth nested types and attributes,
+    // whatever visiting a body brings in is visited before anything that has been waiting, which
+    // gets an endless family to the limit in no time.
+    //
+    // Each type that was named elsewhere is the root of a walk of its own, which is over once it
+    // meets the limit; an error has been reported then. All walks go on side by side, since each
+    // can shorten the way for another, until they have brought in MaxBreadth types together. From
+    // there on it is one walk after the other, and the same number is granted to each.
+    static constexpr uint64_t MaxBreadth = 4096;
+
+    struct PendingStep {
+        const InstanceSymbol* inst;    // The type to visit, null if it is attributes instead.
+        std::vector<const void*> keys; // See Compilation::newAttributeKeys.
+        uint32_t walk;
+        uint32_t depth;
+        uint64_t order;
+        bool isRoot = false;
     };
 
-    struct PendingAttributes {
-        std::vector<const void*> keys;
-        uint32_t walk;
+    struct Walk {
+        uint64_t breadth = 0;
+        uint64_t numTypes = 0;
+        uint64_t numSpecs = 0;
+        bool depthFirst = false;
+        bool ended = false;
     };
+
+    // Compares steps for a heap: true if the second one is to be taken before the first.
+    auto isStepAfter() const {
+        return [this](const PendingStep& a, const PendingStep& b) {
+            if (!sideBySide) {
+                if (a.walk != b.walk)
+                    return a.walk > b.walk;
+                if (walks[a.walk].depthFirst)
+                    return a.order < b.order;
+            }
+            return std::tie(a.depth, a.order) > std::tie(b.depth, b.order);
+        };
+    }
+
+    void pushStep(PendingStep&& step) {
+        pendingSteps.push_back(std::move(step));
+        std::ranges::push_heap(pendingSteps, isStepAfter());
+    }
+
+    uint32_t startWalk() {
+        walks.emplace_back();
+        return uint32_t(walks.size() - 1);
+    }
+
+    // Queues a virtual interface type, for the walk that has brought it in or, if that is zero,
+    // as the root of a new one.
+    void pushIface(const InstanceSymbol& inst, uint32_t walk) {
+        const bool isRoot = walk == 0;
+        if (isRoot)
+            walk = startWalk();
+        else if (!countNestedType(walk, inst))
+            return;
+        pushStep({&inst, {}, walk, inst.instanceDepth, numSteps++, isRoot});
+    }
 
     // Takes note of the virtual interface types and attributes that visiting something in the
-    // given walk has brought in.
-    void collectVirtualIfaces(uint32_t walk) {
-        // The oldest one goes on top.
-        auto instances = std::exchange(compilation.virtualIfaceInstances, {});
-        for (auto inst : std::views::reverse(instances)) {
+    // given walk has brought in. That is walk zero if it wasn't one of these types.
+    void collectVirtualIfaces(uint32_t walk, uint32_t depth = 0) {
+        for (auto inst : std::exchange(compilation.virtualIfaceInstances, {})) {
             // Those that a specialization was the first to name are visited only if the design
             // names them. The others wait, since that can still change.
             if (inLateRound && !compilation.isVirtualIfaceNamedInDesign(*inst))
-                waitingIfaces.push_back({inst, walk});
-            else if (!walk || countNested(walk, *inst))
-                pendingIfaces.push_back({inst, walk});
+                waitingIfaces.emplace_back(inst, walk);
+            else
+                pushIface(*inst, walk);
         }
 
-        if (!compilation.newAttributeKeys.empty())
-            pendingAttributes.push_back({std::exchange(compilation.newAttributeKeys, {}), walk});
+        // The values of attributes are not looked at before the late rounds.
+        if (auto keys = std::exchange(compilation.newAttributeKeys, {}); !keys.empty()) {
+            if (walk && inLateRound) {
+                countBreadth(walks[walk], keys.size());
+                pushStep({nullptr, std::move(keys), walk, depth + 1, numSteps++});
+            }
+            else {
+                waitingAttributes.push_back({nullptr, std::move(keys), walk, depth + 1, 0});
+            }
+        }
     }
 
     // Visits virtual interface types until none is left that needs it. Once in the late rounds this
-    // includes the specializations they bring in. Returns true if there were any.
+    // includes the specializations and attributes they bring in. Returns true if there were any.
     bool visitVirtualIfaces() {
         bool any = false;
         while (!finishedEarly()) {
-            if (pendingIfaces.empty()) {
+            if (pendingSteps.empty()) {
                 std::erase_if(waitingIfaces, [&](auto& waiting) {
-                    if (!compilation.isVirtualIfaceNamedInDesign(*waiting.inst))
+                    if (!compilation.isVirtualIfaceNamedInDesign(*waiting.first))
                         return false;
-                    if (!waiting.walk || countNested(waiting.walk, *waiting.inst))
-                        pendingIfaces.push_back(waiting);
+                    pushIface(*waiting.first, waiting.second);
                     return true;
                 });
-                if (pendingIfaces.empty())
+                if (pendingSteps.empty())
                     break;
             }
 
-            auto [inst, walk] = pendingIfaces.back();
-            pendingIfaces.pop_back();
-            if (walk) {
-                if (compilation.endlessVirtualIfaces.contains(&inst->getDefinition()))
-                    walks[walk].ended = true;
-                if (walks[walk].ended)
+            std::ranges::pop_heap(pendingSteps, isStepAfter());
+            auto step = std::move(pendingSteps.back());
+            pendingSteps.pop_back();
+
+            auto& walk = walks[step.walk];
+            if (step.inst && !step.isRoot) {
+                auto def = &step.inst->getDefinition();
+                if (compilation.endlessVirtualIfaces.contains(def))
+                    walk.ended = true;
+
+                // Only code that isn't instantiated goes on without an end there, so that ends
+                // nothing else; the type still counts once the design names it as well.
+                if (!walk.ended && compilation.deadEndlessVirtualIfaces.contains(def) &&
+                    !compilation.isVirtualIfaceNamedInDesign(*step.inst)) {
+                    waitingIfaces.emplace_back(step.inst, 0u);
                     continue;
+                }
             }
-            else {
-                walk = startWalk();
-            }
+            if (walk.ended)
+                continue;
 
             any = true;
-            visitingVirtualIfaceExample = true;
-            inst->visit(*this);
-            visitingVirtualIfaceExample = false;
-            compilation.checkVirtualIfaceInstance(*inst);
-            finishStep(walk);
+            compilation.metEndlessVirtualIface = false;
+
+            // Visiting a single specialization can make any number of them, so whoever makes them
+            // looks at the limit.
+            const auto numSpecs = compilation.numClassSpecializations;
+            if (inLateRound)
+                compilation.specializationLimit = {numSpecs + getMaxSpecs() - walk.numSpecs,
+                                                   getMaxSpecs()};
+
+            if (step.inst) {
+                visitingVirtualIfaceExample = true;
+                step.inst->visit(*this);
+                visitingVirtualIfaceExample = false;
+                compilation.checkVirtualIfaceInstance(*step.inst);
+            }
+            else {
+                // Many specializations can be named here, and each can lead to more of them.
+                auto keys = std::move(step.keys);
+                if (!sideBySide && walk.depthFirst && keys.size() > 1) {
+                    auto key = keys.back();
+                    keys.pop_back();
+                    pushStep({nullptr, std::exchange(keys, {key}), step.walk, step.depth,
+                              step.order});
+                }
+                resolveAttributes(keys);
+            }
+
+            if (inLateRound)
+                visitSpecializations();
+            collectVirtualIfaces(step.walk, step.depth);
+
+            walks[step.walk].numSpecs += compilation.numClassSpecializations - numSpecs;
+            compilation.specializationLimit = {};
+            if (compilation.metTooManySpecializations)
+                hierarchyProblem = true;
+            if (compilation.metEndlessVirtualIface)
+                walks[step.walk].ended = true;
         }
         return any;
-    }
-
-    // Visits the specializations that a step of the given walk has made, and collects the rest.
-    void finishStep(uint32_t walk) {
-        if (inLateRound)
-            visitSpecializations(walk);
-        collectVirtualIfaces(walk);
-        if (std::exchange(compilation.metEndlessVirtualIface, false) && walk)
-            walks[walk].ended = true;
     }
 
     // Visiting a specialization can trigger more specializations to be made for the
@@ -632,7 +730,7 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
     //
     // Note: genericClasses and the specializations of each can grow while we iterate
     // (from nested generic classes) so iterate by index.
-    bool visitSpecializations(uint32_t walk) {
+    bool visitSpecializations() {
         bool any = false;
         bool didSomething;
         do {
@@ -640,9 +738,10 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
             for (size_t i = 0; i < genericClasses.size(); i++) {
                 auto generic = genericClasses[i];
                 while (numVisitedSpecs[generic] < generic->numSpecializations()) {
+                    if (finishedEarly() || compilation.metTooManySpecializations)
+                        return false;
+
                     auto& spec = generic->getSpecialization(numVisitedSpecs[generic]++);
-                    if (walk && !countNested(walk, spec))
-                        return any;
                     spec.visit(*this);
                     any = didSomething = true;
                 }
@@ -651,68 +750,74 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
         return any;
     }
 
-    struct Walk {
-        uint64_t numNested = 0;
-        bool ended = false;
-    };
-
-    uint32_t startWalk() {
-        walks.emplace_back();
-        return uint32_t(walks.size() - 1);
+    // Types and specializations that nest finitely can be too many as well, 2**100 for example, so
+    // there is a limit for each in the late rounds; nothing that is visited there was before SVMake
+    // K-5203. The option for the max instance depth moves them. By default it is 16384 types, some
+    // seconds and up to a gigabyte or two, and 65536 specializations: a flat model of registers has
+    // one for each of them, and they are cheap.
+    uint64_t getMaxTypes() const {
+        return uint64_t(compilation.getOptions().maxInstanceDepth) * 128;
+    }
+    uint64_t getMaxSpecs() const {
+        return uint64_t(compilation.getOptions().maxInstanceDepth) * 512;
     }
 
-    // Counts something that the given walk has brought in. Returns false if the walk is over. Types
-    // that nest finitely can be too many as well, 2**100 for example, so there is a limit in the
-    // late rounds; nothing that is visited there was before SVMake K-5203. The factor makes it
-    // 16384 by default, some seconds and up to a gigabyte or two, and the option for the max
-    // instance depth moves it.
-    bool countNested(uint32_t walk, const Symbol& symbol) {
-        const uint64_t limit = uint64_t(compilation.getOptions().maxInstanceDepth) * 128;
-        if (hierarchyProblem || walks[walk].ended)
+    // Counts a type that the given walk has brought in. Returns false if the walk is over.
+    bool countNestedType(uint32_t index, const InstanceSymbol& inst) {
+        auto& walk = walks[index];
+        if (hierarchyProblem || walk.ended)
             return false;
-        if (!inLateRound || walks[walk].numNested++ < limit)
-            return true;
 
-        hierarchyProblem = true;
-        symbol.getParentScope()->addDiag(diag::TooManyVirtualInterfaces, symbol.location) << limit;
-        return false;
+        if (walk.numTypes++ >= getMaxTypes() && inLateRound) {
+            hierarchyProblem = true;
+            auto& diag = inst.getParentScope()->addDiag(diag::TooManyVirtualInterfaces,
+                                                        inst.location);
+            diag << getMaxTypes() << "virtual interface types"sv;
+            return false;
+        }
+
+
+        // A type parameter can double at each level, and the key of the cache holds each member.
+        auto it = compilation.virtualIfaceMembers.find(&inst);
+        countBreadth(walk, it == compilation.virtualIfaceMembers.end() ? 1 : 1 + it->second / 1024);
+        return true;
     }
 
-    // Evaluates attributes, since such a value can be the first to name a specialization. That can
-    // go on without an end too, so it is depth first as well. Returns true if there were any.
+    // Counts types or attributes that the given walk has brought in; see MaxBreadth.
+    void countBreadth(Walk& walk, uint64_t num) {
+        const bool wasSideBySide = sideBySide;
+        const bool wasDepthFirst = walk.depthFirst;
+        walk.breadth += num;
+        totalBreadth += num;
+        sideBySide = totalBreadth < MaxBreadth;
+        walk.depthFirst = walk.breadth >= MaxBreadth;
+        if (sideBySide != wasSideBySide || (!sideBySide && walk.depthFirst != wasDepthFirst))
+            std::ranges::make_heap(pendingSteps, isStepAfter());
+    }
+
+    void resolveAttributes(std::span<const void* const> keys) {
+        for (auto key : keys) {
+            for (auto attr : compilation.getAttributes(key))
+                attr->getValue();
+        }
+    }
+
+    // Evaluates attributes, since such a value can be the first to name a specialization. Those
+    // that walks through virtual interfaces have met have been taken care of there. Returns true
+    // if there were any.
     bool resolveNextAttributes() {
         collectVirtualIfaces(0);
+        if (waitingAttributes.empty() || finishedEarly())
+            return false;
 
-        // Types that could be visited come before older attributes.
-        bool any = false;
-        while (!pendingAttributes.empty() && pendingIfaces.empty() && !finishedEarly()) {
-            auto& next = pendingAttributes.back();
-            const uint32_t walk = next.walk;
-            std::vector<const void*> keys;
-            if (!walk) {
-                keys = std::move(next.keys);
-            }
-            else if (!walks[walk].ended) {
-                keys.push_back(next.keys.back());
-                next.keys.pop_back();
-            }
-            if (keys.empty() || next.keys.empty())
-                pendingAttributes.pop_back();
+        for (auto& waiting : std::exchange(waitingAttributes, {}))
+            resolveAttributes(waiting.keys);
+        visitSpecializations();
 
-            any |= !keys.empty();
-            for (auto key : keys) {
-                for (auto attr : compilation.getAttributes(key))
-                    attr->getValue();
-            }
-
-            const size_t numWaiting = pendingAttributes.size();
-            finishStep(walk);
-
-            // Attributes that these have brought in are nested, though the types aren't.
-            if (!walk && pendingAttributes.size() > numWaiting)
-                pendingAttributes.back().walk = startWalk();
-        }
-        return any;
+        // Attributes that these have brought in are nested, though the types aren't.
+        if (auto keys = std::exchange(compilation.newAttributeKeys, {}); !keys.empty())
+            pushStep({nullptr, std::move(keys), startWalk(), 0, numSteps++});
+        return true;
     }
 
     // Takes the canonical body away from the given instance and visits its own. Only this
@@ -878,11 +983,14 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
     /// Set in finalize() once the class specializations have been visited (SVMake K-5203).
     bool inLateRound = false;
 
-    // See PendingIface.
-    std::vector<PendingIface> pendingIfaces;
-    std::vector<PendingIface> waitingIfaces;
-    std::vector<PendingAttributes> pendingAttributes;
+    // See MaxBreadth. Walk zero stands for whatever isn't one.
+    std::vector<PendingStep> pendingSteps; // A heap, see isStepAfter.
+    std::vector<PendingStep> waitingAttributes;
+    std::vector<std::pair<const InstanceSymbol*, uint32_t>> waitingIfaces;
     std::vector<Walk> walks = std::vector<Walk>(1);
+    uint64_t numSteps = 0;
+    uint64_t totalBreadth = 0;
+    bool sideBySide = true;
     flat_hash_map<const GenericClassDefSymbol*, size_t> numVisitedSpecs;
     flat_hash_map<InstanceCacheKey, InstanceCacheEntry> instanceCache;
     SmallVector<const InstanceSymbol*> reusingInstances;

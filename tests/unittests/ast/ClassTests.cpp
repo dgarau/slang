@@ -7975,11 +7975,12 @@ module t; for (genvar i = 0; i < 100; i++) begin g #(1000 * i + 1) c; end endmod
 )"));
     CHECK(!compilation.getAllDiagnostics().empty());
 
-    // The first one goes down to the limit, the others stop at once: that is not 100 * 128.
+    // They go on side by side for 4096 types. Then one of them goes down to the limit, and the
+    // others stop at once: that is not 100 * 128.
     auto& unit = *compilation.getRoot().compilationUnits[0];
     auto count = unit.find("seen")->as<GenericClassDefSymbol>().numSpecializations();
     CHECK(count > 128);
-    CHECK(count < 500);
+    CHECK(count < 5000);
 }
 
 TEST_CASE("SVMake K-5203: a branching recursion through attributes ends soon") {
@@ -8091,5 +8092,171 @@ TEST_CASE("SVMake K-5203: what leaves the interface is no error in a type that i
     // Another illegal declaration still is an error there.
     CHECK(codes("interface vi #(int N = 16); logic d[N - 3]; always_comb d[0] = t.k; endinterface\n" + cls +
                 "module t; int k; g #(3) c; endmodule") ==
+          std::vector<DiagCode>{diag::ValueMustBePositive});
+}
+
+// Interfaces whose classes name the neighbours in a ring of N * N, in both directions of each axis.
+static std::string k5203Torus(int size) {
+    return fmt::format(R"(
+interface node #(int X = 0, int Y = 0);
+    class K;
+        virtual node #((X + 1) % {0}, Y) e; virtual node #((X + {0} - 1) % {0}, Y) w;
+        virtual node #(X, (Y + 1) % {0}) n; virtual node #(X, (Y + {0} - 1) % {0}) s;
+    endclass
+endinterface
+class g_node #(int X = 0, int Y = 0); static virtual node #(X, Y) h; endclass
+)",
+                       size);
+}
+
+TEST_CASE("SVMake K-5203: a virtual interface type is as deep as its shortest way") {
+    const std::vector<DiagCode> none;
+
+    // 256 types, none of them more than 16 steps away; there is a way through all of them, too.
+    const std::string torus = k5203Torus(16);
+    CHECK(k5203Errors(torus + "module t; virtual node #(0, 0) h; endmodule") == none);
+    CHECK(k5203Errors(torus + "module t; g_node #(0, 0) c; endmodule") == none);
+
+    // Two types share the way around a ring of 300, but either of them alone has 150 steps to go.
+    const std::string ring = R"(
+interface node #(int I = 0);
+    class K; virtual node #((I + 1) % 300) n; virtual node #((I + 299) % 300) p; endclass
+endinterface
+class g #(int I = 0); static virtual node #(I) h; endclass
+)";
+    const auto tooDeep = k5203Errors(ring + "module t; g #(0) a; endmodule");
+    CHECK(!tooDeep.empty());
+    CHECK(std::ranges::all_of(tooDeep, [](auto code) {
+        return code == diag::RecursiveVirtualInterface;
+    }));
+    CHECK(k5203Errors(ring + "module t; g #(0) a; g #(150) b; endmodule") == none);
+    CHECK(k5203Errors(ring + "module t; virtual node #(0) a; virtual node #(150) b; endmodule") ==
+          none);
+
+    // The same through attributes, and with a second way that only a class takes.
+    CHECK(k5203Errors(R"(
+typedef class g;
+typedef class m;
+interface node #(int I = 0);
+    (* a = g#((I + 1) % 250)::P, b = g#((I + 249) % 250)::P *) int x;
+endinterface
+interface mixed #(int I = 0);
+    (* a = m#((I + 20) % 200)::P *) int x; class K; virtual mixed #((I + 1) % 200) n; endclass
+endinterface
+class g #(int I = 0); localparam P = I; static virtual node #(I) h; endclass
+class m #(int I = 0); localparam P = I; static virtual mixed #(I) h; endclass
+module t; g #(0) a; m #(0) b; endmodule
+)") == none);
+}
+
+TEST_CASE("SVMake K-5203: many rings of virtual interface types don't get into each other's way") {
+    // More than 4096 types altogether, but only 250 from each that the module names, up to 125 steps
+    // away. Whoever stops looking at the nearest first on the way needs more than 128.
+    std::string decls, vars;
+    for (int i = 0; i < 40; i++) {
+        decls += fmt::format(R"(
+interface n{0} #(int I = 0);
+    class K; virtual n{0} #((I + 1) % 250) n; virtual n{0} #((I + 249) % 250) p; endclass
+endinterface
+class g{0} #(int I = 0); static virtual n{0} #(I) h; endclass
+)",
+                             i);
+        vars += fmt::format("g{} #(0) c{}; ", i, i);
+    }
+    CHECK(k5203Errors(decls + "module t; " + vars + "endmodule").empty());
+}
+
+TEST_CASE("SVMake K-5203: too many class specializations in a type that is named late end soon") {
+    // Six more at each step. Twelve steps are allowed here, which are two billion.
+    CompilationOptions options;
+    options.maxInstanceDepth = 16;
+    options.maxRecursiveClassSpecialization = 12;
+    Compilation compilation(options);
+    compilation.addSyntaxTree(SyntaxTree::fromText(R"(
+class S #(int W = 0);
+    S #(6*W+1) a; S #(6*W+2) b; S #(6*W+3) c; S #(6*W+4) d; S #(6*W+5) e; S #(6*W+6) f;
+endclass
+interface vi #(int W = 0); int d; class K; S #(W) s; endclass endinterface
+class g #(int W = 0); static virtual vi #(W) h; endclass
+module t; g #(1) c; endmodule
+)"));
+    std::vector<DiagCode> codes;
+    for (auto& diag : compilation.getAllDiagnostics())
+        codes.push_back(diag.code);
+    CHECK(std::ranges::count(codes, diag::TooManyVirtualInterfaces) == 1);
+    CHECK(std::ranges::all_of(codes, [](auto code) {
+        return code == diag::TooManyVirtualInterfaces || code == diag::RecursiveClassSpecialization;
+    }));
+
+    // Nothing goes on after 16 * 512 of them.
+    auto& unit = *compilation.getRoot().compilationUnits[0];
+    CHECK(unit.find("S")->as<GenericClassDefSymbol>().numSpecializations() < 8192 + 16);
+}
+
+TEST_CASE("SVMake K-5203: a flat model of many registers in a type that is named late") {
+    std::string regs;
+    for (int i = 0; i < 17000; i++)
+        regs += fmt::format("r #(B + {0}) q{0};\n", i);
+    CHECK(k5203Errors("class r #(int A = 0); int v; endclass\nclass rm #(int B = 0);\n" + regs + R"(
+endclass
+interface vi #(int N = 0); logic d; class K; rm #(N) m; endclass endinterface
+class g #(int N = 0); static virtual vi #(N) h; endclass
+module t; g #(3) c; endmodule
+)")
+              .empty());
+}
+
+TEST_CASE("SVMake K-5203: type parameters that grow, through every kind of type") {
+    const std::vector<DiagCode> one = {diag::ValueMustBePositive};
+    for (auto type : {"typedef struct {T a; T b;} q;", "typedef struct packed {T a; T b;} q;",
+                      "typedef union {T a; T b;} q;", "typedef union packed {T a; T b;} q;",
+                      "typedef union tagged {T a; T b;} q;",
+                      "typedef union tagged packed {T a; T b;} q;", "typedef T q[T];",
+                      "typedef struct {T a[]; T b[2];} q;", "typedef struct {T a[$]; T b[int];} q;",
+                      "typedef struct packed {T [1:0] a; T b;} q;",
+                      "typedef struct {P #(T) a; P #(T) b;} q;"}) {
+        INFO(type);
+        const std::string decls = fmt::format(R"(
+typedef class P;
+interface vi #(type T = bit, int G = 0); logic x[G == 1 ? 0 : 1];
+    if (G > 0) begin class K; {} virtual vi #(q, G - 1) v; endclass end
+endinterface
+class P #(type T = int); int z; endclass
+class g #(int G = 0); static virtual vi #(bit, G) h; endclass
+)",
+                                              type);
+
+        // The last body but one is illegal, and nothing in the way of it.
+        CHECK(k5203Errors(decls + "module t; g #(9) c; endmodule") == one);
+        CHECK(k5203Errors(decls + "module t; virtual vi #(bit, 9) c; endmodule") == one);
+
+        // One without an end.
+        auto codes = k5203Errors(decls + "module t; g #(1000) c; endmodule");
+        CHECK(!codes.empty());
+        // The width gets to its limit before the number of members does if it more than doubles.
+        const bool isWide = std::string_view(type).find("T [1:0]") != std::string_view::npos;
+        CHECK(std::ranges::all_of(codes, [&](auto code) {
+            return code == diag::RecursiveVirtualInterface ||
+                   (isWide && code == diag::PackedTypeTooLarge);
+        }));
+    }
+}
+
+TEST_CASE("SVMake K-5203: a branching recursion in a block that isn't instantiated ends soon") {
+    // It is no error, and one that is behind it in the walk is still found.
+    const std::string decls = R"(
+interface vi #(int N = 1); logic x[N == -20 ? 0 : 1];
+    if (N < 0) begin
+        if (N > -20) begin class L; virtual vi #(N - 1) v; endclass end
+    end
+    else if (N == 1) begin
+        class L; virtual vi #(-1) v; endclass
+    end
+    if (N == 1000000) begin
+        class K; virtual vi #(3*N) a; virtual vi #(3*N+1) b; virtual vi #(3*N+2) c; endclass
+    end
+endinterface
+)";
+    CHECK(k5203Errors(decls + "module t; virtual vi #(1) h; endmodule") ==
           std::vector<DiagCode>{diag::ValueMustBePositive});
 }
