@@ -29,6 +29,7 @@
 #include "slang/diagnostics/TypesDiags.h"
 #include "slang/numeric/MathUtils.h"
 #include "slang/syntax/AllSyntax.h"
+#include "slang/util/SmallMap.h"
 
 namespace slang::ast {
 
@@ -1808,6 +1809,44 @@ Expression& StructuredAssignmentPatternExpression::forAssociativeArray(
         return badExpr(comp, result);
 
     return *result;
+}
+
+static void collectBoundDefaults(std::span<const Expression* const> elements,
+                                 SmallSet<const Expression*, 8>& seen,
+                                 SmallVectorBase<const Expression*>& results) {
+    const Expression* last = nullptr;
+    for (auto elem : elements) {
+        // The elements a default covers usually share one expression.
+        if (elem == last)
+            continue;
+        last = elem;
+
+        if (!seen.insert(elem).second)
+            continue;
+
+        // A pattern without syntax is one that matchElementValue made on its way down into a
+        // packed struct or array. What was bound are its elements, and a type setter's
+        // expression can be among them.
+        if (elem->kind == ExpressionKind::SimpleAssignmentPattern && !elem->syntax)
+            collectBoundDefaults(elem->as<SimpleAssignmentPatternExpression>().elements(), seen,
+                                 results);
+        else
+            results.push_back(elem);
+    }
+}
+
+SmallVector<const Expression*> StructuredAssignmentPatternExpression::getBoundDefaults() const {
+    SmallSet<const Expression*, 8> seen;
+    for (auto& setter : memberSetters)
+        seen.insert(setter.expr);
+    for (auto& setter : typeSetters)
+        seen.insert(setter.expr);
+    for (auto& setter : indexSetters)
+        seen.insert(setter.expr);
+
+    SmallVector<const Expression*> results;
+    collectBoundDefaults(elements(), seen, results);
+    return results;
 }
 
 void StructuredAssignmentPatternExpression::serializeTo(ASTSerializer& serializer) const {
