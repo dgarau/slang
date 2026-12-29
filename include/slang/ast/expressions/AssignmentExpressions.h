@@ -11,6 +11,7 @@
 #include "slang/ast/TimingControl.h"
 #include "slang/ast/expressions/Operator.h"
 #include "slang/syntax/SyntaxFwd.h"
+#include "slang/util/SmallVector.h"
 
 namespace slang::ast {
 
@@ -300,6 +301,10 @@ public:
 
     /// An optional default setter to apply for elements
     /// that don't match a more specific setter.
+    ///
+    /// @note If the value is an untyped assignment pattern (`'{default: '{...}}`) it has
+    /// no type of its own, and this is an invalid expression even though the pattern is
+    /// fine. See @a getBoundDefaults for what was bound in its place.
     const Expression* defaultSetter;
 
     StructuredAssignmentPatternExpression(const Type& type,
@@ -313,6 +318,11 @@ public:
                                         sourceRange),
         memberSetters(memberSetters), typeSetters(typeSetters), indexSetters(indexSetters),
         defaultSetter(defaultSetter) {}
+
+    /// Gets the expressions that the default was bound to for the elements it applies to,
+    /// each once, leaving out what the other setters gave. This is how a default setter that
+    /// is an untyped assignment pattern is seen (SVMake K-5258).
+    SmallVector<const Expression*> getBoundDefaults() const;
 
     void serializeTo(ASTSerializer& serializer) const;
 
@@ -350,8 +360,15 @@ public:
             setter.index->visit(visitor);
             setter.expr->visit(visitor);
         }
-        if (defaultSetter)
-            defaultSetter->visit(visitor);
+        if (defaultSetter) {
+            if (!defaultSetter->bad()) {
+                defaultSetter->visit(visitor);
+            }
+            else {
+                for (auto expr : getBoundDefaults())
+                    expr->visit(visitor);
+            }
+        }
     }
 };
 

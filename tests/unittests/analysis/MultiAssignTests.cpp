@@ -2387,3 +2387,27 @@ TEST_CASE("SVMake K-3005: N earlier drivers and M later ones build N diagnostics
     check(procedural + "endmodule\n", diag::MultipleAlwaysAssigns);
     check(ports + "endmodule\n", diag::OutputPortCoercion);
 }
+
+TEST_CASE("SVMake K-5258: a process that holds a default pattern inside a default pattern has drivers") {
+    auto& code = R"(
+module m(input logic clk);
+    int k, x, y, z;
+    int a[2][3], b[2][3], c[2][3];
+    always_comb begin a = '{default: '{default: 7}}; x = k; end
+    always_comb x = k + 1;
+    always_ff @(posedge clk) begin b <= '{default: '{default: 0}}; y <= k; end
+    always_ff @(negedge clk) y <= 0;
+    always @(k) begin c = '{default: '{default: 7}}; z = k; end
+    assign z = 5;
+endmodule
+)";
+
+    Compilation compilation;
+    AnalysisManager analysisManager;
+
+    auto diags = analyze(code, compilation, analysisManager);
+    REQUIRE(diags.size() == 3);
+    CHECK(diags[0].code == diag::MultipleAlwaysAssigns);
+    CHECK(diags[1].code == diag::MultipleAlwaysAssigns);
+    CHECK(diags[2].code == diag::MixedVarAssigns);
+}

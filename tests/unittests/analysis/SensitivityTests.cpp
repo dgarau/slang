@@ -1106,3 +1106,55 @@ endmodule
 )");
     checkAllSensitivity(h, {{"d", "g"}, {"g", "d"}});
 }
+
+TEST_CASE("Sensitivity list - a default setter that is an untyped pattern (SVMake K-5258)") {
+    // The setter itself is an invalid expression; what it was bound to is analyzed.
+    AllProcedures h(R"(
+module m;
+    typedef struct packed { int a; logic [1:0][3:0] b; } P;
+    typedef struct { int a[2]; int b[2]; } S;
+    int k, l, x0, x1;
+    int a[2][3], b[2][3], c[2][2][2], e[2][3];
+    P p[2];
+    S s;
+    always_comb begin a = '{default: '{default: 7}}; x0 = k; end
+    always_comb b = '{default: '{default: k}};
+    always_comb c = '{default: ('{default: '{default: k + l}})};
+    always_comb p = '{int: k, default: '{default: l[0]}};
+    always_comb s = '{default: '{default: k}};
+    always_comb begin e = '{0: '{1, 2, 3}, 1: '{4, 5, 6}, default: '{default: l}}; x1 = k; end
+endmodule
+)");
+    // The last one's default covers nothing and is never evaluated.
+    checkAllSensitivity(h, {{"k"}, {"k"}, {"k", "l"}, {"k", "l"}, {"k"}, {"k"}});
+    CHECK(h.procs[0].drivers == 2);
+    CHECK(h.procs[1].drivers == 1);
+    CHECK(h.procs[5].drivers == 2);
+}
+
+TEST_CASE("A default setter that is an untyped pattern - each expression is visited once (SVMake K-5258)") {
+    auto& code = R"(
+module m;
+    typedef struct packed { int a; logic [1:0][3:0] b; } P;
+    int k;
+    int a[2][3], b[2][3];
+    P p[2];
+    function int f(int v); return v; endfunction
+    always @(k) a = '{default: '{default: f(k)}};
+    always @(k) b = '{0: '{f(k), f(k), f(k)}, default: '{default: f(k)}};
+    always @(k) p = '{int: f(k), default: '{default: 1'b1}};
+endmodule
+)";
+
+    Compilation compilation;
+    AnalysisManager analysisManager;
+    std::vector<size_t> calls;
+    analysisManager.addListener([&](const AnalyzedProcedure& proc) {
+        if (proc.analyzedSymbol->kind != SymbolKind::Subroutine)
+            calls.push_back(proc.getCallExpressions().size());
+    });
+
+    auto diags = analyze(code, compilation, analysisManager);
+    CHECK_DIAGS_EMPTY;
+    CHECK(calls == std::vector<size_t>{1, 4, 1});
+}
