@@ -408,6 +408,52 @@ static bool isReplacedCell(const std::vector<Symbol*>& defList, const Symbol& sy
     return false;
 }
 
+void Compilation::dropInstantiationsOfReplacedCells() {
+    // The body of a cell that a later one of its library replaces is not part of the design, so
+    // what is instantiated only there can still be a top [33.3.1].
+    flat_hash_set<const SyntaxNode*> replaced;
+    for (auto& [key, defList] : definitionMap) {
+        if (std::get<1>(key) != root.get())
+            continue;
+        // Without a library map such a duplicate is an error that can be turned off. The last
+        // definition is the one that is used there as well.
+        for (size_t i = 1; i < defList.first.size(); i++) {
+            auto sym = defList.first[i];
+            auto syntax = sym->getSyntax();
+            if (syntax && sym->kind == SymbolKind::Definition &&
+                std::ranges::any_of(defList.first.begin(), defList.first.begin() + ptrdiff_t(i),
+                                    [&](const Symbol* later) {
+                                        return later->getSourceLibrary() ==
+                                               sym->getSourceLibrary();
+                                    })) {
+                replaced.emplace(syntax);
+            }
+        }
+    }
+    if (replaced.empty())
+        return;
+
+    auto isReplaced = [&](const SyntaxNode& node) {
+        for (auto parent = node.parent; parent; parent = parent->parent) {
+            if (replaced.contains(parent))
+                return true;
+        }
+        return false;
+    };
+
+    globalInstantiations.clear();
+    for (auto& tree : syntaxTrees) {
+        for (auto ref : tree->getMetadata().refs) {
+            if (auto inst = ref->as_if<HierarchyInstantiationSyntax>(); inst && !isReplaced(*inst))
+                globalInstantiations.emplace(inst->type.valueText());
+        }
+        for (auto inst : tree->getMetadata().globalPrimitiveInstances) {
+            if (!isReplaced(*inst))
+                globalInstantiations.emplace(inst->type.valueText());
+        }
+    }
+}
+
 TimeScaleValue Compilation::getSimulationTimeUnit() const {
     // The simulation time unit is the smallest time precision used in the design [3.14.3].
     // Compilation units and packages that don't declare their own time scale only
@@ -509,6 +555,8 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
         }
         return true;
     };
+
+    dropInstantiationsOfReplacedCells();
 
     // Find top level modules (and programs) that form the root of the design.
     // Iterate the definitions map before instantiating any top level modules,

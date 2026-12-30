@@ -1277,6 +1277,7 @@ private:
     Diagnostic& addDiag(Diagnostic diag);
 
     const RootSymbol& getRoot(bool skipDefParamsAndBinds);
+    void dropInstantiationsOfReplacedCells();
     void elaborate();
     void insertDefinition(Symbol& symbol, const Scope& scope);
     void parseParamOverrides(
