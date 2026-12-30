@@ -350,7 +350,11 @@ MemberSyntax* Parser::parseMemberImpl(AttrList attributes, SyntaxKind parentKind
             return &parseGroundDeclaration(attributes);
         case TokenKind::BranchKeyword:
             return &parseBranchDeclaration(attributes);
+        case TokenKind::AliasParamKeyword:
+            return &parseParameterAlias(attributes);
         case TokenKind::AnalogKeyword:
+            if (peek(1).kind == TokenKind::FunctionKeyword)
+                return &parseAnalogFunction(attributes, parentKind);
             return &parseAnalogBlock(attributes);
         case TokenKind::InitialKeyword: {
             auto keyword = consume();
@@ -727,7 +731,7 @@ FunctionPortBaseSyntax& Parser::parseFunctionPort(bitmask<FunctionOptions> optio
         decl = &parseDeclarator();
     }
     else {
-        decl = &factory.declarator(placeholderToken(), nullptr, nullptr);
+        decl = &factory.declarator(placeholderToken(), nullptr, nullptr, nullptr);
     }
 
     auto& result = factory.functionPort(attributes, constKeyword, direction, staticKeyword,

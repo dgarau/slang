@@ -17,6 +17,7 @@
 #include "slang/diagnostics/ExpressionsDiags.h"
 #include "slang/diagnostics/VamsDiags.h"
 #include "slang/diagnostics/StatementsDiags.h"
+#include "slang/ast/symbols/AnalogSymbols.h"
 #include "slang/syntax/AllSyntax.h"
 
 namespace {
@@ -113,6 +114,17 @@ static bool hasSimpleLabel(const StatementSyntax& syntax) {
 const Statement& Statement::bind(const StatementSyntax& syntax, const ASTContext& context,
                                  StatementContext& stmtCtx, bool inList, bool labelHandled) {
     auto& comp = context.getCompilation();
+
+    // SVMake VAMS FRONT-1: what an analog block can't have in a loop (VAMS-2023 5.9). A `for`
+    // sets this by itself, since it can be a genvar loop.
+    if (context.flags.has(ASTFlags::AnalogBlock) && !context.flags.has(ASTFlags::AnalogLoop) &&
+        (syntax.kind == SyntaxKind::LoopStatement || syntax.kind == SyntaxKind::DoWhileStatement ||
+         syntax.kind == SyntaxKind::ForeachLoopStatement ||
+         syntax.kind == SyntaxKind::ForeverStatement)) {
+        auto loopContext = context;
+        loopContext.flags |= ASTFlags::AnalogLoop;
+        return bind(syntax, loopContext, stmtCtx, inList, labelHandled);
+    }
 
     if (!labelHandled && hasSimpleLabel(syntax)) {
         auto block = stmtCtx.tryGetBlock(context, syntax);
@@ -286,7 +298,7 @@ const Statement& Statement::bind(const StatementSyntax& syntax, const ASTContext
 
     // SVMake VAMS P0.1: digital-only statements in an analog block (VAMS-2023 5.2, A.6).
     // Event controls on digital events stay legal (5.10.5).
-    if (context.flags.has(ASTFlags::AnalogBlock) && !result->bad()) {
+    if (context.flags.has(ASTFlags::AnalogBlock | ASTFlags::AnalogFunction) && !result->bad()) {
         std::string_view what;
         switch (result->kind) {
             case StatementKind::Timed:
@@ -306,6 +318,10 @@ const Statement& Statement::bind(const StatementSyntax& syntax, const ASTContext
                         }
                         else if (context.flags.has(ASTFlags::AnalogEvent)) {
                             context.addDiag(diag::NestedAnalogEvent, syntax.sourceRange());
+                        }
+                        else if (context.flags.has(ASTFlags::AnalogLoop)) {
+                            context.addDiag(diag::NotAllowedInAnalogLoop, syntax.sourceRange())
+                                << "an event control"sv;
                         }
                         break;
                 }
@@ -656,7 +672,10 @@ static void findBlocks(const Scope& scope, const StatementSyntax& syntax,
             else if (syntax.label && !labelHandled) {
                 results.push_back(&StatementBlockSymbol::fromLabeledStmt(scope, syntax));
             }
-            else {
+            else if (!isInAnalogBlock(forLoop)) {
+                // SVMake VAMS FRONT-1: the loops of an analog block make the blocks of their
+                // body when they are bound (ForLoopStatement::fromSyntax); only then is known
+                // whether it is a genvar loop, which has a set of blocks for each iteration.
                 recurse(forLoop.statement);
             }
             return;

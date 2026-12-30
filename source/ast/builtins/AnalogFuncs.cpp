@@ -39,6 +39,12 @@ static bool requireAnalogBlock(const ASTContext& context, std::string_view name,
         context.addDiag(diag::AnalogOperatorInEvent, range) << name;
         return false;
     }
+    // 5.9: nor in a loop, except a genvar loop.
+    if (context.flags.has(ASTFlags::AnalogLoop)) {
+        context.addDiag(diag::NotAllowedInAnalogLoop, range)
+            << fmt::format("the analog operator '{}'", name);
+        return false;
+    }
     return true;
 }
 

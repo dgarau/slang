@@ -138,6 +138,10 @@ public:
         /// while creating statements. This is only updated in always_ff blocks.
         SourceRange lastEventControl;
 
+        /// SVMake VAMS FRONT-1: the iterations of all genvar loops unrolled so far, which
+        /// share one limit, so that nested loops can't multiply past it.
+        uint64_t numGenvarSteps = 0;
+
         /// The context used for creating statements.
         const ASTContext& rootAstContext;
 

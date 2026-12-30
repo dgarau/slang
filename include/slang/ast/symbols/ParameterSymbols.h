@@ -74,6 +74,10 @@ public:
     bool isImplicitString(SourceRange referencingRange) const;
     bool isOverridden() const;
 
+    /// SVMake VAMS FRONT-1: checks the value against the ranges of the declaration
+    /// (VAMS-2023 3.4.2) and issues a diagnostic if they don't allow it.
+    void checkValueRanges() const;
+
     bool isFromConfig() const { return isFromConf; }
     void setIsFromConfig(bool newIsFromConf) { isFromConf = newIsFromConf; }
 
@@ -95,6 +99,28 @@ private:
     bool isFromConf = false;
     bool isFromCmdLine = false;
     bool isFromGv = false;
+    bool isDefParamValue = false;
+};
+
+/// SVMake VAMS FRONT-1: another name for a parameter, usable only to override it
+/// (VAMS-2023 3.4.7): `aliasparam alias = parameter;`.
+class SLANG_EXPORT ParameterAliasSymbol final : public Symbol {
+public:
+    ParameterAliasSymbol(std::string_view name, SourceLocation loc) :
+        Symbol(SymbolKind::ParameterAlias, name, loc) {}
+
+    /// The parameter this is an alias of, or null if there is none.
+    const ParameterSymbol* getTarget() const;
+
+    /// Issues a diagnostic if the declaration doesn't name a parameter that can be overridden.
+    void checkTarget() const;
+
+    static ParameterAliasSymbol& fromSyntax(const Scope& scope,
+                                            const syntax::ParameterAliasDeclarationSyntax& syntax);
+
+    static bool isKind(SymbolKind kind) { return kind == SymbolKind::ParameterAlias; }
+
+    void serializeTo(ASTSerializer& serializer) const;
 };
 
 /// Represents a type parameter.
@@ -129,6 +155,8 @@ public:
     explicit DefParamSymbol(SourceLocation loc) : Symbol(SymbolKind::DefParam, "", loc) {}
 
     const Symbol* getTarget() const;
+    /// The last name of the target as the defparam gives it: the parameter's or an alias.
+    std::string_view getUsedName() const;
     const Expression& getInitializer() const;
     const ConstantValue& getValue() const;
 

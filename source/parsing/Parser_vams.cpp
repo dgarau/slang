@@ -5,10 +5,13 @@
 // SPDX-FileCopyrightText: Michael Popoloski
 // SPDX-License-Identifier: MIT
 //------------------------------------------------------------------------------
+#include <fmt/format.h>
+
 #include "slang/diagnostics/ParserDiags.h"
 #include "slang/diagnostics/VamsDiags.h"
 #include "slang/parsing/Parser.h"
 #include "slang/parsing/Preprocessor.h"
+#include "slang/syntax/SyntaxVisitor.h"
 
 namespace slang::parsing {
 
@@ -185,6 +188,105 @@ BranchDeclarationSyntax& Parser::parseBranchDeclaration(AttrList attributes) {
                                      declarators, semi);
 }
 
+// value_range_expression ::= constant_expression | -inf | inf
+ParameterRangeBoundSyntax& Parser::parseParameterRangeBound() {
+    if (peek(TokenKind::InfKeyword))
+        return factory.parameterRangeBound(Token(), consume(), nullptr);
+    if (peek(TokenKind::Minus) && peek(1).kind == TokenKind::InfKeyword) {
+        auto minus = consume();
+        return factory.parameterRangeBound(minus, consume(), nullptr);
+    }
+    return factory.parameterRangeBound(Token(), Token(), &parseExpression());
+}
+
+// value_range ::= from|exclude (|[ bound : bound )|]
+//               | from|exclude '{ string { , string } }
+//               | exclude constant_expression
+ParameterValueRangeSyntax& Parser::parseParameterValueRange() {
+    auto keyword = consume();
+
+    // `exclude (` opens a range or a parenthesised value; a colon at the first level that is no
+    // part of a conditional expression makes it a range.
+    bool isRange = peek(TokenKind::OpenBracket);
+    if (peek(TokenKind::OpenParenthesis)) {
+        int depth = 0, conditions = 0;
+        for (uint32_t i = 0;; i++) {
+            auto kind = peek(i).kind;
+            if (kind == TokenKind::OpenParenthesis || kind == TokenKind::OpenBracket ||
+                kind == TokenKind::OpenBrace || kind == TokenKind::ApostropheOpenBrace) {
+                depth++;
+            }
+            else if (kind == TokenKind::CloseParenthesis || kind == TokenKind::CloseBracket ||
+                     kind == TokenKind::CloseBrace) {
+                if (--depth == 0)
+                    break;
+            }
+            else if (kind == TokenKind::Question && depth == 1) {
+                conditions++;
+            }
+            else if (kind == TokenKind::Colon && depth == 1 && conditions-- == 0) {
+                isRange = true;
+                break;
+            }
+            else if (kind == TokenKind::Semicolon || kind == TokenKind::EndOfFile) {
+                break;
+            }
+        }
+    }
+
+    if (!isRange) {
+        auto& value = parseExpression();
+        if (keyword.kind == TokenKind::FromKeyword &&
+            value.kind != SyntaxKind::AssignmentPatternExpression) {
+            addDiag(diag::ExpectedToken, value.getFirstToken().location()) << "("sv;
+        }
+        return factory.parameterValueRange(keyword, Token(), nullptr, Token(), nullptr, Token(),
+                                           &value);
+    }
+
+    auto open = consume();
+    auto& left = parseParameterRangeBound();
+    auto colon = expect(TokenKind::Colon);
+    auto& right = parseParameterRangeBound();
+    auto close = peek(TokenKind::CloseBracket) ? consume() : expect(TokenKind::CloseParenthesis);
+    return factory.parameterValueRange(keyword, open, &left, colon, &right, close, nullptr);
+}
+
+ParameterValueRangeListSyntax* Parser::parseParameterValueRanges() {
+    SmallVector<ParameterValueRangeSyntax*> ranges;
+    while (peek(TokenKind::FromKeyword) || peek(TokenKind::ExcludeKeyword))
+        ranges.push_back(&parseParameterValueRange());
+
+    if (ranges.empty())
+        return nullptr;
+
+    sawVamsSyntax = true;
+    return &factory.parameterValueRangeList({alloc, ranges});
+}
+
+// aliasparam_declaration ::= aliasparam parameter_identifier = parameter_identifier ;
+ParameterAliasDeclarationSyntax& Parser::parseParameterAlias(AttrList attributes) {
+    auto keyword = consume();
+    sawVamsSyntax = true;
+
+    auto name = expect(TokenKind::Identifier);
+    auto equals = expect(TokenKind::Equals);
+
+    Token target;
+    if (peek(TokenKind::SystemIdentifier)) {
+        // Aliases of the hierarchical system parameters (VAMS-2023 3.4.7, 9.18).
+        target = consume();
+        addDiag(diag::VamsNotSupported, target.location())
+            << fmt::format("parameter alias of '{}'", target.valueText());
+    }
+    else {
+        target = expect(TokenKind::Identifier);
+    }
+
+    auto semi = expect(TokenKind::Semicolon);
+    return factory.parameterAliasDeclaration(attributes, keyword, name, equals, target, semi);
+}
+
 } // namespace slang::parsing
 
 namespace slang::parsing {
@@ -200,6 +302,62 @@ AnalogBlockSyntax& Parser::parseAnalogBlock(AttrList attributes) {
         initial = consume();
     auto& statement = parseStatement();
     return factory.analogBlock(attributes, keyword, initial, statement);
+}
+
+// analog_function_declaration ::= analog function [ analog_function_type ] identifier ;
+//     analog_function_item_declaration { analog_function_item_declaration }
+//     analog_function_statement endfunction
+MemberSyntax& Parser::parseAnalogFunction(AttrList attributes, SyntaxKind parentKind) {
+    auto analog = consume();
+    sawVamsSyntax = true;
+
+    auto& function = parseFunctionDeclaration({}, SyntaxKind::FunctionDeclaration,
+                                              TokenKind::EndFunctionKeyword, parentKind);
+
+    auto& proto = *function.prototype;
+    auto notAllowed = [&](SourceRange range, std::string_view what) {
+        addDiag(diag::AnalogFunctionSyntax, range) << what;
+    };
+    if (proto.portList)
+        notAllowed(proto.portList->sourceRange(), "a list of formal arguments in parentheses"sv);
+    if (proto.lifetime)
+        notAllowed(proto.lifetime.range(), "a lifetime"sv);
+
+    auto& type = *proto.returnType;
+    switch (type.kind) {
+        case SyntaxKind::IntegerType:
+        case SyntaxKind::RealType:
+        case SyntaxKind::StringType:
+            break;
+        case SyntaxKind::ImplicitType: {
+            auto& implicit = type.as<ImplicitTypeSyntax>();
+            if (implicit.signing || !implicit.dimensions.empty())
+                addDiag(diag::AnalogFunctionType, type.sourceRange());
+            break;
+        }
+        default:
+            addDiag(diag::AnalogFunctionType, type.sourceRange());
+            break;
+    }
+
+    // 4.7.1: no named blocks.
+    struct BlockVisitor : public SyntaxVisitor<BlockVisitor> {
+        SmallVector<Token> names;
+        void handle(const BlockStatementSyntax& block) {
+            if (block.blockName)
+                names.push_back(block.blockName->name);
+            else if (block.label)
+                names.push_back(block.label->name);
+            visitDefault(block);
+        }
+    };
+    BlockVisitor visitor;
+    for (auto item : function.items)
+        item->visit(visitor);
+    for (auto name : visitor.names)
+        notAllowed(name.range(), fmt::format("the named block '{}'", name.valueText()));
+
+    return factory.analogFunctionDeclaration(attributes, analog, function);
 }
 
 } // namespace slang::parsing

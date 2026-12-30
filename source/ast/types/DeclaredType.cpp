@@ -467,6 +467,14 @@ void DeclaredType::mergePortTypes(
 
     // Unpacked dim checks have to come first because it unwraps the destType
     // for the packed one to look at.
+    // SVMake VAMS FRONT-1: the range of a formal of an analog function stands before its name
+    // and is the one of the array variable: `inout [0:1] a; real a[0:1];` (VAMS-2023 4.7.1).
+    if (auto& owner = context.scope->asSymbol();
+        owner.kind == SymbolKind::Subroutine && owner.as<SubroutineSymbol>().isAnalog) {
+        checkDims(implicit.dimensions, SymbolKind::FixedSizeUnpackedArrayType, false);
+        return;
+    }
+
     checkDims(unpackedDimensions, SymbolKind::FixedSizeUnpackedArrayType, false);
     checkDims(implicit.dimensions, SymbolKind::PackedArrayType, true);
 }

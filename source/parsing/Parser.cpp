@@ -977,7 +977,11 @@ DeclaratorSyntax& Parser::parseDeclarator(bitmask<DeclaratorOptions> options) {
         addDiag(diag::InitializerRequired, name.location());
     }
 
-    return factory.declarator(name, dimensions, initializer);
+    ParameterValueRangeListSyntax* valueRanges = nullptr;
+    if (options.has(DeclaratorOptions::AllowValueRange))
+        valueRanges = parseParameterValueRanges();
+
+    return factory.declarator(name, dimensions, initializer, valueRanges);
 }
 
 template<bool (*IsEnd)(TokenKind)>
@@ -1116,14 +1120,16 @@ ParameterDeclarationBaseSyntax& Parser::parseParameterDecl(Token keyword, Token*
         // If the semi pointer is given, we should parse a simple list of decls.
         // Otherwise we're in a parameter port list and don't know if we'll encounter
         // other non-decl things, so do the parsing manually.
+        const bitmask<DeclaratorOptions> options = DeclaratorOptions::AllowMinTypMax |
+                                                   DeclaratorOptions::AllowValueRange;
         SeparatedSyntaxList<DeclaratorSyntax> decls;
         if (semi) {
-            decls = parseDeclarators(*semi, DeclaratorOptions::AllowMinTypMax);
+            decls = parseDeclarators(*semi, options);
         }
         else {
             SmallVector<TokenOrSyntax, 2> buffer;
             while (true) {
-                buffer.push_back(&parseDeclarator(DeclaratorOptions::AllowMinTypMax));
+                buffer.push_back(&parseDeclarator(options));
                 if (!peek(TokenKind::Comma) || peek(1).kind != TokenKind::Identifier)
                     break;
 

@@ -146,7 +146,7 @@ class RewriterBase : public SyntaxRewriter<T> {
 public:
     FunctionPortSyntax& makeArg(std::string_view name) {
         return this->factory.functionPort(nullptr, {}, {}, {}, {}, nullptr,
-                                          this->factory.declarator(this->makeId(name), nullptr,
+                                          this->factory.declarator(this->makeId(name), nullptr, nullptr,
                                                                    nullptr));
     }
 };
@@ -1404,6 +1404,11 @@ static constexpr auto IgnoredSyntaxKinds = {
     SyntaxKind::GroundDeclaration,
     SyntaxKind::BranchDeclaration,
     SyntaxKind::AnalogBlock,
+    SyntaxKind::ParameterAliasDeclaration,
+    SyntaxKind::AnalogFunctionDeclaration,
+    SyntaxKind::ParameterRangeBound,
+    SyntaxKind::ParameterValueRange,
+    SyntaxKind::ParameterValueRangeList,
     SyntaxKind::ContributionStatement,
     SyntaxKind::Unknown,
     SyntaxKind::BadExpression,
@@ -1466,7 +1471,8 @@ static constexpr auto IgnoredSymbolKinds = {SymbolKind::Unknown,     SymbolKind:
                                             SymbolKind::UntypedType, SymbolKind::LocalAssertionVar,
                                             // SVMake VAMS P0.1 (see IgnoredSyntaxKinds)
                                             SymbolKind::Nature,      SymbolKind::Discipline,
-                                            SymbolKind::Branch,      SymbolKind::AnalogBlock};
+                                            SymbolKind::Branch,      SymbolKind::AnalogBlock,
+                                            SymbolKind::ParameterAlias};
 
 TEST_CASE("Visit all file") {
     // Load a file containing all the SystemVerilog constructs and visit them

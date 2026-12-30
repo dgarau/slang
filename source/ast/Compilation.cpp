@@ -498,7 +498,12 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
         for (auto& param : definition.parameters) {
             if (!param.hasDefault() &&
                 (param.isTypeParam || cliOverrides.find(param.name) == cliOverrides.end())) {
-                return false;
+                if (param.isTypeParam ||
+                    std::ranges::none_of(definition.parameterAliases, [&](auto& alias) {
+                        return alias.target == param.name && cliOverrides.contains(alias.name);
+                    })) {
+                    return false;
+                }
             }
         }
         return true;
@@ -796,10 +801,28 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
                 // override names only a top's value parameters, as an instance's named
                 // assignment does (AssignedToLocalPortParam).
                 if (!param.isTypeParam && !param.isLocalParam && param.hasSyntax) {
-                    auto it = cliOverrides.find(param.name);
-                    if (it != cliOverrides.end()) {
-                        hierarchyOverrides.childNodes[*def.getSyntax()].paramOverrides.emplace(
-                            param.valueDecl, it->second);
+                    auto applyCli = [&](std::string_view usedName) {
+                        auto it = cliOverrides.find(usedName);
+                        if (it == cliOverrides.end())
+                            return;
+                        auto& node = hierarchyOverrides.childNodes[*def.getSyntax()];
+                        auto [entry, inserted] = node.paramOverrides.emplace(param.valueDecl,
+                                                                             it->second);
+                        if (inserted) {
+                            entry->second.usedName = usedName;
+                        }
+                        else if (!entry->second.usedName.empty() &&
+                                 entry->second.usedName != usedName) {
+                            root->addDiag(diag::ParamAliasConflict, param.location)
+                                << param.name << entry->second.usedName << usedName;
+                        }
+                    };
+
+                    // SVMake VAMS FRONT-1: also by an alias (VAMS-2023 3.4.7).
+                    applyCli(param.name);
+                    for (auto& alias : def.parameterAliases) {
+                        if (alias.target == param.name && alias.name != param.name)
+                            applyCli(alias.name);
                     }
                 }
             }

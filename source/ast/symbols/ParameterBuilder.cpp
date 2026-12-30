@@ -13,6 +13,7 @@
 #include "slang/ast/symbols/CompilationUnitSymbols.h"
 #include "slang/ast/symbols/ParameterSymbols.h"
 #include "slang/diagnostics/DeclarationsDiags.h"
+#include "slang/diagnostics/VamsDiags.h"
 #include "slang/syntax/AllSyntax.h"
 
 namespace slang::ast {
@@ -20,8 +21,23 @@ namespace slang::ast {
 using namespace syntax;
 
 ParameterBuilder::ParameterBuilder(const Scope& scope, std::string_view definitionName,
-                                   std::span<const Decl> parameterDecls) :
-    scope(scope), definitionName(definitionName), parameterDecls(parameterDecls) {
+                                   std::span<const Decl> parameterDecls,
+                                   std::span<const DefinitionSymbol::ParameterAlias> aliases) :
+    scope(scope), definitionName(definitionName), parameterDecls(parameterDecls), aliases(aliases) {
+}
+
+// SVMake VAMS FRONT-1: a parameter can't be overridden by its name and an alias, or by two aliases,
+// "regardless of how the override is done" (VAMS-2023 3.4.7). The same name twice is no error here.
+void ParameterBuilder::assign(const Decl& param, std::string_view usedName,
+                              const ExpressionSyntax& expr, bool isFromConfig, SourceRange range) {
+    auto [it, inserted] = assignments.emplace(param.name, Assignment{&expr, isFromConfig, usedName});
+    if (!inserted) {
+        if (it->second.expr && it->second.usedName != usedName) {
+            scope.addDiag(diag::ParamAliasConflict, range)
+                << param.name << it->second.usedName << usedName;
+        }
+        it->second = Assignment{&expr, isFromConfig, usedName};
+    }
 }
 
 void ParameterBuilder::setAssignments(const ParameterValueAssignmentSyntax& syntax,
@@ -82,7 +98,8 @@ void ParameterBuilder::setAssignments(const ParameterValueAssignmentSyntax& synt
             if (param.isLocalParam)
                 continue;
 
-            assignments[param.name] = {orderedParams[orderedIndex++]->expr, isFromConfig};
+            auto& expr = *orderedParams[orderedIndex++]->expr;
+            assign(param, param.name, expr, isFromConfig, expr.sourceRange());
         }
 
         // Make sure there aren't extra param assignments for non-existent params.
@@ -97,32 +114,45 @@ void ParameterBuilder::setAssignments(const ParameterValueAssignmentSyntax& synt
     else {
         // Otherwise handle named assignments.
         for (auto& param : parameterDecls) {
-            auto it = namedParams.find(param.name);
-            if (it == namedParams.end())
-                continue;
-
-            auto arg = it->second.first;
-            it->second.second = true;
-            if (param.isLocalParam) {
-                // Can't assign to localparams, so this is an error. If the
-                // parameter was declared with 'parameter' it's only local
-                // because of the parameter port list, so explain that.
-                bool implicitlyLocal = false;
-                if (!param.isPortParam && param.hasSyntax) {
-                    auto keyword = param.isTypeParam ? param.typeSyntax->keyword
-                                                     : param.valueSyntax->keyword;
-                    implicitlyLocal = keyword.kind == parsing::TokenKind::ParameterKeyword;
-                }
-
-                DiagCode code = implicitlyLocal ? diag::AssignedToLocalBodyParam
-                                                : diag::AssignedToLocalPortParam;
-
-                auto& diag = scope.addDiag(code, arg->name.location());
-                diag.addNote(diag::NoteDeclarationHere, param.location);
-                continue;
+            SmallVector<std::string_view, 2> names;
+            names.push_back(param.name);
+            for (auto& alias : aliases) {
+                if (alias.target == param.name && alias.name != param.name)
+                    names.push_back(alias.name);
             }
 
-            assignments[param.name] = {arg->expr, isFromConfig};
+            for (auto usedName : names) {
+                auto it = namedParams.find(usedName);
+                if (it == namedParams.end())
+                    continue;
+
+                auto arg = it->second.first;
+                it->second.second = true;
+                if (param.isLocalParam) {
+                    // Can't assign to localparams, so this is an error. If the
+                    // parameter was declared with 'parameter' it's only local
+                    // because of the parameter port list, so explain that.
+                    bool implicitlyLocal = false;
+                    if (!param.isPortParam && param.hasSyntax) {
+                        auto keyword = param.isTypeParam ? param.typeSyntax->keyword
+                                                         : param.valueSyntax->keyword;
+                        implicitlyLocal = keyword.kind == parsing::TokenKind::ParameterKeyword;
+                    }
+
+                    DiagCode code = implicitlyLocal ? diag::AssignedToLocalBodyParam
+                                                    : diag::AssignedToLocalPortParam;
+
+                    auto& diag = scope.addDiag(code, arg->name.location());
+                    diag.addNote(diag::NoteDeclarationHere, param.location);
+                    continue;
+                }
+
+                // SVMake VAMS FRONT-1: `.r()` without a value keeps what there is.
+                if (arg->expr)
+                    assign(param, usedName, *arg->expr, isFromConfig, arg->sourceRange());
+                else if (usedName == param.name || !assignments.contains(param.name))
+                    assignments[param.name] = Assignment{nullptr, isFromConfig, usedName};
+            }
         }
 
         for (auto& pair : namedParams) {
@@ -165,8 +195,10 @@ const ParameterSymbolBase& ParameterBuilder::createParam(
     auto& comp = scope.getCompilation();
     const ExpressionSyntax* newInitializer = nullptr;
     bool isFromConfig = false;
-    if (auto it = assignments.find(decl.name); it != assignments.end())
-        std::tie(newInitializer, isFromConfig) = it->second;
+    if (auto it = assignments.find(decl.name); it != assignments.end()) {
+        newInitializer = it->second.expr;
+        isFromConfig = it->second.isFromConfig;
+    }
     else if (configResetsAll && !decl.isLocalParam)
         isFromConfig = true; // SVMake K-3315: `use #()` set it back to its default
 
@@ -298,6 +330,15 @@ const ParameterSymbolBase& ParameterBuilder::createParam(
         if (auto paramSyntax = param->getSyntax(); overrideNode && paramSyntax && !isFromConfig) {
             if (auto it = overrideNode->paramOverrides.find(paramSyntax);
                 it != overrideNode->paramOverrides.end()) {
+                if (auto assigned = assignments.find(decl.name);
+                    assigned != assignments.end() && assigned->second.expr &&
+                    !it->second.usedName.empty() &&
+                    assigned->second.usedName != it->second.usedName) {
+                    auto range = it->second.defparam ? it->second.defparam->sourceRange()
+                                                     : assigned->second.expr->sourceRange();
+                    scope.addDiag(diag::ParamAliasConflict, range)
+                        << decl.name << assigned->second.usedName << it->second.usedName;
+                }
 
                 // If there is an expression tree here use that as the initializer syntax.
                 // Otherwise we expect the value to override is already evaluated.

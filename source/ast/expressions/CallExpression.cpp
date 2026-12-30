@@ -20,6 +20,7 @@
 #include "slang/diagnostics/ExpressionsDiags.h"
 #include "slang/diagnostics/LookupDiags.h"
 #include "slang/diagnostics/ParserDiags.h"
+#include "slang/diagnostics/VamsDiags.h"
 #include "slang/syntax/AllSyntax.h"
 
 namespace slang::ast {
@@ -77,6 +78,41 @@ Expression& CallExpression::fromLookup(Compilation& compilation, const Subroutin
         const SystemCallInfo& info = std::get<1>(subroutine);
         return createSystemCall(compilation, *info.subroutine, nullptr, syntax, withClause, range,
                                 context);
+    }
+
+    // SVMake VAMS FRONT-1: calls of analog functions (VAMS-2023 4.7.2.3, 4.7.3).
+    if (auto analog = std::get<0>(subroutine); analog->isAnalog) {
+        if (!context.flags.has(ASTFlags::AnalogBlock | ASTFlags::AnalogFunction)) {
+            context.addDiag(diag::AnalogFunctionInDigital, range) << analog->name;
+            return badExpr(compilation, nullptr);
+        }
+
+        size_t index = 0;
+        auto formals = analog->getArguments();
+        if (syntax && syntax->arguments) {
+            for (auto arg : syntax->arguments->parameters) {
+                if (index >= formals.size() || arg->kind != SyntaxKind::OrderedArgument)
+                    break;
+
+                auto formal = formals[index++];
+                if (formal->direction == ArgumentDirection::In)
+                    continue;
+
+                const SyntaxNode* expr = arg->as<OrderedArgumentSyntax>().expr;
+                if (expr->kind == SyntaxKind::SimplePropertyExpr) {
+                    auto& seq = *expr->as<SimplePropertyExprSyntax>().expr;
+                    if (seq.kind == SyntaxKind::SimpleSequenceExpr)
+                        expr = seq.as<SimpleSequenceExprSyntax>().expr;
+                }
+                if (!NameSyntax::isKind(expr->kind) &&
+                    expr->kind != SyntaxKind::ElementSelectExpression &&
+                    expr->kind != SyntaxKind::AssignmentPatternExpression) {
+                    context.addDiag(diag::AnalogFunctionOutputArg, expr->sourceRange())
+                        << formal->name << analog->name;
+                    return badExpr(compilation, nullptr);
+                }
+            }
+        }
     }
 
     // If this is a non-static class method make sure we're allowed to call it.

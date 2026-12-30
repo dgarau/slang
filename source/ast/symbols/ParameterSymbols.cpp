@@ -18,8 +18,10 @@
 #include "slang/ast/types/AllTypes.h"
 #include "slang/diagnostics/ConstEvalDiags.h"
 #include "slang/diagnostics/DeclarationsDiags.h"
+#include "slang/diagnostics/VamsDiags.h"
 #include "slang/parsing/TokenKind.h"
 #include "slang/syntax/AllSyntax.h"
+#include "slang/syntax/SyntaxPrinter.h"
 #include "slang/syntax/SyntaxVisitor.h"
 #include "slang/util/ScopeGuard.h"
 
@@ -331,6 +333,7 @@ void ParameterSymbol::setDefParamValue(Compilation& compilation, ConstantValue n
         }
     }
 
+    isDefParamValue = true;
     setValue(compilation, std::move(newValue), /* needsCoercion */ false);
 }
 
@@ -339,6 +342,274 @@ void ParameterSymbol::serializeTo(ASTSerializer& serializer) const {
     serializer.write("isLocal", isLocalParam());
     serializer.write("isPort", isPortParam());
     serializer.write("isBody", isBodyParam());
+}
+
+// SVMake VAMS FRONT-1: value ranges of parameters (VAMS-2023 3.4.2).
+namespace {
+
+// A number to compare: exact for integers (a 64-bit integer has no exact real), else real.
+struct RangeNumber {
+    std::optional<SVInt> integer;
+    double real = 0;
+
+    static std::optional<RangeNumber> from(const ConstantValue& cv) {
+        RangeNumber result;
+        if (cv.isInteger()) {
+            if (cv.integer().hasUnknown())
+                return {};
+            result.integer = cv.integer();
+        }
+        auto asReal = cv.convertToReal();
+        if (!asReal.isReal())
+            return {};
+        result.real = asReal.real();
+        return result;
+    }
+
+    // Unordered (NaN) compares as neither less nor equal.
+    std::partial_ordering operator<=>(const RangeNumber& other) const {
+        if (!integer || !other.integer)
+            return real <=> other.real;
+
+        // One more bit than the wider one holds both signed and unsigned values.
+        auto width = std::max(integer->getBitWidth(), other.integer->getBitWidth()) + 1;
+        auto widen = [&](const SVInt& value) {
+            auto result = value.extend(width, value.isSigned());
+            result.setSigned(true);
+            return result;
+        };
+        auto l = widen(*integer), r = widen(*other.integer);
+        if (exactlyEqual(l, r))
+            return std::partial_ordering::equivalent;
+        return (l < r) == logic_t(true) ? std::partial_ordering::less
+                                        : std::partial_ordering::greater;
+    }
+};
+
+// A `from` or `exclude` clause with its bounds evaluated.
+struct ValueRangeClause {
+    bool isExclude = false;
+    bool openLeft = false;
+    bool openRight = false;
+    std::optional<RangeNumber> left, right;
+    SmallVector<ConstantValue, 2> values; // a string list, or the one value of `exclude x`
+
+    bool contains(const ConstantValue& cv) const {
+        auto number = RangeNumber::from(cv);
+        if (left && right) {
+            if (!number)
+                return false;
+            auto l = *left <=> *number, r = *number <=> *right;
+            return (openLeft ? l < 0 : l <= 0) && (openRight ? r < 0 : r <= 0);
+        }
+
+        for (auto& value : values) {
+            if (value.isString() || cv.isString()) {
+                auto a = value.convertToStr(), b = cv.convertToStr();
+                if (a.isString() && b.isString() && a.str() == b.str())
+                    return true;
+            }
+            else if (auto other = RangeNumber::from(value);
+                     number && other && (*number <=> *other) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+} // namespace
+
+static std::string rangeText(const ParameterValueRangeListSyntax& syntax) {
+    SyntaxPrinter printer;
+    printer.setIncludeComments(false).setIncludeDirectives(false).setSquashNewlines(true);
+    auto text = printer.print(syntax).str();
+    text.erase(0, text.find_first_not_of(" \t\r\n"));
+
+    // A list of ranges can be of any length.
+    constexpr size_t MaxLength = 120;
+    if (text.size() > MaxLength)
+        text = text.substr(0, MaxLength) + "...";
+    return text;
+}
+
+void ParameterSymbol::checkValueRanges() const {
+    auto syntax = getSyntax();
+    if (!syntax || syntax->kind != SyntaxKind::Declarator)
+        return;
+
+    auto ranges = syntax->as<DeclaratorSyntax>().valueRanges;
+    auto scope = getParentScope();
+    if (!ranges || !scope || scope->isUninstantiated())
+        return;
+
+    auto& cv = getValue();
+    if (cv.bad())
+        return;
+
+    ASTContext context(*scope, LookupLocation::before(*this));
+    bool anyErrors = false;
+    auto evalExpr = [&](const ExpressionSyntax& expr) {
+        auto result = context.eval(Expression::bind(expr, context));
+        anyErrors |= result.bad();
+        return result;
+    };
+
+    auto evalBound = [&](const ParameterRangeBoundSyntax& bound) -> std::optional<RangeNumber> {
+        if (!bound.value) {
+            auto inf = std::numeric_limits<double>::infinity();
+            return RangeNumber{{}, bound.minus ? -inf : inf};
+        }
+        auto& expr = Expression::bind(*bound.value, context);
+        auto value = context.eval(expr);
+        anyErrors |= value.bad();
+        const bool isString = value.isString() || expr.isImplicitString();
+        auto result = isString ? std::nullopt : RangeNumber::from(value);
+        if (!result && !value.bad()) {
+            context.addDiag(diag::ParamRangeNotNumeric, bound.sourceRange());
+            anyErrors = true;
+        }
+        return result;
+    };
+
+    SmallVector<ValueRangeClause> clauses;
+    bool anyFrom = false;
+    for (auto range : ranges->ranges) {
+        auto& clause = clauses.emplace_back();
+        clause.isExclude = range->keyword.kind == TokenKind::ExcludeKeyword;
+        anyFrom |= !clause.isExclude;
+
+        if (range->left && range->right) {
+            clause.openLeft = range->open.kind == TokenKind::OpenParenthesis;
+            clause.openRight = range->close.kind == TokenKind::CloseParenthesis;
+            clause.left = evalBound(*range->left);
+            clause.right = evalBound(*range->right);
+            if (clause.left && clause.right && !((*clause.left <=> *clause.right) < 0)) {
+                context.addDiag(diag::ParamRangeBadBounds, range->sourceRange())
+                    << real_t(clause.left->real) << real_t(clause.right->real);
+                anyErrors = true;
+            }
+        }
+        else if (range->value) {
+            if (range->value->kind == SyntaxKind::AssignmentPatternExpression) {
+                auto& pattern = range->value->as<AssignmentPatternExpressionSyntax>();
+                if (pattern.pattern->kind != SyntaxKind::SimpleAssignmentPattern) {
+                    context.addDiag(diag::VamsNotSupported, pattern.sourceRange())
+                        << "value range list with keys or replication"sv;
+                    anyErrors = true;
+                    continue;
+                }
+                for (auto item : pattern.pattern->as<SimpleAssignmentPatternSyntax>().items) {
+                    auto& expr = Expression::bind(*item, context);
+                    auto value = context.eval(expr);
+                    anyErrors |= value.bad();
+                    clause.values.push_back(expr.isImplicitString() ? value.convertToStr()
+                                                                    : std::move(value));
+                }
+            }
+            else {
+                auto& expr = Expression::bind(*range->value, context);
+                auto value = context.eval(expr);
+                anyErrors |= value.bad();
+                clause.values.push_back(expr.isImplicitString() ? value.convertToStr()
+                                                                : std::move(value));
+            }
+        }
+        else {
+            anyErrors = true;
+        }
+    }
+    if (anyErrors)
+        return;
+
+    // A value lies in one of the `from` ranges, if there are any, and in no `exclude` one.
+    auto isAllowed = [&](const ConstantValue& value) {
+        bool inFrom = !anyFrom;
+        for (auto& clause : clauses) {
+            if (clause.contains(value)) {
+                if (clause.isExclude)
+                    return false;
+                inFrom = true;
+            }
+        }
+        return inFrom;
+    };
+
+    // Each element of an array parameter is checked by itself.
+    auto findBad = [&](auto& self, const ConstantValue& value) -> const ConstantValue* {
+        if (value.isUnpacked()) {
+            for (auto& elem : value.elements()) {
+                if (auto bad = self(self, elem))
+                    return bad;
+            }
+            return nullptr;
+        }
+        return isAllowed(value) ? nullptr : &value;
+    };
+
+    auto bad = findBad(findBad, cv);
+    if (!bad)
+        return;
+
+    // A module that only is a top because nothing instantiates it, as the unused cells of a
+    // library file are, doesn't stop the design with a default that nobody asked for.
+    const bool isDefault = !isOverridden() && !isFromConf && !isDefParamValue;
+    auto body = scope->getContainingInstance();
+    auto text = fromStringLit ? bad->convertToStr().toString() : bad->toString();
+    if (body && isDefault && scope->getCompilation().getOptions().topModules.empty() &&
+        body->parentInstance && body->parentInstance->getParentScope() &&
+        body->parentInstance->getParentScope()->asSymbol().kind == SymbolKind::Root) {
+        context.addDiag(diag::ParamDefaultOutOfRange, location)
+            << text << name << body->name << rangeText(*ranges);
+        return;
+    }
+
+    auto path = body && body->parentInstance ? body->parentInstance->getHierarchicalPath()
+                                             : std::string();
+    auto& diag = context.addDiag(diag::ParamValueOutOfRange, location);
+    diag << text << name << path << rangeText(*ranges);
+    if (isDefault)
+        diag.addNote(diag::NoteParamDefaultRange, location);
+}
+
+const ParameterSymbol* ParameterAliasSymbol::getTarget() const {
+    auto syntax = getSyntax();
+    auto scope = getParentScope();
+    SLANG_ASSERT(syntax && scope);
+
+    auto target = scope->find(syntax->as<ParameterAliasDeclarationSyntax>().target.valueText());
+    if (!target || target->kind != SymbolKind::Parameter ||
+        scope->asSymbol().kind != SymbolKind::InstanceBody) {
+        return nullptr;
+    }
+
+    auto& param = target->as<ParameterSymbol>();
+    return param.isLocalParam() ? nullptr : &param;
+}
+
+void ParameterAliasSymbol::checkTarget() const {
+    auto scope = getParentScope();
+    SLANG_ASSERT(scope);
+
+    auto token = getSyntax()->as<ParameterAliasDeclarationSyntax>().target;
+    if (scope->asSymbol().kind != SymbolKind::InstanceBody)
+        scope->addDiag(diag::ParamAliasInGenerate, location);
+    else if (token.kind == TokenKind::Identifier && !token.valueText().empty() && !getTarget())
+        scope->addDiag(diag::ParamAliasTarget, token.range()) << name << token.valueText();
+}
+
+ParameterAliasSymbol& ParameterAliasSymbol::fromSyntax(
+    const Scope& scope, const ParameterAliasDeclarationSyntax& syntax) {
+    auto result = scope.getCompilation().emplace<ParameterAliasSymbol>(syntax.name.valueText(),
+                                                                       syntax.name.location());
+    result->setSyntax(syntax);
+    result->setAttributes(scope, syntax.attributes);
+    return *result;
+}
+
+void ParameterAliasSymbol::serializeTo(ASTSerializer& serializer) const {
+    if (auto target = getTarget())
+        serializer.writeLink("target", *target);
 }
 
 static bitmask<DeclaredTypeFlags> getTypeParamFlags(const Scope& scope) {
@@ -443,6 +714,12 @@ const Symbol* DefParamSymbol::getTarget() const {
     return target;
 }
 
+std::string_view DefParamSymbol::getUsedName() const {
+    auto syntax = getSyntax();
+    SLANG_ASSERT(syntax);
+    return syntax->as<DefParamAssignmentSyntax>().name->getLastToken().valueText();
+}
+
 const Expression& DefParamSymbol::getInitializer() const {
     if (!initializer)
         resolve();
@@ -545,6 +822,13 @@ void DefParamSymbol::resolve() const {
     result.reportDiags(context);
 
     target = result.found;
+
+    // SVMake VAMS FRONT-1: an alias stands for its parameter (VAMS-2023 3.4.7).
+    if (target && target->kind == SymbolKind::ParameterAlias) {
+        if (auto param = target->as<ParameterAliasSymbol>().getTarget())
+            target = param;
+    }
+
     if (target && target->kind != SymbolKind::Parameter) {
         auto& diag = context.addDiag(diag::DefParamTarget, assignment.name->sourceRange());
         diag.addNote(diag::NoteDeclarationHere, target->location);

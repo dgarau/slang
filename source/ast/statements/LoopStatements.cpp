@@ -11,9 +11,12 @@
 #include "slang/ast/ASTVisitor.h"
 #include "slang/ast/Compilation.h"
 #include "slang/ast/EvalContext.h"
+#include "slang/ast/symbols/AnalogSymbols.h"
+#include "slang/ast/symbols/BlockSymbols.h"
 #include "slang/diagnostics/ExpressionsDiags.h"
 #include "slang/diagnostics/NumericDiags.h"
 #include "slang/diagnostics/StatementsDiags.h"
+#include "slang/diagnostics/VamsDiags.h"
 #include "slang/syntax/AllSyntax.h"
 
 namespace slang::ast {
@@ -79,9 +82,21 @@ void ReturnStatement::serializeTo(ASTSerializer& serializer) const {
         serializer.write("expr", *expr);
 }
 
+// SVMake VAMS FRONT-1: a genvar loop has no break or continue (VAMS-2023 5.11).
+static bool checkGenvarLoopJump(const JumpStatementSyntax& syntax, const ASTContext& context,
+                                bitmask<StatementFlags> flags) {
+    if (!context.flags.has(ASTFlags::AnalogGenvarLoop) || flags.has(StatementFlags::InLoop))
+        return true;
+    context.addDiag(diag::GenvarLoopJump, syntax.sourceRange())
+        << syntax.breakOrContinue.valueText();
+    return false;
+}
+
 Statement& BreakStatement::fromSyntax(Compilation& compilation, const JumpStatementSyntax& syntax,
                                       const ASTContext& context, StatementContext& stmtCtx) {
     auto result = compilation.emplace<BreakStatement>(syntax.sourceRange());
+    if (!checkGenvarLoopJump(syntax, context, stmtCtx.flags))
+        return badStmt(compilation, result);
     if (!stmtCtx.flags.has(StatementFlags::InLoop | StatementFlags::InRandSeq)) {
         context.addDiag(diag::StatementNotInLoop, syntax.sourceRange());
         return badStmt(compilation, result);
@@ -97,6 +112,8 @@ Statement& ContinueStatement::fromSyntax(Compilation& compilation,
                                          const JumpStatementSyntax& syntax,
                                          const ASTContext& context, StatementContext& stmtCtx) {
     auto result = compilation.emplace<ContinueStatement>(syntax.sourceRange());
+    if (!checkGenvarLoopJump(syntax, context, stmtCtx.flags))
+        return badStmt(compilation, result);
     if (!stmtCtx.flags.has(StatementFlags::InLoop)) {
         context.addDiag(diag::StatementNotInLoop, syntax.sourceRange());
         return badStmt(compilation, result);
@@ -110,7 +127,16 @@ ER ContinueStatement::evalImpl(EvalContext&) const {
 
 Statement& ForLoopStatement::fromSyntax(Compilation& compilation,
                                         const ForLoopStatementSyntax& syntax,
-                                        const ASTContext& context, StatementContext& stmtCtx) {
+                                        const ASTContext& forContext, StatementContext& stmtCtx) {
+    // SVMake VAMS FRONT-1: a loop over a genvar is unrolled (VAMS-2023 5.9.3); any other one in
+    // an analog block has restrictions (5.9).
+    ASTContext context = forContext;
+    if (context.flags.has(ASTFlags::AnalogBlock)) {
+        if (auto unrolled = StatementBlockSymbol::tryUnrollGenvarLoop(syntax, context, stmtCtx))
+            return *unrolled;
+        context.flags |= ASTFlags::AnalogLoop;
+    }
+
     SmallVector<const Expression*> initializers;
     SmallVector<const VariableSymbol*> loopVars;
     bool anyBad = false;
@@ -174,7 +200,18 @@ Statement& ForLoopStatement::fromSyntax(Compilation& compilation,
     // blocks created for nested statements get consumed and stay in sync with the
     // StatementContext's block list.
     auto guard = stmtCtx.enterLoop();
+
+    // SVMake VAMS FRONT-1: the blocks of the body of an analog loop are made here (see
+    // findBlocks); a loop that declares its variables has a block that made them already.
+    std::optional<std::span<const StatementBlockSymbol* const>> savedBlocks;
+    if (!hasVarDecls && isInAnalogBlock(syntax)) {
+        savedBlocks = std::exchange(stmtCtx.blocks,
+                                    StatementBlockSymbol::createAnalogLoopBlocks(syntax, context));
+    }
+
     auto& bodyStmt = Statement::bind(*syntax.statement, context, stmtCtx);
+    if (savedBlocks)
+        stmtCtx.blocks = *savedBlocks;
 
     auto result = compilation.emplace<ForLoopStatement>(initializers.copy(compilation), stopExpr,
                                                         steps.copy(compilation), bodyStmt,

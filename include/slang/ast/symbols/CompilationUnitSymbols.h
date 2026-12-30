@@ -223,6 +223,13 @@ public:
     /// SVMake VAMS P0.1: the definition was parsed as Verilog-AMS source text.
     bool isVams = false;
 
+    /// SVMake VAMS FRONT-1: other names of the parameters (VAMS-2023 3.4.7).
+    struct ParameterAlias {
+        std::string_view name;
+        std::string_view target;
+    };
+    SmallVector<ParameterAlias, 2> parameterAliases;
+
     /// The timescale specified for this definition, or nullopt if none
     /// is explicitly specified.
     std::optional<TimeScale> timeScale;

@@ -14,12 +14,14 @@
 #include "slang/ast/EvalContext.h"
 #include "slang/ast/symbols/BlockSymbols.h"
 #include "slang/ast/symbols/MemberSymbols.h"
+#include "slang/ast/symbols/ParameterSymbols.h"
 #include "slang/ast/types/AllTypes.h"
 #include "slang/diagnostics/AnalysisDiags.h"
 #include "slang/diagnostics/ConstEvalDiags.h"
 #include "slang/diagnostics/ExpressionsDiags.h"
 #include "slang/diagnostics/LookupDiags.h"
 #include "slang/diagnostics/StatementsDiags.h"
+#include "slang/diagnostics/VamsDiags.h"
 #include "slang/syntax/AllSyntax.h"
 
 namespace slang::ast {
@@ -244,7 +246,14 @@ Expression& ValueExpressionBase::fromSymbol(const ASTContext& context, const Sym
         // and there was some error in resolving it to a real type,
         // in which case `symbol` will be the ErrorType with an empty name.
         auto name = getNonValueName(symbol);
-        if (!name.empty()) {
+        if (symbol.kind == SymbolKind::ParameterAlias) {
+            // SVMake VAMS FRONT-1: the module uses the parameter's own name (VAMS-2023 3.4.7).
+            auto target = symbol.as<ParameterAliasSymbol>().getTarget();
+            auto targetName = target ? target->name : ""sv;
+            context.addDiag(diag::ParamAliasReference, sourceRange)
+                << name << targetName << targetName;
+        }
+        else if (!name.empty()) {
             auto& diag = context.addDiag(diag::NotAValue, sourceRange) << name;
             diag.addNote(diag::NoteDeclarationHere, symbol.location);
         }

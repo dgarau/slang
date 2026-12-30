@@ -11,6 +11,7 @@
 #include "slang/ast/Compilation.h"
 #include "slang/ast/EvalContext.h"
 #include "slang/ast/Expression.h"
+#include "slang/ast/Lookup.h"
 #include "slang/ast/Symbol.h"
 #include "slang/ast/expressions/MiscExpressions.h"
 #include "slang/ast/statements/ConditionalStatements.h"
@@ -24,6 +25,7 @@
 #include "slang/ast/types/Type.h"
 #include "slang/diagnostics/DeclarationsDiags.h"
 #include "slang/diagnostics/LookupDiags.h"
+#include "slang/diagnostics/VamsDiags.h"
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxVisitor.h"
 #include "slang/util/String.h"
@@ -842,6 +844,127 @@ static uint64_t getGenerateLoopCount(const Scope& parent) {
     return count ? count : 1;
 }
 
+// The values a genvar goes through, for a generate loop or a genvar loop of an analog block.
+struct GenvarLoop {
+    const Expression* initial = nullptr;
+    const Expression* stop = nullptr;
+    const Expression* iter = nullptr;
+    const VariableSymbol* variable = nullptr;
+    SmallVector<SVInt, 8> indices;
+    bool complete = false; // the expressions are fine and the limit wasn't exceeded
+    bool valid = false;    // the loop ended by its condition
+    bool unknownStop = false;
+};
+
+// Evaluates a genvar loop. @a loopCount grows by @a baseCount for each step and is checked
+// against the limit.
+static GenvarLoop evalGenvarLoop(const ASTContext& context, SymbolIndex scopeIndex, Token genvar,
+                                 const Symbol& genvarSym, const ExpressionSyntax& initialSyntax,
+                                 SourceRange equalsRange, const ExpressionSyntax& stopSyntax,
+                                 const ExpressionSyntax& iterSyntax, SourceRange keywordRange,
+                                 SourceLocation loc, uint64_t baseCount, uint64_t& loopCount) {
+    GenvarLoop result;
+    auto& comp = context.getCompilation();
+    const uint64_t loopLimit = comp.getOptions().maxGenerateSteps;
+
+    // Bind the initialization expression.
+    auto& initial = Expression::bindRValue(comp.getIntegerType(), initialSyntax, equalsRange,
+                                           context);
+    result.initial = &initial;
+    ConstantValue initialVal = context.eval(initial);
+    if (!initialVal)
+        return result;
+
+    // Fabricate a local variable that will serve as the loop iteration variable.
+    auto& iterScope = *comp.emplace<StatementBlockSymbol>(comp, "", loc,
+                                                          StatementBlockKind::Sequential,
+                                                          VariableLifetime::Automatic);
+    auto& local = *comp.emplace<VariableSymbol>(genvar.valueText(), genvar.location(),
+                                                VariableLifetime::Automatic);
+    local.setType(comp.getIntegerType());
+    local.flags |= VariableFlags::CompilerGenerated;
+
+    iterScope.setTemporaryParent(*context.scope, scopeIndex);
+    iterScope.addMember(local);
+
+    if (auto sx = genvarSym.getSyntax())
+        local.setSyntax(*sx);
+    result.variable = &local;
+
+    // Any enums in these expressions need to be able to see the loop variable.
+    iterScope.addEnumMembers(stopSyntax);
+    iterScope.addEnumMembers(iterSyntax);
+
+    // Bind the stop and iteration expressions so we can reuse them on each iteration.
+    ASTContext iterContext(iterScope, LookupLocation::max);
+    auto& stopExpr = Expression::bind(stopSyntax, iterContext);
+    auto& iterExpr = Expression::bind(iterSyntax, iterContext, ASTFlags::AssignmentAllowed);
+    result.stop = &stopExpr;
+    result.iter = &iterExpr;
+    if (stopExpr.bad() || iterExpr.bad())
+        return result;
+
+    if (!context.requireBooleanConvertible(stopExpr))
+        return result;
+
+    // Create storage for the iteration variable.
+    EvalContext evalContext(iterContext, EvalFlags::RequireConstant);
+    evalContext.pushEmptyFrame();
+
+    auto loopVal = evalContext.createLocal(&local, initialVal);
+    if (loopVal->integer().hasUnknown())
+        iterContext.addDiag(diag::GenvarUnknownBits, genvar.range()) << *loopVal;
+
+    // Generate blocks! In the first pass we evaluate all indices for correctness,
+    // letting us enforce the loop limit to detect infinite loops before trying
+    // to generate more hierarchy.
+    SmallSet<SVInt, 8> usedValues;
+    while (true) {
+        loopCount += baseCount;
+        if (loopCount > loopLimit) {
+            context.addDiag(diag::MaxGenerateStepsExceeded, keywordRange);
+            return result;
+        }
+
+        auto stop = stopExpr.eval(evalContext);
+        if (stop.bad() || !stop.isTrue()) {
+            result.valid = !stop.bad();
+            result.unknownStop = stop.isInteger() && stop.hasUnknown();
+            break;
+        }
+
+        result.indices.emplace_back(loopVal->integer());
+        auto pair = usedValues.emplace(loopVal->integer());
+        if (!pair.second) {
+            if (context.flags.has(ASTFlags::AnalogBlock)) {
+                context.addDiag(diag::GenvarLoopEndless, genvar.range())
+                    << genvar.valueText() << *loopVal;
+            }
+            else {
+                iterContext.addDiag(diag::GenvarDuplicate, genvar.range()) << *loopVal;
+            }
+            break;
+        }
+
+        if (!iterExpr.eval(evalContext))
+            break;
+
+        if (loopVal->integer().hasUnknown()) {
+            iterContext.addDiag(diag::GenvarUnknownBits, genvar.range()) << *loopVal;
+            break;
+        }
+    }
+
+    // If we never ran the iteration expression, run it once to ensure
+    // we've collected all errors.
+    if (result.indices.empty())
+        iterExpr.eval(evalContext);
+
+    evalContext.reportAllDiags();
+    result.complete = true;
+    return result;
+}
+
 GenerateBlockArraySymbol& GenerateBlockArraySymbol::fromSyntax(Compilation& comp,
                                                                const LoopGenerateSyntax& syntax,
                                                                SymbolIndex scopeIndex,
@@ -874,7 +997,6 @@ GenerateBlockArraySymbol& GenerateBlockArraySymbol::fromSyntax(Compilation& comp
     // If we are, we'll include that parent's array size in our decision about
     // wether we've looped too many times within one generate block.
     const uint64_t baseCount = getGenerateLoopCount(*context.scope);
-    const uint64_t loopLimit = comp.getOptions().maxGenerateSteps;
 
     // If the loop initializer has a `genvar` keyword, we can use the name directly
     // Otherwise we need to do a lookup to make sure we have the actual genvar somewhere.
@@ -929,103 +1051,22 @@ GenerateBlockArraySymbol& GenerateBlockArraySymbol::fromSyntax(Compilation& comp
         entries.push_back(block);
     };
 
-    // Bind the initialization expression.
-    auto& initial = Expression::bindRValue(comp.getIntegerType(), *syntax.initialExpr,
-                                           syntax.equals.range(), context);
-    result->initialExpression = &initial;
-    ConstantValue initialVal = context.eval(initial);
-    if (!initialVal)
-        return *result;
-
-    // Fabricate a local variable that will serve as the loop iteration variable.
-    auto& iterScope = *comp.emplace<StatementBlockSymbol>(comp, "", loc,
-                                                          StatementBlockKind::Sequential,
-                                                          VariableLifetime::Automatic);
-    auto& local = *comp.emplace<VariableSymbol>(genvar.valueText(), genvar.location(),
-                                                VariableLifetime::Automatic);
-    local.setType(comp.getIntegerType());
-    local.flags |= VariableFlags::CompilerGenerated;
-
-    iterScope.setTemporaryParent(*context.scope, scopeIndex);
-    iterScope.addMember(local);
-
-    if (genvarSym) {
-        if (auto sx = genvarSym->getSyntax())
-            local.setSyntax(*sx);
-    }
-    result->loopVariable = &local;
-
-    // Any enums in these expressions need to be able to see the loop variable.
-    iterScope.addEnumMembers(*syntax.stopExpr);
-    iterScope.addEnumMembers(*syntax.iterationExpr);
-
-    // Bind the stop and iteration expressions so we can reuse them on each iteration.
-    ASTContext iterContext(iterScope, LookupLocation::max);
-    auto& stopExpr = Expression::bind(*syntax.stopExpr, iterContext);
-    auto& iterExpr = Expression::bind(*syntax.iterationExpr, iterContext,
-                                      ASTFlags::AssignmentAllowed);
-    result->stopExpression = &stopExpr;
-    result->iterExpression = &iterExpr;
-    if (stopExpr.bad() || iterExpr.bad())
-        return *result;
-
-    if (!context.requireBooleanConvertible(stopExpr))
-        return *result;
-
-    // Create storage for the iteration variable.
-    EvalContext evalContext(iterContext, EvalFlags::RequireConstant);
-    evalContext.pushEmptyFrame();
-
-    auto loopVal = evalContext.createLocal(&local, initialVal);
-    if (loopVal->integer().hasUnknown())
-        iterContext.addDiag(diag::GenvarUnknownBits, genvar.range()) << *loopVal;
-
-    // Generate blocks! In the first pass we evaluate all indices for correctness,
-    // letting us enforce the loop limit to detect infinite loops before trying
-    // to generate more hierarchy.
     uint64_t loopCount = 0;
-    SmallSet<SVInt, 8> usedValues;
-    SmallVector<SVInt, 8> indices;
-    while (true) {
-        loopCount += baseCount;
-        if (loopCount > loopLimit) {
-            context.addDiag(diag::MaxGenerateStepsExceeded, syntax.keyword.range());
-            return *result;
-        }
-
-        auto stop = stopExpr.eval(evalContext);
-        if (stop.bad() || !stop.isTrue()) {
-            result->valid = !stop.bad();
-            break;
-        }
-
-        indices.emplace_back(loopVal->integer());
-        auto pair = usedValues.emplace(loopVal->integer());
-        if (!pair.second) {
-            iterContext.addDiag(diag::GenvarDuplicate, genvar.range()) << *loopVal;
-            break;
-        }
-
-        if (!iterExpr.eval(evalContext))
-            break;
-
-        if (loopVal->integer().hasUnknown()) {
-            iterContext.addDiag(diag::GenvarUnknownBits, genvar.range()) << *loopVal;
-            break;
-        }
-    }
-
-    // If we never ran the iteration expression, run it once to ensure
-    // we've collected all errors.
-    if (indices.empty())
-        iterExpr.eval(evalContext);
-
-    evalContext.reportAllDiags();
+    auto loop = evalGenvarLoop(context, scopeIndex, genvar, *genvarSym, *syntax.initialExpr,
+                               syntax.equals.range(), *syntax.stopExpr, *syntax.iterationExpr,
+                               syntax.keyword.range(), loc, baseCount, loopCount);
+    result->initialExpression = loop.initial;
+    result->loopVariable = loop.variable;
+    result->stopExpression = loop.stop;
+    result->iterExpression = loop.iter;
+    result->valid = loop.valid;
+    if (!loop.complete)
+        return *result;
 
     // If the generate loop completed successfully, go through and create blocks.
     if (result->valid) {
         bool isUninstantiated = context.scope->isUninstantiated();
-        for (auto& index : indices)
+        for (auto& index : loop.indices)
             createBlock(index, isUninstantiated);
     }
 
@@ -1066,6 +1107,162 @@ void GenerateBlockArraySymbol::serializeTo(ASTSerializer& serializer) const {
         serializer.write("iterExpression", *iterExpression);
     if (loopVariable)
         serializer.writeLink("loopVariable", *loopVariable);
+}
+
+// ----- SVMake VAMS FRONT-1: loops of analog blocks -----
+
+// The place of a block made for a loop in the scope that holds the loop: after everything that the
+// loop can see. LookupLocation::after adds one, so the largest index has to stay free.
+static SymbolIndex getLoopBlockIndex(const ASTContext& context) {
+    return SymbolIndex(std::min(uint32_t(context.getLocation().getIndex()), UINT32_MAX - 1));
+}
+
+Statement* StatementBlockSymbol::tryUnrollGenvarLoop(const ForLoopStatementSyntax& syntax,
+                                                     const ASTContext& context,
+                                                     Statement::StatementContext& stmtCtx) {
+    // The name in `for (name = ...` says which kind of loop this is.
+    if (syntax.initializers.empty() ||
+        !BinaryExpressionSyntax::isKind(syntax.initializers[0]->kind)) {
+        return nullptr;
+    }
+
+    auto& init = syntax.initializers[0]->as<BinaryExpressionSyntax>();
+    if (init.left->kind != SyntaxKind::IdentifierName)
+        return nullptr;
+
+    auto genvar = init.left->as<IdentifierNameSyntax>().identifier;
+    LookupResult found;
+    Lookup::name(init.left->as<NameSyntax>(), context, LookupFlags::NoUndeclaredError, found);
+    if (!found.found)
+        return nullptr;
+
+    auto& comp = context.getCompilation();
+    auto fail = [&]() -> Statement* {
+        return comp.emplace<InvalidStatement>(nullptr);
+    };
+
+    auto& symbol = *found.found;
+    if (symbol.kind == SymbolKind::Parameter && symbol.as<ParameterSymbol>().isFromGenvar()) {
+        auto& diag = context.addDiag(diag::GenvarLoopSameGenvar, genvar.range());
+        diag << genvar.valueText();
+        return fail();
+    }
+    if (symbol.kind != SymbolKind::Genvar)
+        return nullptr;
+    comp.noteReference(symbol);
+
+    // A.6.2, A.6.4: only an analog_statement can be an analog_loop_generate_statement.
+    if (context.flags.has(ASTFlags::AnalogInitial)) {
+        context.addDiag(diag::GenvarLoopNotAllowed, syntax.forKeyword.range())
+            << "an analog initial block"sv;
+        return fail();
+    }
+    if (context.flags.has(ASTFlags::AnalogEvent)) {
+        context.addDiag(diag::GenvarLoopNotAllowed, syntax.forKeyword.range())
+            << "the statement of an event control"sv;
+        return fail();
+    }
+
+    if (init.kind != SyntaxKind::AssignmentExpression || syntax.initializers.size() != 1 ||
+        syntax.steps.size() != 1 || !syntax.stopExpr) {
+        context.addDiag(diag::GenvarLoopSyntax, syntax.forKeyword.range());
+        return fail();
+    }
+
+    // An earlier loop ran into the limit, and that was reported.
+    if (stmtCtx.numGenvarSteps > comp.getOptions().maxGenerateSteps)
+        return fail();
+
+    const auto scopeIndex = getLoopBlockIndex(context);
+    auto loop = evalGenvarLoop(context, scopeIndex, genvar, symbol, *init.right,
+                               init.operatorToken.range(), *syntax.stopExpr, *syntax.steps[0],
+                               syntax.forKeyword.range(), syntax.forKeyword.location(),
+                               /* baseCount */ 1, stmtCtx.numGenvarSteps);
+    if (loop.unknownStop) {
+        context.addDiag(diag::GenvarLoopUnknownCondition, syntax.stopExpr->sourceRange())
+            << genvar.valueText();
+        return fail();
+    }
+    if (!loop.complete || !loop.valid)
+        return fail();
+
+    // break and continue don't reach through a genvar loop.
+    const auto savedFlags = stmtCtx.flags;
+    const auto savedBlocks = stmtCtx.blocks;
+    stmtCtx.flags &= ~StatementFlags::InLoop;
+    auto guard = ScopeGuard([&] {
+        stmtCtx.flags = savedFlags;
+        stmtCtx.blocks = savedBlocks;
+    });
+
+    bool anyBad = false;
+    SmallVector<const Statement*> iterations;
+    for (auto& index : loop.indices) {
+        auto block = comp.emplace<StatementBlockSymbol>(comp, "", syntax.forKeyword.location(),
+                                                        StatementBlockKind::Sequential,
+                                                        VariableLifetime::Static);
+        block->isAnalogLoopBlock = true;
+        block->setSyntax(syntax);
+        block->setTemporaryParent(*context.scope, scopeIndex);
+
+        auto value = comp.emplace<ParameterSymbol>(genvar.valueText(), genvar.location(),
+                                                   /* isLocal */ true, /* isPort */ false);
+        value->setSyntax(*init.left);
+        value->setType(comp.getIntegerType());
+        value->setValue(comp, index, /* needsCoercion */ false);
+        value->setIsFromGenvar(true);
+        comp.noteReference(*value);
+        block->addMember(*value);
+        block->blocks = Statement::createAndAddBlockItems(*block, *syntax.statement,
+                                                          /* labelHandled */ false);
+
+        auto blockContext = context;
+        blockContext.scope = block;
+        blockContext.lookupIndex = SymbolIndex(UINT32_MAX);
+        blockContext.flags |= ASTFlags::AnalogGenvarLoop;
+
+        stmtCtx.blocks = block->blocks;
+        auto& body = Statement::bind(*syntax.statement, blockContext, stmtCtx);
+        auto stmt = comp.emplace<BlockStatement>(body, StatementBlockKind::Sequential,
+                                                 syntax.sourceRange());
+        stmt->blockSymbol = block;
+        stmt->syntax = &syntax;
+        block->stmt = stmt;
+        iterations.push_back(stmt);
+        anyBad |= body.bad();
+
+        // The other iterations have the same errors, and a nested loop could go on for long.
+        if (anyBad)
+            break;
+    }
+
+    auto result = comp.emplace<StatementList>(iterations.copy(comp), syntax.sourceRange());
+    if (anyBad)
+        return comp.emplace<InvalidStatement>(result);
+    return result;
+}
+
+std::span<const StatementBlockSymbol* const> StatementBlockSymbol::createAnalogLoopBlocks(
+    const ForLoopStatementSyntax& syntax, const ASTContext& context) {
+
+    // The enums and checker instances that can come back here are not part of Verilog-AMS.
+    SmallVector<const SyntaxNode*> extraMembers;
+    SmallVector<const SyntaxNode*> enumSyntax;
+    auto blocks = Statement::createBlockItems(*context.scope, *syntax.statement,
+                                              /* labelHandled */ false, extraMembers, enumSyntax);
+    for (auto node : extraMembers)
+        context.addDiag(diag::NotAllowedInAnalogLoop, node->sourceRange()) << "this item"sv;
+    for (auto node : enumSyntax)
+        context.addDiag(diag::NotAllowedInAnalogLoop, node->sourceRange()) << "an enumeration"sv;
+
+    const auto scopeIndex = getLoopBlockIndex(context);
+    for (auto block : blocks) {
+        // const_cast is fine; the blocks were made just now.
+        auto mutableBlock = const_cast<StatementBlockSymbol*>(block);
+        mutableBlock->isAnalogLoopBlock = true;
+        mutableBlock->setTemporaryParent(*context.scope, scopeIndex);
+    }
+    return blocks;
 }
 
 } // namespace slang::ast

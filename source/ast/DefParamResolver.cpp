@@ -9,6 +9,7 @@
 #include "slang/ast/Compilation.h"
 #include "slang/ast/VirtualIfaceTracking.h"
 #include "slang/diagnostics/CompilationDiags.h"
+#include "slang/diagnostics/VamsDiags.h"
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxTree.h"
 #include "slang/util/TimeTrace.h"
@@ -540,6 +541,7 @@ struct Compilation::OverrideState {
         std::string pathStr;
         bool isImplicitString = false;
         OpaqueInstancePath defparamPath;
+        std::string_view usedName; // the name in the defparam, which can be an alias
     };
 
     struct BindEntry {
@@ -577,7 +579,7 @@ void Compilation::applyOverrides(const OverrideState& state, Compilation& c, boo
         auto node = getNodeFor(entry.path, c);
         HierarchyOverrideNode::ParamOverride newOverride{entry.value, nullptr,
                                                          entry.defparamSyntax,
-                                                         entry.isImplicitString};
+                                                         entry.isImplicitString, entry.usedName};
         auto [it, inserted] = node->paramOverrides.emplace(entry.targetSyntax, newOverride);
         if (inserted)
             continue;
@@ -586,6 +588,16 @@ void Compilation::applyOverrides(const OverrideState& state, Compilation& c, boo
         // in source text wins. If they are in different compilation units the
         // result is undefined, so we just keep the first one we found.
         SLANG_ASSERT(it->second.defparam);
+
+        // SVMake VAMS FRONT-1: two names for one parameter are an error (VAMS-2023 3.4.7).
+        if (it->second.usedName != entry.usedName) {
+            if (isFinal) {
+                c.root->addDiag(diag::ParamAliasConflict, entry.defparamSyntax->sourceRange())
+                    << entry.pathStr << it->second.usedName << entry.usedName;
+            }
+            continue;
+        }
+
         auto prevSyntax = it->second.defparam;
         auto ignored = entry.defparamSyntax;
         if (auto sm = c.getSourceManager()) {
@@ -686,7 +698,8 @@ std::shared_ptr<const Compilation::OverrideState> Compilation::resolveDefParamsA
                                      defparam->getSyntax(), defparam->getValue(),
                                      target->getHierarchicalPath(),
                                      defparam->getInitializer().isImplicitString(),
-                                     OpaqueInstancePath(*defparam)});
+                                     OpaqueInstancePath(*defparam),
+                                     defparam->getUsedName()});
             }
         }
 

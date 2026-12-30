@@ -10,6 +10,7 @@
 #include "slang/ast/ASTSerializer.h"
 #include "slang/ast/ASTVisitor.h"
 #include "slang/ast/Compilation.h"
+#include "slang/ast/EvalContext.h"
 #include "slang/ast/SystemSubroutine.h"
 #include "slang/ast/symbols/AnalogSymbols.h"
 #include "slang/diagnostics/VamsDiags.h"
@@ -1707,8 +1708,10 @@ module f;
     endfunction
 endmodule
 )");
-    CHECK(!fn->diagnostics().empty());
-    CHECK(fn->diagnostics()[0].code == diag::ExpectedStatement);
+    CHECK(fn->diagnostics().empty());
+    Compilation c4;
+    c4.addSyntaxTree(fn);
+    CHECK(codes(c4) == std::vector<DiagCode>{diag::AnalogTaskInDigital});
 
     auto bad = vamsTree(R"(
 `include "disciplines.vams"
@@ -1738,4 +1741,447 @@ endmodule
     Compilation c3;
     c3.addSyntaxTree(sv);
     CHECK(codes(c3) == std::vector<DiagCode>{diag::UnknownSystemName});
+}
+
+// ----- SVMake VAMS FRONT-1 -----
+
+namespace {
+
+// Without the warnings about style that these small designs provoke.
+std::vector<DiagCode> judged(std::vector<DiagCode> found) {
+    std::erase_if(found, [](DiagCode code) {
+        return code == diag::IntFloatConv || code == diag::FloatIntConv ||
+               code == diag::ConstantConversion || code == diag::UnnamedGenerate;
+    });
+    return found;
+}
+
+// The codes of the diagnostics of a design; tops are named so that a default out of
+// range is judged as in any other instance.
+std::vector<DiagCode> front1(const std::string& text, std::vector<std::string> tops = {"top"},
+                             std::vector<std::string> overrides = {}) {
+    CompilationOptions co;
+    for (auto& t : tops)
+        co.topModules.emplace(t);
+    co.paramOverrides = std::move(overrides);
+    Bag bag = vamsOptions();
+    bag.set(co);
+
+    Compilation compilation(bag);
+    auto tree = vamsTree(text, bag);
+    std::vector<DiagCode> result;
+    for (auto& d : tree->diagnostics())
+        result.push_back(d.code);
+    if (!result.empty())
+        return result;
+    compilation.addSyntaxTree(tree);
+    return judged(codes(compilation));
+}
+
+std::vector<DiagCode> range1(const std::string& decl, const std::string& assign = "") {
+    return front1("module c; parameter " + decl + "; endmodule\nmodule top; c " +
+                  (assign.empty() ? "" : "#(" + assign + ") ") + "u(); endmodule\n");
+}
+
+const std::vector<DiagCode> NoDiags;
+
+} // namespace
+
+TEST_CASE("VAMS parameter value ranges (3.4.2, FRONT-1)") {
+    // The LRM's own examples.
+    CHECK(front1(R"(
+module top;
+  parameter real neg_rail = -15 from [-50:0);
+  parameter integer pos_rail = 15 from (0:50);
+  parameter real gain = 1 from [1:1000];
+  parameter real val3 = 0 from [0:10) exclude (10:20) exclude (20:30] ;
+  parameter integer pole = 1 from [0:3] exclude 2;
+  parameter real n2 = 1 exclude 0 exclude (1+1)*2;
+  parameter string t = "NMOS" from '{ "NMOS", "PMOS" };
+  parameter real cgs = 1 from (-inf:0.5] from (0.75:inf);
+  parameter real a[0:1] = '{1.0, 2.0} from (0:inf);
+endmodule
+)") == NoDiags);
+
+    auto bad = std::vector<DiagCode>{diag::ParamValueOutOfRange};
+    CHECK(range1("real r = 1 from [0:10)", ".r(0)") == NoDiags);
+    CHECK(range1("real r = 1 from [0:10)", ".r(10)") == bad);
+    CHECK(range1("real r = 1 from (0:10]", ".r(0)") == bad);
+    CHECK(range1("real r = 1 from (0:10]", ".r(10)") == NoDiags);
+    CHECK(range1("real r = 1 from [0:1] from [5:6]", ".r(5.5)") == NoDiags);
+    CHECK(range1("real r = 1 from [0:1] from [5:6]", ".r(3)") == bad);
+    CHECK(range1("real r = 1 from [0:1] from [5:6] exclude 5.5", ".r(5.5)") == bad);
+    CHECK(range1("real r = 1 exclude (1 ? 3 : 4)", ".r(4)") == NoDiags);
+    CHECK(range1("real r = 1 exclude ((1 ? 3 : 4) : 5)", ".r(4)") == bad);
+    CHECK(range1("real r = 1 exclude (1+1)*2", ".r(4)") == bad);
+    CHECK(range1("real r = 1 exclude (1+1)*2", ".r(2)") == NoDiags);
+    CHECK(range1("real r = -1 from (-inf:0]", ".r(1e-30)") == bad);
+    CHECK(range1("integer r = 1 from [1:3]", ".r(3.4)") == NoDiags);
+    CHECK(range1("integer r = 1 from [1:3.8]", ".r(3.6)") == bad);
+    CHECK(range1("r = 1 from (0:2.5)", ".r(2.4)") == NoDiags);
+    CHECK(range1("integer r = 1 from [0:3]", ".r('bx)") == bad);
+    CHECK(range1("string t = \"a\" exclude '{ \"\" }", ".t(\"\")") == bad);
+    CHECK(range1("t = \"NPN\" from '{ \"NPN\", \"PNP\" }", ".t(\"NPX\")") == bad);
+    CHECK(range1("t = \"NPN\" from '{ \"NPN\", \"PNP\" }", ".t(\"PNP\")") == NoDiags);
+    CHECK(range1("real a[0:1] = '{1.0, 2.0} from (0:inf)", ".a('{1.0, -2.0})") == bad);
+
+    // The bounds are the instance's own; exact where a real is not.
+    CHECK(range1("real m = 10, r = 1 from [0:m]", ".m(5), .r(7)") == bad);
+    CHECK(range1("real m = 10, r = 1 from [0:m]", ".m(100), .r(50)") == NoDiags);
+    CHECK(range1("signed [63:0] r = 1 from [0:64'sd9007199254740992]",
+                 ".r(64'sd9007199254740993)") == bad);
+
+    // Bad ranges.
+    CHECK(range1("real r = 3 from [5:1]") == std::vector<DiagCode>{diag::ParamRangeBadBounds});
+    CHECK(range1("real r = 3 from [3:3]") == std::vector<DiagCode>{diag::ParamRangeBadBounds});
+    CHECK(range1("real r = inf from [0:inf)") == std::vector<DiagCode>{diag::ParamRangeInfValue});
+    CHECK(range1("real r = 3 from [\"a\":4]") ==
+          std::vector<DiagCode>{diag::ParamRangeNotNumeric});
+}
+
+TEST_CASE("VAMS parameter ranges judge the value of the instance (3.4.2, FRONT-1)") {
+    const std::string dev = "module c; parameter real r = -1 from [0:inf); endmodule\n";
+    auto bad = std::vector<DiagCode>{diag::ParamValueOutOfRange};
+
+    // A bad default that every instance overrides is no error, one that is kept is.
+    CHECK(front1(dev + "module top; c #(.r(2)) u(); c v(); defparam v.r = 3; endmodule") ==
+          NoDiags);
+    CHECK(front1(dev + "module top; c #(.r(2)) u(); c v(); endmodule") == bad);
+    CHECK(front1(dev + "module top; if (0) begin c v(); end endmodule") == NoDiags);
+    CHECK(front1(dev + "module top; endmodule") == NoDiags);
+    CHECK(front1("module c; parameter real r = 1 from (0:inf); endmodule\n"
+                 "module top; c u(); defparam u.r = 0; endmodule") == bad);
+    CHECK(front1("module top; parameter real r = 1 from (0:5); endmodule", {"top"}, {"r=9"}) ==
+          bad);
+    CHECK(front1("module top; parameter real r = -1 from (0:5); endmodule", {"top"}, {"r=4"}) ==
+          NoDiags);
+
+    // A top that only is one because nothing instantiates it: a warning for its own default.
+    CHECK(front1(dev + "module top; endmodule", {}) ==
+          std::vector<DiagCode>{diag::ParamDefaultOutOfRange});
+    CHECK(front1(dev + "module top; endmodule", {}, {"r=-5"}) == bad);
+    CHECK(front1(dev + "module top; c u(); endmodule", {}) == bad);
+    CHECK(front1(dev + "module top; endmodule", {"top", "c"}) == bad);
+
+    // Identical instances share one elaborated body; the error is there all the same.
+    CHECK(front1(dev + "module top; c #(-3) u(); c #(-3) v(); endmodule") == bad);
+}
+
+TEST_CASE("VAMS parameter aliases (3.4.7, FRONT-1)") {
+    const std::string dev = "module c; parameter real r = 1; aliasparam rr = r; aliasparam r0 = "
+                            "r; parameter integer n = 2; localparam real k = 2*r; endmodule\n";
+    auto inTop = [&](const std::string& body) {
+        return front1(dev + "module top; " + body + " endmodule");
+    };
+
+    {
+        Compilation compilation(vamsOptions());
+        compilation.addSyntaxTree(
+            vamsTree(dev + "module top; c #(.rr(5)) u(); c #(3, 4) v(); c w(); c x(); "
+                           "defparam w.r0 = 6; endmodule"));
+        CHECK(judged(codes(compilation)) == NoDiags);
+        auto& root = compilation.getRoot();
+        auto value = [&](std::string_view path) {
+            auto sym = root.lookupName(path);
+            REQUIRE(sym);
+            return sym->as<ParameterSymbol>().getValue().convertToReal().real();
+        };
+        CHECK(value("top.u.r") == 5);
+        CHECK(value("top.u.k") == 10);
+        CHECK(value("top.v.r") == 3);
+        CHECK(value("top.v.n") == 4);
+        CHECK(value("top.w.r") == 6);
+        CHECK(value("top.w.k") == 12);
+        CHECK(value("top.x.r") == 1);
+    }
+
+    auto conflict = std::vector<DiagCode>{diag::ParamAliasConflict};
+    CHECK(inTop("c #(.rr(5), .r(5)) u();") == conflict);
+    CHECK(inTop("c #(.rr(5), .r0(5)) u();") == conflict);
+    CHECK(inTop("c #(.r(5)) u(); defparam u.rr = 5;") == conflict);
+    CHECK(inTop("c #(5) u(); defparam u.rr = 5;") == conflict);
+    CHECK(inTop("c u(); defparam u.r = 5; defparam u.rr = 5;") == conflict);
+
+    // The same name twice is no alias error, also in a module that has aliases.
+    CHECK(inTop("c #(.r(2)) u(); defparam u.r = 5;") == NoDiags);
+    CHECK(inTop("c #(.rr(2)) u(); defparam u.rr = 5;") == NoDiags);
+    CHECK(inTop("c #(.r(), .rr(5)) u();") == NoDiags);
+
+    auto one = [&](const std::string& items) {
+        return front1("module top; parameter real r = 1; " + items + " endmodule");
+    };
+    CHECK(one("aliasparam rr = r; localparam real q = rr;") ==
+          std::vector<DiagCode>{diag::ParamAliasReference});
+    CHECK(one("aliasparam rr = r; real rr;") == std::vector<DiagCode>{diag::Redefinition});
+    CHECK(one("aliasparam rr = nosuch;") == std::vector<DiagCode>{diag::ParamAliasTarget});
+    CHECK(one("localparam real k = 2; aliasparam rr = k;") ==
+          std::vector<DiagCode>{diag::ParamAliasTarget});
+    CHECK(one("aliasparam rr = r; aliasparam r9 = rr;") ==
+          std::vector<DiagCode>{diag::ParamAliasTarget});
+    CHECK(one("aliasparam m = $mfactor;") == std::vector<DiagCode>{diag::VamsNotSupported});
+    CHECK(one("if (1) begin aliasparam rr = r; end") ==
+          std::vector<DiagCode>{diag::ParamAliasInGenerate});
+
+    // From the command line.
+    const std::string t = "module top; parameter real r = 1; aliasparam rr = r; endmodule";
+    CHECK(front1(t, {"top"}, {"rr=7"}) == NoDiags);
+    CHECK(front1(t, {"top"}, {"r=3", "rr=7"}) == conflict);
+}
+
+TEST_CASE("VAMS parameter syntax is no syntax of SystemVerilog (FRONT-1)") {
+    auto tree = SyntaxTree::fromText(R"(
+module m #(parameter int from = 1, exclude = 2, inf = 3) (input aliasparam);
+    int timer, above, absdelta, analog;
+    initial timer = from + exclude + inf;
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+}
+
+TEST_CASE("VAMS analog functions (4.7, FRONT-1)") {
+    // The LRM's examples 1 to 3 and the calls of 4.7.3 (val1 and so on are analog variables).
+    const std::string lrm = R"(
+module top;
+  parameter real pg = 2;
+  real dummy, val1, val2, l, dl, w, dw, ar, per, x[0:1], y[0:1], p, q;
+  analog function real maxValue;
+    input n1, n2;
+    real n1, n2;
+    begin
+      maxValue = (n1 > n2) ? n1 : n2;
+    end
+  endfunction
+  analog function real geomcalc;
+    input l, w;
+    output area, perim;
+    real l, w, area, perim;
+    begin
+      area = l * w;
+      perim = 2 * ( l + w );
+    end
+  endfunction
+  analog function real arrayadd;
+    inout [0:1]a;
+    input [0:1]b;
+    real a[0:1], b[0:1];
+    integer i;
+    begin
+      for(i = 0; i < 2; i = i + 1) begin
+        a[i] = a[i] + b[i];
+      end
+    end
+  endfunction
+  analog function own;
+    input x; real x; parameter real k = 3; real m;
+    begin m = k * x * pg; own = m; if (x > 2) return 2 * own; end
+  endfunction
+  analog function integer nested; input x; real x; nested = own(own(x)); endfunction
+  analog function string s; input x; string x; s = x; endfunction
+  analog begin
+    dummy = maxValue(val1, val2);
+    dummy = geomcalc(l-dl, w-dw, ar, per);
+    dummy = arrayadd(x, y) + arrayadd('{p, q}, y) + nested(1.0);
+  end
+endmodule
+)";
+    Compilation compilation(vamsOptions());
+    compilation.addSyntaxTree(vamsTree(lrm));
+    CHECK(judged(codes(compilation)) == NoDiags);
+    auto& root = compilation.getRoot();
+    auto& own = root.lookupName("top.own")->as<SubroutineSymbol>();
+    CHECK(own.isAnalog);
+    CHECK(own.getReturnType().isFloating());
+    CHECK(own.defaultLifetime == VariableLifetime::Automatic);
+    CHECK(own.returnValVar->lifetime == VariableLifetime::Automatic);
+    CHECK(root.lookupName("top.nested")->as<SubroutineSymbol>().getReturnType().isIntegral());
+    CHECK(root.lookupName("top.s")->as<SubroutineSymbol>().getReturnType().isString());
+
+    auto fn = [&](const std::string& text, const std::string& more = "") {
+        return front1("`include \"disciplines.vams\"\nmodule top; electrical a; real m, q;\n" +
+                      text + "\n" + more + " endmodule");
+    };
+    auto one = [](DiagCode code) { return std::vector<DiagCode>{code}; };
+    CHECK(fn("analog function real f; real x; f = 1; endfunction") ==
+          one(diag::AnalogFunctionNoFormal));
+    CHECK(fn("analog function real f; input x; f = x; endfunction") ==
+          one(diag::AnalogFunctionFormalType));
+    CHECK(fn("analog function real f; input x; real x; f = m*x; endfunction") ==
+          one(diag::AnalogFunctionReference));
+    CHECK(fn("analog function real f; input x; real x; f = V(a)*x; endfunction") ==
+          one(diag::AnalogFunctionSyntax));
+    CHECK(fn("analog function real f; input x; real x; f = ddt(x); endfunction") ==
+          one(diag::AnalogOperatorOutsideAnalog));
+    CHECK(fn("analog function real f; input x; real x; begin f = x; V(a) <+ x; end endfunction")
+              .size() == 1);
+    CHECK(fn("analog function real f; input x; real x; begin : nb f = x; end endfunction") ==
+          one(diag::AnalogFunctionSyntax));
+    CHECK(fn("analog function real f; input x; real x; f = (x > 0) ? f(x-1) : 0; endfunction") ==
+          one(diag::AnalogFunctionRecursion));
+    CHECK(fn("analog function real f; input x; real x; f = g(x); endfunction "
+             "analog function real g; input x; real x; g = f(x); endfunction") ==
+          one(diag::AnalogFunctionRecursion));
+    CHECK(fn("analog function real f(input real x); f = x; endfunction") ==
+          one(diag::AnalogFunctionSyntax));
+    CHECK(fn("analog function [3:0] f; input x; real x; f = x; endfunction") ==
+          one(diag::AnalogFunctionType));
+    CHECK(fn("analog function automatic real f; input x; real x; f = x; endfunction") ==
+          one(diag::AnalogFunctionSyntax));
+    CHECK(fn("analog function real f; inout [0:1] a; real a[0:2]; f = a[0]; endfunction") ==
+          one(diag::PortDeclDimensionsMismatch));
+
+    const std::string twice = "analog function real f; input x; real x; f = 2*x; endfunction\n"
+                              "analog function real o; input x; output y; real x, y; "
+                              "begin y = x; o = x; end endfunction\n";
+    CHECK(fn(twice, "initial q = f(2.0);") == one(diag::AnalogFunctionInDigital));
+    CHECK(fn(twice, "wire w; assign w = f(2.0) > 1;") == one(diag::AnalogFunctionInDigital));
+    CHECK(fn(twice, "localparam real k = f(2.0);") == one(diag::AnalogFunctionInDigital));
+    CHECK(fn(twice, "function real g; input x; real x; g = f(x); endfunction") ==
+          one(diag::AnalogFunctionInDigital));
+    CHECK(fn(twice, "analog q = o(1.0, V(a));") == one(diag::AnalogFunctionOutputArg));
+    CHECK(fn(twice, "analog q = o(1.0, m + 1);") == one(diag::AnalogFunctionOutputArg));
+    CHECK(fn(twice, "analog q = o(1.0, m) + f(V(a));") == NoDiags);
+
+    // Every function calls the one before twice: the check has a memo.
+    std::string chain = "analog function real f0; input x; real x; f0 = x; endfunction\n";
+    for (int i = 1; i < 60; i++) {
+        auto n = std::to_string(i), p = std::to_string(i - 1);
+        chain += "analog function real f" + n + "; input x; real x; f" + n + " = f" + p +
+                 "(x) + f" + p + "(x); endfunction\n";
+    }
+    CHECK(fn(chain) == NoDiags);
+}
+
+TEST_CASE("VAMS genvar loops in analog blocks (5.9.3, FRONT-1)") {
+    auto text = [](const std::string& body, const std::string& decls = "") {
+        return "`include \"disciplines.vams\"\nmodule top; electrical a, b; genvar i, j; "
+               "integer n; real s; " +
+               decls + "\n analog " + body + "\nendmodule";
+    };
+    auto loop = [&](const std::string& body, const std::string& decls = "") {
+        return front1(text(body, decls));
+    };
+    auto one = [](DiagCode code) { return std::vector<DiagCode>{code}; };
+
+    // The values each copy of the innermost statement sees, as `i*10+j`.
+    auto values = [&](const std::string& body, const std::string& decls = "") {
+        Compilation compilation(vamsOptions());
+        compilation.addSyntaxTree(vamsTree(text(body, decls)));
+        CHECK(judged(codes(compilation)) == NoDiags);
+        std::vector<int> result;
+        auto visitor = makeVisitor([&](auto&, const ContributionStatement& stmt) {
+            ASTContext context(compilation.getRoot(), LookupLocation::max);
+            EvalContext eval(context);
+            result.push_back(int(stmt.rhs.eval(eval).convertToReal().real()));
+        });
+        for (auto& member : compilation.getRoot().topInstances[0]->body.members()) {
+            if (member.kind == SymbolKind::AnalogBlock)
+                member.as<AnalogBlockSymbol>().getBody().visit(visitor);
+        }
+        return result;
+    };
+    using V = std::vector<int>;
+    CHECK(values("for (i = 0; i < 3; i = i + 1) I(a) <+ i;") == V{0, 1, 2});
+    CHECK(values("for (i = 2; i >= -1; i = i - 1) I(a) <+ i;") == V{2, 1, 0, -1});
+    CHECK(values("for (i = 0; i < 0; i = i + 1) I(a) <+ i;") == V{});
+    CHECK(values("for (i = 1; i < 20; i = i * 2) I(a) <+ i;") == V{1, 2, 4, 8, 16});
+    CHECK(values("for (i=0;i<3;i=i+1) for (j=0;j<=i;j=j+1) I(a) <+ i*10+j;") ==
+          V{0, 10, 11, 20, 21, 22});
+    CHECK(values("for (i=0;i<2;i=i+1) begin : nb parameter real k = 2*i; begin : deep "
+                 "parameter real d = k + 5; I(a) <+ d; end end") == V{5, 7});
+    CHECK(values("lbl: for (i=0;i<2;i=i+1) I(a) <+ i;") == V{0, 1});
+    CHECK(values("begin for (i=0;i<2;i=i+1) begin : x1 real t; I(a) <+ i; end "
+                 "begin : x2 real t; I(a) <+ 7; end end") == V{0, 1, 7});
+
+    // Legal in a genvar loop.
+    CHECK(loop("for (i=0;i<2;i=i+1) @(cross(V(a) - i)) s = i;") == NoDiags);
+    CHECK(loop("for (i=0;i<2;i=i+1) V(a) <+ ddt(i*V(b));") == NoDiags);
+    CHECK(loop("for (n=0;n<2;n=n+1) begin : q real y; if (n==1) break; y = n; s = y; end") ==
+          NoDiags);
+    CHECK(loop("for (i=0;i<2;i=i+1) while (n<3) begin n = n + 1; if (n==2) break; end") ==
+          NoDiags);
+
+    // Each iteration has a variable of its own.
+    {
+        Compilation compilation(vamsOptions());
+        compilation.addSyntaxTree(vamsTree(
+            text("for (i=0;i<3;i=i+1) begin : nb real x; x = i; I(a) <+ x; end")));
+        CHECK(judged(codes(compilation)) == NoDiags);
+        std::set<const Symbol*> vars;
+        for (auto& member : compilation.getRoot().topInstances[0]->body.members()) {
+            if (member.kind == SymbolKind::AnalogBlock) {
+                member.as<AnalogBlockSymbol>().getBody().visit(
+                    makeVisitor([&](auto&, const NamedValueExpression& e) {
+                        if (e.symbol.name == "x")
+                            vars.insert(&e.symbol);
+                    }));
+            }
+        }
+        CHECK(vars.size() == 3);
+    }
+
+    // Errors.
+    CHECK(loop("for (i=0;i<3;i=i) I(a) <+ 1;") == one(diag::GenvarLoopEndless));
+    CHECK(loop("for (i=0;i<1'bx;i=i+1) I(a) <+ 1;") == one(diag::GenvarLoopUnknownCondition));
+    CHECK(loop("for (i=0;i<n;i=i+1) I(a) <+ 1;").size() == 1);
+    CHECK(loop("for (i=0;i<20000;i=i+1) for (j=0;j<20000;j=j+1) I(a) <+ 1;") ==
+          one(diag::MaxGenerateStepsExceeded));
+    CHECK(loop("for (i=0;i<3;i=i+1) for (i=0;i<2;i=i+1) I(a) <+ 1;") ==
+          one(diag::GenvarLoopSameGenvar));
+    CHECK(loop("for (i=0;i<3;i=i+1) begin i = 5; end").size() == 1);
+    CHECK(loop("for (i=0;i<3;i=i+1) if (i==1) break;") == one(diag::GenvarLoopJump));
+    CHECK(loop("for (n=0;n<3;n=n+1) for (i=0;i<3;i=i+1) if (i==1) continue;") ==
+          one(diag::GenvarLoopJump));
+    CHECK(loop("@(final_step) for (i=0;i<3;i=i+1) s = i;") == one(diag::GenvarLoopNotAllowed));
+    CHECK(loop("initial for (i=0;i<3;i=i+1) s = i;") == one(diag::GenvarLoopNotAllowed));
+
+    // What is wrong in a block that no scope lists is reported.
+    CHECK(loop("for (i=0;i<3;i=i+1) begin : nb real x; x = nosuch; end") ==
+          one(diag::UndeclaredIdentifier));
+    CHECK(loop("for (i=0;i<3;i=i+1) begin : nb real x[0:nosuch]; s = i; end") ==
+          one(diag::UndeclaredIdentifier));
+    CHECK(loop("for (n=0;n<3;n=n+1) begin : nb real x[0:nosuch]; s = n; end") ==
+          one(diag::UndeclaredIdentifier));
+
+    // 5.9: any other loop.
+    auto inLoop = one(diag::NotAllowedInAnalogLoop);
+    CHECK(loop("for (n=0;n<3;n=n+1) I(a) <+ 1;") == inLoop);
+    CHECK(loop("while (n<3) begin n = n+1; s = ddt(V(a)); end") == inLoop);
+    CHECK(loop("repeat (3) @(cross(V(a))) s = 1;") == inLoop);
+    CHECK(loop("for (n=0;n<3;n=n+1) for (i=0;i<3;i=i+1) I(a) <+ 1;") == inLoop);
+}
+
+TEST_CASE("VAMS genvar loops and instance caching (FRONT-1)") {
+    // Two identical instances: the second one takes its body from the cache.
+    const std::string text = R"(
+`include "disciplines.vams"
+module c(p); inout p; electrical p; parameter integer w = 1; genvar i;
+  analog for (i=0;i<w;i=i+1) begin : nb real x; x = i; I(p) <+ x; end
+endmodule
+module top; electrical x, y, z; c #(2) u(x); c #(2) v(y); c #(3) t(z); endmodule
+)";
+    Compilation compilation(vamsOptions());
+    compilation.addSyntaxTree(vamsTree(text));
+    CHECK(judged(codes(compilation)) == NoDiags);
+    auto count = [&](std::string_view path) {
+        int n = 0;
+        auto& body = compilation.getRoot().lookupName(path)->as<InstanceSymbol>().body;
+        for (auto& member : body.members()) {
+            if (member.kind == SymbolKind::AnalogBlock) {
+                member.as<AnalogBlockSymbol>().getBody().visit(
+                    makeVisitor([&](auto&, const ContributionStatement&) { n++; }));
+            }
+        }
+        return n;
+    };
+    CHECK(count("top.u") == 2);
+    CHECK(count("top.v") == 2);
+    CHECK(count("top.t") == 3);
+
+    CHECK(front1("`include \"disciplines.vams\"\n"
+                 "module c(p); inout p; electrical p; genvar i; analog for (i=0;i<2;i=i+1) begin "
+                 ": nb real x; x = nosuch; end endmodule\n"
+                 "module top; electrical x, y; c u(x); c v(y); endmodule") ==
+          std::vector<DiagCode>{diag::UndeclaredIdentifier});
 }

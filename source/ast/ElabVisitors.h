@@ -120,8 +120,14 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
             return;
 
         symbol.getValue();
+        symbol.checkValueRanges();
         if (symbol.isOverridden())
             symbol.checkDefaultExpression();
+    }
+
+    void handle(const ParameterAliasSymbol& symbol) {
+        if (handleDefault(symbol))
+            symbol.checkTarget();
     }
 
     void handle(const TypeParameterSymbol& symbol) {
@@ -378,6 +384,31 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
 
         if (symbol.flags.has(MethodFlags::DPIImport))
             dpiImports.push_back(&symbol);
+        if (symbol.isAnalog)
+            analogFunctions.check(symbol);
+    }
+
+    // SVMake VAMS FRONT-1: the blocks in a loop of an analog block or function are made when the
+    // loop is bound, so no scope lists them.
+    void visitAnalogLoopBlocks(const Statement& body) {
+        struct Visitor : public ASTVisitor<Visitor, VisitFlags::Statements> {
+            SmallVector<const StatementBlockSymbol*> blocks;
+            void handle(const BlockStatement& stmt) {
+                if (stmt.blockSymbol && stmt.blockSymbol->isAnalogLoopBlock)
+                    blocks.push_back(stmt.blockSymbol);
+                visitDefault(stmt);
+            }
+        };
+
+        Visitor visitor;
+        body.visit(visitor);
+        for (auto block : visitor.blocks)
+            block->visit(*this);
+    }
+
+    void handle(const AnalogBlockSymbol& symbol) {
+        if (handleDefault(symbol))
+            visitAnalogLoopBlocks(symbol.getBody());
     }
 
     void handle(const DefParamSymbol& symbol) {
@@ -973,6 +1004,7 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
 
     Compilation& compilation;
     const size_t& numErrors;
+    AnalogFunctionChecker analogFunctions;
     uint32_t errorLimit;
     bool visitInstances = true;
     bool hierarchyProblem = false;

@@ -501,10 +501,29 @@ token openBracket
 DimensionSpecifier? specifier
 token closeBracket
 
+// SVMake VAMS FRONT-1: value ranges of Verilog-AMS parameters
+ParameterRangeBound
+token minus
+token inf
+Expression? value
+
+ParameterValueRange
+token keyword
+token open
+ParameterRangeBound? left
+token colon
+ParameterRangeBound? right
+token close
+Expression? value
+
+ParameterValueRangeList
+list<ParameterValueRange> ranges
+
 Declarator
 token name
 list<VariableDimension> dimensions
 EqualsValueClause? initializer
+ParameterValueRangeList? valueRanges
 
 DataDeclaration base=Member
 tokenlist modifiers
@@ -2445,6 +2464,17 @@ separated_list<Expression> terminals
 token closeParen
 separated_list<Declarator> declarators
 token semi
+
+ParameterAliasDeclaration base=Member
+token keyword
+token name
+token equals
+token target
+token semi
+
+AnalogFunctionDeclaration base=Member
+token analog
+FunctionDeclaration function
 
 AnalogBlock base=Member
 token keyword

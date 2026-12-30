@@ -9,12 +9,14 @@
 
 #include "slang/ast/ASTContext.h"
 #include "slang/ast/ASTSerializer.h"
+#include "slang/ast/ASTVisitor.h"
 #include "slang/ast/Compilation.h"
 #include "slang/ast/Expression.h"
 #include "slang/ast/expressions/MiscExpressions.h"
 #include "slang/ast/expressions/SelectExpressions.h"
 #include "slang/ast/symbols/CompilationUnitSymbols.h"
 #include "slang/ast/symbols/InstanceSymbols.h"
+#include "slang/ast/symbols/SubroutineSymbols.h"
 #include "slang/ast/symbols/VariableSymbols.h"
 #include "slang/ast/types/Type.h"
 #include "slang/diagnostics/LookupDiags.h"
@@ -25,6 +27,79 @@ namespace slang::ast {
 
 using namespace syntax;
 using namespace parsing;
+
+bool isInAnalogBlock(const SyntaxNode& syntax) {
+    for (auto node = syntax.parent; node; node = node->parent) {
+        if (node->kind == SyntaxKind::AnalogBlock)
+            return true;
+        if (!StatementSyntax::isKind(node->kind) && MemberSyntax::isKind(node->kind))
+            return false;
+    }
+    return false;
+}
+
+void AnalogFunctionChecker::check(const SubroutineSymbol& function) {
+    auto [it, inserted] = states.emplace(&function, State::Active);
+    if (!inserted)
+        return;
+
+    auto scope = function.getParentScope();
+    SLANG_ASSERT(scope);
+
+    auto formals = function.getArguments();
+    if (formals.empty())
+        scope->addDiag(diag::AnalogFunctionNoFormal, function.location) << function.name;
+    for (auto formal : formals) {
+        auto& type = formal->getType();
+        auto elem = &type;
+        while (elem->isUnpackedArray())
+            elem = elem->getArrayElementType();
+        if (!elem->isError() && !elem->isFloating() && !elem->isString() &&
+            !elem->isMatching(scope->getCompilation().getIntegerType())) {
+            scope->addDiag(diag::AnalogFunctionFormalType, formal->location) << formal->name;
+        }
+    }
+
+    auto isOwn = [&](const Symbol& symbol) {
+        for (auto s = symbol.getParentScope(); s; s = s->asSymbol().getParentScope()) {
+            if (&s->asSymbol() == &function)
+                return true;
+        }
+        return false;
+    };
+
+    // A walk with a memo: every function is entered once, however many calls there are.
+    SmallVector<std::pair<const SubroutineSymbol*, SourceRange>> callees;
+    ASTContext context(function, LookupLocation::max);
+    auto& body = function.getBody();
+    if (!body.bad()) {
+        body.visit(makeVisitor(
+            [&](auto& visitor, const CallExpression& call) {
+                if (!call.isSystemCall()) {
+                    auto callee = std::get<0>(call.subroutine);
+                    if (callee->isAnalog)
+                        callees.push_back({callee, call.sourceRange});
+                }
+                visitor.visitDefault(call);
+            },
+            [&](auto&, const ValueExpressionBase& value) {
+                auto& symbol = value.symbol;
+                if ((VariableSymbol::isKind(symbol.kind) || symbol.kind == SymbolKind::Net) &&
+                    !isOwn(symbol)) {
+                    context.addDiag(diag::AnalogFunctionReference, value.sourceRange)
+                        << symbol.name << function.name;
+                }
+            }));
+    }
+
+    for (auto [callee, range] : callees) {
+        if (auto state = states.find(callee); state == states.end())
+            check(*callee);
+        else if (state->second == State::Active)
+            context.addDiag(diag::AnalogFunctionRecursion, range) << callee->name;
+    }
+    states[&function] = State::Done;
+}
 
 bool isVamsScope(const Scope& scope) {
     const Scope* current = &scope;
@@ -642,6 +717,12 @@ Expression& BranchAccessExpression::fromSyntax(Compilation& comp, std::string_vi
     auto range = invocation.sourceRange();
     auto bad = [&]() -> Expression& { return badExpr(comp, nullptr); };
 
+    // 4.7.1: an analog function doesn't use access functions.
+    if (context.flags.has(ASTFlags::AnalogFunction)) {
+        context.addDiag(diag::AnalogFunctionSyntax, range) << "an access function"sv;
+        return bad();
+    }
+
     // 5.2.1: an analog initial block has no statements with access functions.
     if (context.flags.has(ASTFlags::AnalogInitial)) {
         context.addDiag(diag::NotAllowedInAnalogInitial, range) << "an access function"sv;
@@ -807,6 +888,13 @@ Statement& ContributionStatement::fromSyntax(Compilation& comp,
 
     if (context.flags.has(ASTFlags::AnalogEvent)) {
         context.addDiag(diag::ContributionInEventStatement, syntax.op.range());
+        return badStmt(comp, result);
+    }
+
+    // 5.9: a loop that is no genvar loop has no contributions.
+    if (context.flags.has(ASTFlags::AnalogLoop)) {
+        context.addDiag(diag::NotAllowedInAnalogLoop, syntax.op.range())
+            << "a contribution statement"sv;
         return badStmt(comp, result);
     }
 

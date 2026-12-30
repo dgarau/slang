@@ -470,7 +470,8 @@ const InstanceSymbol* InstanceSymbol::createVirtual(
         return nullptr;
     }
 
-    ParameterBuilder paramBuilder(*context.scope, definition.name, definition.parameters);
+    ParameterBuilder paramBuilder(*context.scope, definition.name, definition.parameters,
+                                  definition.parameterAliases);
     paramBuilder.setInstanceContext(context);
     if (paramAssignments)
         paramBuilder.setAssignments(*paramAssignments, /* isFromConfig */ false);
@@ -783,7 +784,8 @@ void InstanceSymbol::fromSyntax(Compilation& comp, const HierarchyInstantiationS
             return;
         }
 
-        ParameterBuilder paramBuilder(*context.scope, definition.name, definition.parameters);
+        ParameterBuilder paramBuilder(*context.scope, definition.name, definition.parameters,
+                                  definition.parameterAliases);
         if (syntax.parameters)
             paramBuilder.setAssignments(*syntax.parameters, /* isFromConfig */ false);
 
@@ -1400,7 +1402,7 @@ InstanceBodySymbol& InstanceBodySymbol::fromDefinition(
     const ConfigBlockSymbol* configBlock, const ConfigRule* configRule) {
 
     ParameterBuilder paramBuilder(*definition.getParentScope(), definition.name,
-                                  definition.parameters);
+                                  definition.parameters, definition.parameterAliases);
     paramBuilder.setForceInvalidValues(flags.has(InstanceFlags::Uninstantiated));
     if (compilation.hasFlag(CompilationFlags::AllowInvalidTop) &&
         instanceLoc == definition.location) {

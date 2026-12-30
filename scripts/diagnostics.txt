@@ -1474,6 +1474,31 @@ error NatureCycle "nature '{}' is derived from itself"
 error NatureAbsTolNotNumeric "the abstol attribute of a nature must be a numeric constant"
 error BranchTooManyTerminals "a branch has one or two terminals"
 error NetDeclaredInBlock "a net cannot be declared local to a block"
+error ParamValueOutOfRange "the value {} of parameter '{}' in instance '{}' is not allowed by its value range '{}'"
+warning param-default-range ParamDefaultOutOfRange "the default value {} of parameter '{}' of module '{}' is not allowed by its value range '{}'; the module is a top level module only because nothing instantiates it"
+note NoteParamDefaultRange "the instance keeps the default value of the parameter"
+error ParamRangeBadBounds "the first bound of a value range must be smaller than the second one ({} and {})"
+error ParamRangeNotNumeric "a bound of a value range must be a number"
+error ParamRangeInfValue "'inf' can only be a bound of a value range"
+error ParamAliasReference "'{}' is an alias of parameter '{}' and can only be used to override it; use '{}' here"
+error ParamAliasTarget "'{}' cannot be an alias of '{}', which is not a parameter of this module that can be overridden"
+error ParamAliasInGenerate "a parameter alias must be declared directly in a module"
+error ParamAliasConflict "parameter '{}' is overridden under two names, '{}' and '{}'"
+error AnalogFunctionType "an analog function returns integer, real or string"
+error AnalogFunctionSyntax "{} is not allowed in an analog function"
+error AnalogFunctionNoFormal "analog function '{}' must have at least one formal argument"
+error AnalogFunctionFormalType "formal argument '{}' of an analog function must also be declared as integer, real or string"
+error AnalogFunctionReference "'{}' cannot be used in analog function '{}': it is declared outside of the function and is no parameter"
+error AnalogFunctionRecursion "analog function '{}' calls itself, directly or indirectly; recursion is not allowed"
+error AnalogFunctionInDigital "analog function '{}' can only be called from an analog block or another analog function"
+error AnalogFunctionOutputArg "the argument for output '{}' of analog function '{}' must be a variable or a pattern of variables"
+error NotAllowedInAnalogLoop "{} is not allowed in a loop that is not a genvar loop"
+error GenvarLoopNotAllowed "a genvar loop is not allowed in {}"
+error GenvarLoopSyntax "a genvar loop has the form for (genvar = value; condition; genvar = value)"
+error GenvarLoopSameGenvar "genvar '{}' is already the variable of an enclosing loop"
+error GenvarLoopEndless "the loop over genvar '{}' does not end: its value {} repeats"
+error GenvarLoopUnknownCondition "the condition of the loop over genvar '{}' has an unknown value"
+error GenvarLoopJump "'{}' is not allowed in a genvar loop"
 note NoteBodiesDifferInMacro "the bodies differ in the expansion of macro '{}'"
 warning vams-name-conflict VamsNameConflict "{} '{}' has the same name as a {}; natures, disciplines and modules share the module-level scope (VAMS-2023 3.13.1)"
 
@@ -1493,7 +1518,7 @@ group default = { union-struct-member-default deferred-event-call invalid-clocki
                   protect-arglist unknown-protect-encoding unknown-protect-option invalid-pragma-number
                   invalid-pragma-viewport duplicate-definition duplicate-library-cell protect-encoding-bytes invalid-encoding-byte
                   raw-protect-eof protected-envelope specify-param dup-timing-path invalid-pulsestyle
-                  negative-timing-limit bad-procedural-force duplicate-defparam implicit-port-type-mismatch
+                  param-default-range negative-timing-limit bad-procedural-force duplicate-defparam implicit-port-type-mismatch
                   split-distweight-op dpi-pure-task multibit-edge unknown-sys-name unknown-library
                   dup-config-rule unused-config-cell unused-config-instance specify-condition-expr
                   ifnone-edge-sensitive edge-path-no-data-source timescale-repeat-adds

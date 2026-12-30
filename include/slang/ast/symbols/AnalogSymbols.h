@@ -11,6 +11,7 @@
 
 #include "slang/ast/Symbol.h"
 #include "slang/syntax/SyntaxFwd.h"
+#include "slang/util/Hash.h"
 #include "slang/util/SmallVector.h"
 
 namespace slang::ast {
@@ -22,10 +23,26 @@ class NetSymbol;
 class Scope;
 class Statement;
 class StatementBlockSymbol;
+class SubroutineSymbol;
 
 /// True if @a scope belongs to a definition parsed as Verilog-AMS source text
 /// (DefinitionSymbol::isVams). Compilation-unit scopes are never VAMS scopes.
 SLANG_EXPORT bool isVamsScope(const Scope& scope);
+
+/// True if @a syntax is part of an analog block. The answer comes from the syntax alone, since
+/// it is asked for before the symbols of the block are attached to their scope.
+SLANG_EXPORT bool isInAnalogBlock(const syntax::SyntaxNode& syntax);
+
+/// Checks the rules for analog functions that need the bound body (VAMS-2023 4.7.1, 4.7.3).
+class SLANG_EXPORT AnalogFunctionChecker {
+public:
+    /// Checks @a function, and what it calls, once.
+    void check(const SubroutineSymbol& function);
+
+private:
+    enum class State { Active, Done };
+    flat_hash_map<const SubroutineSymbol*, State> states;
+};
 
 /// A Verilog-AMS nature (VAMS-2023 3.6.1). Natures are owned by the Compilation
 /// (Compilation::getNatures), not by any scope's name map; their parent scope is the

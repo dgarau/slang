@@ -25,8 +25,10 @@ class ParameterBuilder {
 public:
     using Decl = DefinitionSymbol::ParameterDecl;
 
+    /// @a aliases are other names of the parameters (VAMS-2023 3.4.7).
     ParameterBuilder(const Scope& scope, std::string_view definitionName,
-                     std::span<const Decl> parameterDecls);
+                     std::span<const Decl> parameterDecls,
+                     std::span<const DefinitionSymbol::ParameterAlias> aliases = {});
 
     bool hasErrors() const { return anyErrors; }
 
@@ -37,7 +39,7 @@ public:
     void setConfigAssignments(const ConfigRule& rule, const Scope& confScope);
 
     void addAssignment(std::string_view name, const syntax::ExpressionSyntax& syntax) {
-        assignments.emplace(name, std::make_pair(&syntax, false));
+        assignments.emplace(name, Assignment{&syntax, false, name});
     }
 
     void setOverrides(const HierarchyOverrideNode* newVal) { overrideNode = newVal; }
@@ -62,7 +64,17 @@ private:
     const Scope& scope;
     std::string_view definitionName;
     std::span<const Decl> parameterDecls;
-    SmallMap<std::string_view, std::pair<const syntax::ExpressionSyntax*, bool>, 8> assignments;
+    std::span<const DefinitionSymbol::ParameterAlias> aliases;
+
+    struct Assignment {
+        const syntax::ExpressionSyntax* expr = nullptr;
+        bool isFromConfig = false;
+        std::string_view usedName; // the parameter's own name or an alias of it
+    };
+    SmallMap<std::string_view, Assignment, 8> assignments;
+
+    void assign(const Decl& param, std::string_view usedName, const syntax::ExpressionSyntax& expr,
+                bool isFromConfig, SourceRange range);
     const ASTContext* instanceContext = nullptr;
     const HierarchyOverrideNode* overrideNode = nullptr;
     bool configResetsAll = false; // SVMake K-3315: a configuration's `use #()`

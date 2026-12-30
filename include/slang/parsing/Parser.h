@@ -146,7 +146,10 @@ enum class DeclaratorOptions {
     RequireInitializers = 1 << 1,
 
     /// Allow the initializer to be a 'new' expression.
-    AllowNew = 1 << 2
+    AllowNew = 1 << 2,
+
+    /// Allow Verilog-AMS value ranges after the initializer (VAMS-2023 3.4.2).
+    AllowValueRange = 1 << 3
 };
 SLANG_BITMASK(DeclaratorOptions, AllowNew)
 
@@ -422,6 +425,11 @@ private:
     syntax::DisciplineDeclarationSyntax& parseDisciplineDeclaration(AttrList attributes);
     syntax::GroundDeclarationSyntax& parseGroundDeclaration(AttrList attributes);
     syntax::BranchDeclarationSyntax& parseBranchDeclaration(AttrList attributes);
+    syntax::MemberSyntax& parseAnalogFunction(AttrList attributes, syntax::SyntaxKind parentKind);
+    syntax::ParameterValueRangeListSyntax* parseParameterValueRanges();
+    syntax::ParameterValueRangeSyntax& parseParameterValueRange();
+    syntax::ParameterRangeBoundSyntax& parseParameterRangeBound();
+    syntax::ParameterAliasDeclarationSyntax& parseParameterAlias(AttrList attributes);
     syntax::AnalogBlockSyntax& parseAnalogBlock(AttrList attributes);
 
     // SVMake VAMS P0.1: set when the parser builds a Verilog-AMS-only node (analog block,

@@ -334,6 +334,20 @@ void Scope::addMembers(const SyntaxNode& syntax) {
         case SyntaxKind::AnalogBlock:
             addMember(AnalogBlockSymbol::fromSyntax(*this, syntax.as<AnalogBlockSyntax>()));
             break;
+        case SyntaxKind::AnalogFunctionDeclaration: {
+            auto& declaration = syntax.as<AnalogFunctionDeclarationSyntax>();
+            auto [subroutine, _] = SubroutineSymbol::fromSyntax(compilation, *declaration.function,
+                                                                *this, /* outOfBlock */ false);
+            if (subroutine) {
+                subroutine->setAttributes(*this, declaration.attributes);
+                addMember(*subroutine);
+            }
+            break;
+        }
+        case SyntaxKind::ParameterAliasDeclaration:
+            addMember(ParameterAliasSymbol::fromSyntax(
+                *this, syntax.as<ParameterAliasDeclarationSyntax>()));
+            break;
         case SyntaxKind::BranchDeclaration: {
             SmallVector<const BranchSymbol*> branches;
             BranchSymbol::fromSyntax(*this, syntax.as<BranchDeclarationSyntax>(), branches);

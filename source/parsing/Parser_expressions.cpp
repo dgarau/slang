@@ -366,6 +366,13 @@ ExpressionSyntax& Parser::parsePrimaryExpression(bitmask<ExpressionOptions> opti
             }
             [[fallthrough]];
         default:
+            // SVMake VAMS FRONT-1: the keyword of an open bound (3.4.2) has no value elsewhere.
+            if (kind == TokenKind::InfKeyword) {
+                auto location = peek().location();
+                skipToken(diag::ParamRangeInfValue);
+                return factory.identifierName(missingToken(TokenKind::Identifier, location));
+            }
+
             // SVMake VAMS P0.1: keyword-named analog builtins (only lexed in VAMS source)
             // are system names, bound through the compilation's analog builtin registry.
             if (isAnalogBuiltinKeyword(kind)) {

@@ -125,7 +125,8 @@ enum class RandMode;
     x(Nature) \
     x(Discipline) \
     x(Branch) \
-    x(AnalogBlock)
+    x(AnalogBlock) \
+    x(ParameterAlias)
 // clang-format on
 
 SLANG_ENUM(SymbolKind, SYMBOLKIND)

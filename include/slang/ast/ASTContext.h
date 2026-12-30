@@ -249,8 +249,18 @@ enum class SLANG_EXPORT ASTFlags : uint64_t {
     /// SVMake VAMS P0.1: binding the statement of an analog event control (contributions
     /// are not allowed there, VAMS-2023 5.10).
     AnalogEvent = 1ull << 54,
+
+    /// SVMake VAMS FRONT-1: binding the body of an analog function (VAMS-2023 4.7).
+    AnalogFunction = 1ull << 57,
+
+    /// SVMake VAMS FRONT-1: binding a loop of an analog block that is no genvar loop;
+    /// contributions, analog operators and event controls aren't allowed there (5.9).
+    AnalogLoop = 1ull << 58,
+
+    /// SVMake VAMS FRONT-1: binding the body of a genvar loop of an analog block (5.9.3).
+    AnalogGenvarLoop = 1ull << 59,
 };
-SLANG_BITMASK(ASTFlags, ConcurrentAssertion)
+SLANG_BITMASK(ASTFlags, AnalogGenvarLoop)
 
 /// Various flags that can be applied to a constant expression evaluation.
 enum class SLANG_EXPORT EvalFlags : uint8_t {

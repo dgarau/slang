@@ -103,6 +103,9 @@ public:
     bitmask<MethodFlags> flags = MethodFlags::None;
     SymbolIndex outOfBlockIndex{0};
 
+    /// SVMake VAMS FRONT-1: a Verilog-AMS analog user-defined function (VAMS-2023 4.7).
+    bool isAnalog = false;
+
     const VariableSymbol* returnValVar = nullptr;
     const VariableSymbol* thisVar = nullptr;
 

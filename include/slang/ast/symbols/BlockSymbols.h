@@ -31,6 +31,10 @@ public:
     StatementBlockKind blockKind;
     VariableLifetime defaultLifetime;
 
+    /// SVMake VAMS FRONT-1: this is a block in a loop of an analog block. Such a block is made
+    /// when the loop is bound, so its parent scope doesn't list it.
+    bool isAnalogLoopBlock = false;
+
     StatementBlockSymbol(Compilation& compilation, std::string_view name, SourceLocation loc,
                          StatementBlockKind blockKind, VariableLifetime defaultLifetime) :
         Symbol(SymbolKind::StatementBlock, name, loc), Scope(compilation, this),
@@ -63,6 +67,17 @@ public:
                                             const syntax::RsCodeBlockSyntax& syntax);
     static StatementBlockSymbol& fromLabeledStmt(const Scope& scope,
                                                  const syntax::StatementSyntax& syntax);
+
+    /// SVMake VAMS FRONT-1: if @a syntax loops over a genvar, binds one copy of its body for
+    /// each iteration, in a block of its own where a constant has the name and the value of the
+    /// genvar, and returns the list of them (VAMS-2023 5.9.3). Otherwise returns null.
+    static Statement* tryUnrollGenvarLoop(const syntax::ForLoopStatementSyntax& syntax,
+                                          const ASTContext& context,
+                                          Statement::StatementContext& stmtCtx);
+
+    /// Makes the blocks for the body of any other `for` loop of an analog block.
+    static std::span<const StatementBlockSymbol* const> createAnalogLoopBlocks(
+        const syntax::ForLoopStatementSyntax& syntax, const ASTContext& context);
 
     static bool isKind(SymbolKind kind) { return kind == SymbolKind::StatementBlock; }
 

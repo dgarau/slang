@@ -364,6 +364,10 @@ struct SLANG_EXPORT HierarchyOverrideNode {
         /// Set to true if the overriding value is an implicit string
         /// (i.e. it was derived from a string literal).
         bool isImplicitString = false;
+
+        /// The name the override used, which is an alias of the parameter or its own
+        /// name (VAMS-2023 3.4.7). Empty when nothing needs to know.
+        std::string_view usedName;
     };
 
     /// A map of parameters in the current scope to override.

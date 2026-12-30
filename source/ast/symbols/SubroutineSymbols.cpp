@@ -61,6 +61,8 @@ const Statement& SubroutineSymbol::getBody() const {
             ASTContext context(*this, LookupLocation::max);
             if (subroutineKind == SubroutineKind::Function)
                 context.flags |= ASTFlags::Function;
+            if (isAnalog)
+                context.flags |= ASTFlags::AnalogFunction;
 
             Statement::StatementContext stmtCtx(context);
             stmtCtx.blocks = blocks;
@@ -153,9 +155,15 @@ std::pair<SubroutineSymbol*, bool> SubroutineSymbol::fromSyntax(
         return {result, true};
     }
 
+    // SVMake VAMS FRONT-1: the variables of an analog function live for one call (4.7.2).
+    const bool isAnalog = syntax.parent &&
+                          syntax.parent->kind == SyntaxKind::AnalogFunctionDeclaration;
+
     Token nameToken = proto->name->getLastToken();
     auto lifetime = SemanticFacts::getVariableLifetime(proto->lifetime);
-    if (!lifetime.has_value()) {
+    if (isAnalog)
+        lifetime = VariableLifetime::Automatic;
+    else if (!lifetime.has_value()) {
         // Walk up to the nearest instance and use its default lifetime.
         // If we're not within an instance, default to static.
         lifetime = VariableLifetime::Static;
@@ -184,6 +192,7 @@ std::pair<SubroutineSymbol*, bool> SubroutineSymbol::fromSyntax(
                                                         nameToken.location(), *lifetime,
                                                         subroutineKind);
 
+    result->isAnalog = isAnalog;
     result->setSyntax(syntax);
     result->setAttributes(parent, syntax.attributes);
 
@@ -205,7 +214,11 @@ std::pair<SubroutineSymbol*, bool> SubroutineSymbol::fromSyntax(
         implicitReturnVar->flags |= VariableFlags::CompilerGenerated;
         result->addMember(*implicitReturnVar);
         result->returnValVar = implicitReturnVar;
-        result->declaredReturnType.setTypeSyntax(*proto->returnType);
+        // An analog function without a type returns a real (VAMS-2023 4.7.1).
+        if (isAnalog && proto->returnType->kind == SyntaxKind::ImplicitType)
+            result->declaredReturnType.setType(compilation.getRealType());
+        else
+            result->declaredReturnType.setTypeSyntax(*proto->returnType);
     }
     else {
         result->declaredReturnType.setType(compilation.getVoidType());

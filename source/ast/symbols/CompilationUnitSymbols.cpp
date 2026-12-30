@@ -589,10 +589,19 @@ DefinitionSymbol::DefinitionSymbol(const Scope& scope, LookupLocation lookupLoca
                                       member.attributes, parameters);
     };
 
+    // SVMake VAMS FRONT-1: aliasparam (VAMS-2023 3.4.7).
+    auto addAlias = [&](const MemberSyntax& member) {
+        auto& alias = member.as<ParameterAliasDeclarationSyntax>();
+        if (!alias.name.valueText().empty() && !alias.target.valueText().empty())
+            parameterAliases.push_back({alias.name.valueText(), alias.target.valueText()});
+    };
+
     auto addRegionParams = [&](auto& self, const GenerateRegionSyntax& region) -> void {
         for (auto member : region.members) {
             if (member->kind == SyntaxKind::ParameterDeclarationStatement)
                 addBodyParam(*member);
+            else if (member->kind == SyntaxKind::ParameterAliasDeclaration)
+                addAlias(*member);
             else if (member->kind == SyntaxKind::GenerateRegion)
                 self(self, member->as<GenerateRegionSyntax>());
         }
@@ -616,6 +625,9 @@ DefinitionSymbol::DefinitionSymbol(const Scope& scope, LookupLocation lookupLoca
         }
         else if (member->kind == SyntaxKind::ParameterDeclarationStatement) {
             addBodyParam(*member);
+        }
+        else if (member->kind == SyntaxKind::ParameterAliasDeclaration) {
+            addAlias(*member);
         }
         else if (member->kind == SyntaxKind::GenerateRegion) {
             addRegionParams(addRegionParams, member->as<GenerateRegionSyntax>());

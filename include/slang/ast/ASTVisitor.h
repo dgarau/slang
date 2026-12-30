@@ -294,6 +294,7 @@ decltype(auto) Symbol::visit(TVisitor&& visitor, Args&&... args) const {
         SYMBOL(Discipline);
         SYMBOL(Branch);
         SYMBOL(AnalogBlock);
+        SYMBOL(ParameterAlias);
         TYPE(PredefinedIntegerType);
         TYPE(ScalarType);
         TYPE(FloatingType);
