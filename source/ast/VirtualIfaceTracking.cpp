@@ -209,9 +209,8 @@ void Compilation::noteVirtualIfaceFlowImpl(const Type& to, const Type& from, con
         add(add, src->iface);
 }
 
-void Compilation::compareVirtualIfaceKeys(bool on) {
-    if (vifTracking)
-        vifTracking->isComparingKeys = on;
+bool Compilation::compareVirtualIfaceTypes(bool on) {
+    return vifTracking && std::exchange(vifTracking->isComparingKeys, on);
 }
 
 void Compilation::noteVirtualIfaceMatch(const VirtualInterfaceType& a,

@@ -26,6 +26,7 @@
 #include "slang/numeric/MathUtils.h"
 #include "slang/parsing/LexerFacts.h"
 #include "slang/syntax/AllSyntax.h"
+#include "slang/util/ScopeGuard.h"
 
 namespace slang::ast {
 
@@ -675,6 +676,16 @@ Expression& BinaryExpression::fromSyntax(Compilation& compilation,
     return result;
 }
 
+// Asks how the types of two operands that are only compared relate. No value gets from one into the
+// other, so interfaces that one virtual interface type stands for don't arrive in the other
+// (SVMake K-4999).
+template<typename TFunc>
+static bool onlyCompare(Compilation& compilation, TFunc&& func) {
+    const bool wasComparing = compilation.compareVirtualIfaceTypes(true);
+    auto guard = ScopeGuard([&] { compilation.compareVirtualIfaceTypes(wasComparing); });
+    return func();
+}
+
 static void analyzePrecedence(const ASTContext& context, const Expression& lhs,
                               const Expression& rhs, BinaryOperator op, SourceRange opRange) {
     // Ignore compound assignments.
@@ -995,7 +1006,8 @@ Expression& BinaryExpression::fromComponents(Expression& lhs, Expression& rhs, B
                     contextDetermined(context, result->right_, result, compilation.getStringType(),
                                       opRange);
                 }
-                else if (lt->isAggregate() && lt->isEquivalent(*rt)) {
+                else if (lt->isAggregate() &&
+                         onlyCompare(compilation, [&] { return lt->isEquivalent(*rt); })) {
                     good = true;
                     result->type = singleBitType(compilation, lt, rt);
                 }
@@ -1017,8 +1029,11 @@ Expression& BinaryExpression::fromComponents(Expression& lhs, Expression& rhs, B
                     good = true;
                     result->type = &compilation.getBitType();
                 }
-                else if ((lt->isVirtualInterface() && lt->isAssignmentCompatible(*rt)) ||
-                         (rt->isVirtualInterface() && rt->isAssignmentCompatible(*lt))) {
+                else if ((lt->isVirtualInterface() || rt->isVirtualInterface()) &&
+                         onlyCompare(compilation, [&] {
+                             return (lt->isVirtualInterface() && lt->isAssignmentCompatible(*rt)) ||
+                                    (rt->isVirtualInterface() && rt->isAssignmentCompatible(*lt));
+                         })) {
                     good = true;
                     result->type = &compilation.getBitType();
                 }
@@ -1069,7 +1084,7 @@ Expression& BinaryExpression::fromComponents(Expression& lhs, Expression& rhs, B
 
     auto& clt = lt->getCanonicalType();
     auto& crt = rt->getCanonicalType();
-    if (!clt.isMatching(crt)) {
+    if (!onlyCompare(compilation, [&] { return clt.isMatching(crt); })) {
         auto checkTypes = [&](DiagCode code, bool isComparison) {
             analyzeOpTypes(clt, crt, *lt, *rt, lhs, rhs, context, opRange, code, isComparison, {});
         };

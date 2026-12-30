@@ -1504,9 +1504,9 @@ const Type* GenericClassDefSymbol::getSpecializationImpl(
             return it->second;
     }
     else {
-        comp.compareVirtualIfaceKeys(true);
+        const bool wasComparing = comp.compareVirtualIfaceTypes(true);
         auto [it, inserted] = specMap.emplace(key, classType);
-        comp.compareVirtualIfaceKeys(false);
+        comp.compareVirtualIfaceTypes(wasComparing);
 
         // A virtual interface type can lead to any number of specializations (SVMake K-5203).
         // Where no error is reported there is no limit either.

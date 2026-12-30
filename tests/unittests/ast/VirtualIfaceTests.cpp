@@ -226,6 +226,38 @@ TEST_CASE("What arrives in a virtual interface type is settled with defparams an
               .find("VirtualIfaceUnsettled") != std::string::npos);
 }
 
+TEST_CASE("SVMake K-4999: a comparison brings nothing into a virtual interface type") {
+    // Interfaces from la arrive in g, and from lb in h.
+    auto run = [](std::string_view what, std::string_view more = "") {
+        const std::string text = std::string(TwoDesigns) + "package p; virtual hi g; " +
+                                 "virtual hi h; virtual hi ga[2]; virtual hi ha[2]; bit r; " +
+                                 std::string(more) +
+                                 " endpackage\nmodule t1; hi c(); initial begin p::g = c; " +
+                                 "p::ga[0] = c; " + std::string(what) + " end endmodule\n" +
+                                 "module t2; hi c(); initial begin p::h = c; p::ha[0] = c; end " +
+                                 "endmodule\n";
+        INFO(text);
+        return arrivalsOf(text, {.vars = {"p::g", "p::h", "p::ga", "p::ha"}});
+    };
+    CHECK(run("") == "la lb la lb");
+    for (auto op : {"==", "!=", "===", "!=="}) {
+        INFO(op);
+        CHECK(run(fmt::format("p::r = p::g {} p::h;", op)) == "la lb la lb");
+        CHECK(run(fmt::format("p::r = p::ga {} p::ha;", op)) == "la lb la lb");
+    }
+
+    // The operands of a comparison are still looked into.
+    CHECK(run("p::r = p::same(c) == p::h;",
+              "virtual hi k; function virtual hi same(virtual hi v); k = v; return v; endfunction") ==
+          "la lb la lb");
+
+    // An assignment does bring it.
+    CHECK(isRefused(run("p::h = p::g;")));
+    CHECK(isRefused(run("p::r = p::h == p::g; p::h = p::g;")));
+    CHECK(isRefused(run("p::r = p::h == p::g; p::f(p::h); p::f(p::g);",
+                        "task automatic f(ref virtual hi q); endtask")));
+}
+
 TEST_CASE("A virtual interface type in which nothing arrives") {
     Setup setup{.vars = {"p::g", "p::h"}, .warnings = true};
     const std::string package = "package p; virtual hi g, h; int n = $bits(h.b.s); endpackage\n";
