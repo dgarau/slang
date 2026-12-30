@@ -314,7 +314,9 @@ static std::string_view nextSegment(std::string_view& path) {
     return result;
 }
 
-static bool svGlobMatchesInternal(std::string_view path, std::string_view pattern) {
+// @a allowFileName says that a file name may be left over after the pattern is used up.
+static bool svGlobMatchesInternal(std::string_view path, std::string_view pattern,
+                                  bool allowFileName) {
     while (!pattern.empty() && !path.empty()) {
         // Special case for recursive directory search.
         if (pattern.starts_with("..."sv)) {
@@ -322,8 +324,12 @@ static bool svGlobMatchesInternal(std::string_view path, std::string_view patter
             if (!pattern.empty() && isSeparator(pattern[0]))
                 pattern = pattern.substr(1);
 
+            // A recursive search at the end of the pattern matches everything below.
+            if (pattern.empty())
+                return true;
+
             do {
-                if (svGlobMatchesInternal(path, pattern))
+                if (svGlobMatchesInternal(path, pattern, allowFileName))
                     return true;
 
                 nextSegment(path);
@@ -343,12 +349,29 @@ static bool svGlobMatchesInternal(std::string_view path, std::string_view patter
     // 2) pattern ended in a separator and the next path segment is the last (i.e. the file name)
     //    -- OR --
     //    pattern didn't end in a separator and we matched the whole path (so it's empty now)
-    nextSegment(path);
+    if (allowFileName)
+        nextSegment(path);
     return pattern.empty() && path.empty();
 }
 
 bool svGlobMatches(const fs::path& path, const fs::path& pattern) {
-    return svGlobMatchesInternal(getU8Str(path), getU8Str(pattern));
+    return svGlobMatchesInternal(getU8Str(path), getU8Str(pattern), /* allowFileName */ true);
+}
+
+bool svGlobMatchesFile(const fs::path& path, const fs::path& pattern) {
+    const auto patternStr = getU8Str(pattern);
+
+    // Look for an extension after a wildcard in the last segment. The segment is empty if the
+    // pattern ends in a separator.
+    size_t start = patternStr.size();
+    while (start > 0 && !isSeparator(patternStr[start - 1]))
+        start--;
+
+    const auto last = std::string_view(patternStr).substr(start);
+    const auto wildcard = last.find_first_of("*?"sv);
+    const auto dot = wildcard == last.npos ? last.npos : last.find('.', wildcard);
+    const bool namesFiles = dot != last.npos && dot + 1 < last.size();
+    return svGlobMatchesInternal(getU8Str(path), patternStr, /* allowFileName */ !namesFiles);
 }
 
 } // namespace slang

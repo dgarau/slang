@@ -188,6 +188,37 @@ TEST_CASE("In-memory glob matching") {
     CHECK(svGlobMatches("../../foo/bar/baz.txt", "...bar/..."));
     CHECK(svGlobMatches("../../foo/bar/baz.txt", ".../bar/..."));
 
+    // SVMake: a pattern that names a directory without a separator covers the files in it
+    // (waivers and --suppress-warnings). For svGlobMatchesFile a wildcard with an extension
+    // names files only.
+    CHECK(svGlobMatches("foo/bar/baz.txt", "foo/bar"));
+    CHECK(svGlobMatches("foo/bar/baz.txt", "foo/ba*"));
+    CHECK(svGlobMatches("a/ip.va/sub.sv", ".../*.va"));
+    CHECK(svGlobMatches("foo/bar/baz.txt", "foo/..."));
+    CHECK(svGlobMatches("foo/bar/baz.txt", "..."));
+
+    CHECK(svGlobMatchesFile("a/x.va", ".../*.va"));
+    CHECK(!svGlobMatchesFile("a/ip.va/sub.sv", ".../*.va"));
+    CHECK(svGlobMatchesFile("a/ip.va/sub.va", ".../*.va"));
+    CHECK(svGlobMatchesFile("a/ip.va/sub.sv", ".../*.va/"));
+    CHECK(!svGlobMatchesFile("a/ip.va/b/sub.sv", ".../*.va/"));
+    CHECK(svGlobMatchesFile("a/ip.va/b/sub.sv", ".../*.va/..."));
+    CHECK(!svGlobMatchesFile("a/ip.va/sub.sv", ".../ip?.va"));
+    CHECK(!svGlobMatchesFile("a/ip.va/sub.sv", ".../ip*.va"));
+    CHECK(!svGlobMatchesFile("a/ip.vams/sub.sv", ".../*.va*"));
+    CHECK(svGlobMatchesFile("foo/bar/baz.txt", "foo/bar"));
+    CHECK(svGlobMatchesFile("foo/bar/baz.txt", "foo/ba*"));
+    CHECK(svGlobMatchesFile("foo/bar/baz.txt", "foo/*"));
+    CHECK(svGlobMatchesFile("foo/bar/baz.txt", ".../bar"));
+    CHECK(svGlobMatchesFile("a/ip.va/sub.sv", ".../ip.va"));
+    CHECK(svGlobMatchesFile("a/ip.va/sub.sv", ".../ip.*"));
+    CHECK(svGlobMatchesFile("a.d/ip/sub.sv", "*.d/ip"));
+    CHECK(!svGlobMatchesFile("foo/bar/a/baz.txt", "foo/bar"));
+    CHECK(svGlobMatchesFile("foo/bar/baz.txt", "foo/bar/"));
+    CHECK(svGlobMatchesFile("foo/bar", "foo/bar"));
+    CHECK(svGlobMatchesFile("foo/bar/baz.txt", "foo/..."));
+    CHECK(svGlobMatchesFile("foo/bar/baz.txt", "..."));
+
     // Consecutive stars can match an empty tail.
     CHECK(svGlobMatches("foo/bar/baz", "foo/bar/baz**"));
     CHECK(svGlobMatches("foo/bar/baz.txt", "foo/bar/*.txt**"));
