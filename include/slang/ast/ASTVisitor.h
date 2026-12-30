@@ -378,6 +378,7 @@ decltype(auto) Statement::visit(TVisitor&& visitor, Args&&... args) const {
         CASE(RandSequence, RandSequenceStatement);
         CASE(ProceduralChecker, ProceduralCheckerStatement);
         CASE(Contribution, ContributionStatement);
+        CASE(IndirectContribution, IndirectContributionStatement);
     }
 #undef CASE
     // clang-format on

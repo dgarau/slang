@@ -691,6 +691,11 @@ public:
     /// SVMake VAMS-OWED (C6F-L3): counts one A2D walk.
     void noteVamsA2DWalk() { vamsA2DWalkCount++; }
 
+    /// SVMake VAMS FRONT-2: the number of indirect contributions bound so far, by which an analog
+    /// block knows whether it has any to check.
+    size_t getIndirectContributionCount() const { return indirectContributionCount; }
+    void noteIndirectContribution() { indirectContributionCount++; }
+
     /// SVMake VAMS P0.1: registers a nature or discipline declared in @a unit.
     void addNature(const syntax::NatureDeclarationSyntax& syntax, const Scope& unit);
     void addDiscipline(const syntax::DisciplineDeclarationSyntax& syntax, const Scope& unit);
@@ -1452,6 +1457,7 @@ private:
     // SVMake VAMS-OWED (C6F-L3): any VAMS definition created; A2D walks run.
     bool anyVamsDefinition = false;
     size_t vamsA2DWalkCount = 0;
+    size_t indirectContributionCount = 0;
 
     // A list of known system subroutines, indexed via KnownSystemName values.
     std::vector<std::shared_ptr<SystemSubroutine>> systemSubroutines;

@@ -973,6 +973,7 @@ void BranchSymbol::serializeTo(ASTSerializer& serializer) const {
 #include "slang/ast/EvalContext.h"
 #include "slang/ast/Lookup.h"
 #include "slang/ast/Statement.h"
+#include "slang/ast/SystemSubroutine.h"
 #include "slang/ast/statements/MiscStatements.h"
 #include "slang/ast/symbols/BlockSymbols.h"
 #include "slang/diagnostics/ConstEvalDiags.h"
@@ -1022,7 +1023,11 @@ const Statement& AnalogBlockSymbol::getBody() const {
 
         Statement::StatementContext stmtCtx(context);
         stmtCtx.blocks = blocks;
+        auto& comp = scope->getCompilation();
+        const auto indirect = comp.getIndirectContributionCount();
         stmt = &Statement::bind(*stmtSyntax, context, stmtCtx);
+        if (comp.getIndirectContributionCount() != indirect)
+            IndirectContributionStatement::checkConditions(*stmt, context);
         if (stmt->bad())
             stmtCtx.blocks = {};
     }
@@ -1302,6 +1307,54 @@ void BranchAccessExpression::serializeTo(ASTSerializer& serializer) const {
         serializer.writeLink("owner", *owner->parentInstance);
 }
 
+// The rules that direct and indirect contributions share. @a op is the operator token's range.
+static bool checkContribution(const Expression& lhs, const Expression& rhs, SourceRange op,
+                              const ASTContext& context) {
+    // An analog_expression is numeric; a string literal would convert as a bit vector.
+    if (rhs.unwrapImplicitConversions().kind == ExpressionKind::StringLiteral ||
+        !rhs.unwrapImplicitConversions().type->isNumeric()) {
+        context.addDiag(diag::ContributionValueNotNumeric, rhs.sourceRange);
+        return false;
+    }
+
+    // 5.6: the target is a branch access function call (branch_lvalue).
+    if (lhs.kind != ExpressionKind::BranchAccess) {
+        context.addDiag(diag::ContributionTargetNotBranch, lhs.sourceRange);
+        return false;
+    }
+
+    // 5.4.3: a port branch can not be contributed to.
+    if (lhs.as<BranchAccessExpression>().port) {
+        context.addDiag(diag::PortBranchContribution, lhs.sourceRange);
+        return false;
+    }
+
+    if (!context.flags.has(ASTFlags::AnalogBlock)) {
+        context.addDiag(diag::ContributionOutsideAnalog, op);
+        return false;
+    }
+
+    if (context.flags.has(ASTFlags::AnalogEvent)) {
+        context.addDiag(diag::ContributionInEventStatement, op);
+        return false;
+    }
+
+    // 5.9: a loop that is no genvar loop has no contributions.
+    if (context.flags.has(ASTFlags::AnalogLoop)) {
+        context.addDiag(diag::NotAllowedInAnalogLoop, op)
+            << "a contribution statement"sv;
+        return false;
+    }
+
+    // analog initial takes an analog_function_statement, which has no contributions.
+    if (context.flags.has(ASTFlags::AnalogInitial)) {
+        context.addDiag(diag::ContributionInAnalogInitial, op);
+        return false;
+    }
+
+    return true;
+}
+
 Statement& ContributionStatement::fromSyntax(Compilation& comp,
                                              const ContributionStatementSyntax& syntax,
                                              const ASTContext& context) {
@@ -1320,47 +1373,8 @@ Statement& ContributionStatement::fromSyntax(Compilation& comp,
     if (lhs.bad() || rhs.bad())
         return badStmt(comp, result);
 
-    // An analog_expression is numeric; a string literal would convert as a bit vector.
-    if (rhs.unwrapImplicitConversions().kind == ExpressionKind::StringLiteral ||
-        !rhs.unwrapImplicitConversions().type->isNumeric()) {
-        context.addDiag(diag::ContributionValueNotNumeric, rhs.sourceRange);
+    if (!checkContribution(lhs, rhs, syntax.op.range(), context))
         return badStmt(comp, result);
-    }
-
-    // 5.6: the target is a branch access function call (branch_lvalue).
-    if (lhs.kind != ExpressionKind::BranchAccess) {
-        context.addDiag(diag::ContributionTargetNotBranch, lhs.sourceRange);
-        return badStmt(comp, result);
-    }
-
-    // 5.4.3: a port branch can not be contributed to.
-    if (lhs.as<BranchAccessExpression>().port) {
-        context.addDiag(diag::PortBranchContribution, lhs.sourceRange);
-        return badStmt(comp, result);
-    }
-
-    if (!context.flags.has(ASTFlags::AnalogBlock)) {
-        context.addDiag(diag::ContributionOutsideAnalog, syntax.op.range());
-        return badStmt(comp, result);
-    }
-
-    if (context.flags.has(ASTFlags::AnalogEvent)) {
-        context.addDiag(diag::ContributionInEventStatement, syntax.op.range());
-        return badStmt(comp, result);
-    }
-
-    // 5.9: a loop that is no genvar loop has no contributions.
-    if (context.flags.has(ASTFlags::AnalogLoop)) {
-        context.addDiag(diag::NotAllowedInAnalogLoop, syntax.op.range())
-            << "a contribution statement"sv;
-        return badStmt(comp, result);
-    }
-
-    // analog initial takes an analog_function_statement, which has no contributions.
-    if (context.flags.has(ASTFlags::AnalogInitial)) {
-        context.addDiag(diag::ContributionInAnalogInitial, syntax.op.range());
-        return badStmt(comp, result);
-    }
 
     return *result;
 }
@@ -1373,6 +1387,166 @@ Statement::EvalResult ContributionStatement::evalImpl(EvalContext& context) cons
 void ContributionStatement::serializeTo(ASTSerializer& serializer) const {
     serializer.write("lhs", lhs);
     serializer.write("rhs", rhs);
+}
+
+Statement& IndirectContributionStatement::fromSyntax(
+    Compilation& comp, const IndirectContributionStatementSyntax& syntax,
+    const ASTContext& context) {
+
+    auto range = syntax.sourceRange();
+    if (context.flags.has(ASTFlags::AnalogInitial) && context.flags.has(ASTFlags::AnalogBlock)) {
+        context.addDiag(diag::ContributionInAnalogInitial, syntax.colon.range());
+        auto& bad = *comp.emplace<InvalidExpression>(nullptr, comp.getErrorType());
+        return badStmt(comp, comp.emplace<IndirectContributionStatement>(bad, bad, bad, range));
+    }
+
+    auto& target = Expression::bind(*syntax.target, context);
+    auto& probe = Expression::bind(*syntax.probe, context);
+    auto& value = Expression::bindRValue(comp.getRealType(), *syntax.value,
+                                         syntax.equality.range(), context);
+    auto result = comp.emplace<IndirectContributionStatement>(target, probe, value, range);
+    if (target.bad() || probe.bad() || value.bad())
+        return badStmt(comp, result);
+
+    if (!checkContribution(target, value, syntax.colon.range(), context))
+        return badStmt(comp, result);
+
+    // "The left-hand side of the equality operator must either be an access function, or ddt, idt
+    // or idtmod applied to an access function."
+    auto isProbe = [](const Expression& expr) {
+        if (expr.kind == ExpressionKind::BranchAccess)
+            return true;
+        auto call = expr.as_if<CallExpression>();
+        if (!call || !call->isSystemCall() || call->arguments().empty())
+            return false;
+        switch (std::get<CallExpression::SystemCallInfo>(call->subroutine).subroutine->analogKind) {
+            case AnalogBuiltinKind::Ddt:
+            case AnalogBuiltinKind::Idt:
+            case AnalogBuiltinKind::IdtMod:
+                return call->arguments()[0]->unwrapImplicitConversions().kind ==
+                       ExpressionKind::BranchAccess;
+            default:
+                return false;
+        }
+    };
+    if (!isProbe(probe)) {
+        context.addDiag(diag::IndirectContributionProbe, probe.sourceRange);
+        return badStmt(comp, result);
+    }
+
+    comp.noteIndirectContribution();
+    return *result;
+}
+
+namespace {
+
+// Finds the indirect contributions of a block and what the conditions around each depend on.
+// Loops are not looked at: a genvar loop is unrolled, and any other one has no contributions.
+struct IndirectConditionVisitor
+    : public ASTVisitor<IndirectConditionVisitor, VisitFlags::Statements> {
+    enum Dependence { Constant, Analysis, VaryingAnalysis, Dynamic };
+
+    const ASTContext& context;
+    Dependence current = Constant;
+    std::string_view analysisName;
+
+    explicit IndirectConditionVisitor(const ASTContext& context) : context(context) {}
+
+    void handle(const IndirectContributionStatement& stmt) {
+        switch (current) {
+            case Constant:
+                break;
+            case Analysis:
+                context.addDiag(diag::VamsNotSupported, stmt.sourceRange)
+                    << "indirect contribution in a conditional statement with analysis()"sv;
+                break;
+            case VaryingAnalysis:
+                context.addDiag(diag::IndirectContributionAnalysis, stmt.sourceRange)
+                    << analysisName;
+                break;
+            case Dynamic:
+                context.addDiag(diag::IndirectContributionCondition, stmt.sourceRange);
+                break;
+        }
+    }
+
+    void handle(const ConditionalStatement& stmt) {
+        auto saved = current;
+        for (auto& cond : stmt.conditions) {
+            add(*cond.expr);
+            if (cond.pattern)
+                current = Dynamic;
+        }
+        visitDefault(stmt);
+        current = saved;
+    }
+
+    void handle(const CaseStatement& stmt) {
+        auto saved = current;
+        add(stmt.expr);
+        for (auto& item : stmt.items) {
+            for (auto expr : item.expressions)
+                add(*expr);
+        }
+        visitDefault(stmt);
+        current = saved;
+    }
+
+    void add(const Expression& expr) {
+        if (expr.bad() || context.tryEval(expr))
+            return;
+
+        // Not a constant. If all that it reads besides constants is analysis(), it is an
+        // analysis_or_constant_expression.
+        auto found = Constant;
+        auto raise = [&](Dependence d) { found = std::max(found, d); };
+        expr.visit(makeVisitor(
+            [&](auto& visitor, const CallExpression& call) {
+                if (!call.isSystemCall() ||
+                    std::get<CallExpression::SystemCallInfo>(call.subroutine)
+                            .subroutine->analogKind != AnalogBuiltinKind::Analysis) {
+                    if (!context.tryEval(call))
+                        raise(Dynamic);
+                    return;
+                }
+                raise(Analysis);
+                for (auto arg : call.arguments()) {
+                    // Table 4-22: these have two values in a transient analysis.
+                    auto text = arg->unwrapImplicitConversions().as_if<StringLiteral>();
+                    if (text && (text->getValue() == "ic"sv || text->getValue() == "nodeset"sv ||
+                                 text->getValue() == "static"sv)) {
+                        analysisName = text->getValue();
+                        raise(VaryingAnalysis);
+                    }
+                }
+            },
+            [&](auto&, const ValueExpressionBase& value) {
+                if (!context.tryEval(value))
+                    raise(Dynamic);
+            },
+            [&](auto&, const BranchAccessExpression&) { raise(Dynamic); }));
+
+        current = std::max(current, found == Constant ? Dynamic : found);
+    }
+};
+
+} // namespace
+
+void IndirectContributionStatement::checkConditions(const Statement& body,
+                                                    const ASTContext& context) {
+    IndirectConditionVisitor visitor(context);
+    body.visit(visitor);
+}
+
+Statement::EvalResult IndirectContributionStatement::evalImpl(EvalContext& context) const {
+    context.addDiag(diag::ConstEvalTimedStmtNotConst, sourceRange);
+    return EvalResult::Fail;
+}
+
+void IndirectContributionStatement::serializeTo(ASTSerializer& serializer) const {
+    serializer.write("target", target);
+    serializer.write("probe", probe);
+    serializer.write("value", value);
 }
 
 } // namespace slang::ast

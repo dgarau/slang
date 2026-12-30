@@ -172,6 +172,23 @@ StatementSyntax& Parser::parseStatement(bool allowEmpty, bool allowSuperNew) {
                                                  expect(TokenKind::Semicolon));
         }
 
+        // SVMake VAMS FRONT-2: indirect_contribution_statement ::=
+        //     branch_lvalue : indirect_expression == analog_expression ;
+        // The left side ends at the first `==`: in `V(x) : V(a) == b == c` the value is `b == c`.
+        // No other statement has a colon here; a label is a single identifier.
+        if (peek(TokenKind::Colon) && getPP().isVamsSource()) {
+            sawVamsSyntax = true;
+            auto colon = consume();
+            auto& probe = parseSubExpression(
+                ExpressionOptions::None,
+                SyntaxFacts::getPrecedence(SyntaxKind::EqualityExpression));
+            auto equality = expect(TokenKind::DoubleEquals);
+            auto& value = parseExpression();
+            return factory.indirectContributionStatement(label, attributes, expr, colon, probe,
+                                                         equality, value,
+                                                         expect(TokenKind::Semicolon));
+        }
+
         return factory.expressionStatement(label, attributes, expr, expect(TokenKind::Semicolon));
     }
 

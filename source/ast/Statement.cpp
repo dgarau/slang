@@ -201,6 +201,10 @@ const Statement& Statement::bind(const StatementSyntax& syntax, const ASTContext
             result = &ExpressionStatement::fromSyntax(comp, syntax.as<ExpressionStatementSyntax>(),
                                                       context, stmtCtx);
             break;
+        case SyntaxKind::IndirectContributionStatement:
+            result = &IndirectContributionStatement::fromSyntax(
+                comp, syntax.as<IndirectContributionStatementSyntax>(), context);
+            break;
         case SyntaxKind::ContributionStatement:
             result = &ContributionStatement::fromSyntax(
                 comp, syntax.as<ContributionStatementSyntax>(), context);
@@ -601,6 +605,7 @@ static void findBlocks(const Scope& scope, const StatementSyntax& syntax,
         case SyntaxKind::WaitForkStatement:
         case SyntaxKind::VoidCastedCallStatement:
         case SyntaxKind::ContributionStatement:
+        case SyntaxKind::IndirectContributionStatement:
             // These statements don't have child statements within them.
             return;
 

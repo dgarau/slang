@@ -2500,6 +2500,15 @@ token keyword
 token initial
 Statement statement
 
+// VAMS-2023 5.6.7: `V(out) : V(in) == 0;`
+IndirectContributionStatement base=Statement
+Expression target
+token colon
+Expression probe
+token equality
+Expression value
+token semi
+
 ContributionStatement base=Statement
 Expression lhs
 token op

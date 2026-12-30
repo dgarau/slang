@@ -2556,22 +2556,25 @@ namespace {
 
 const char* const Annex = "`include \"disciplines.vams\"\n";
 
-/// The diagnostics of Verilog-AMS text with the standard disciplines.
+/// The diagnostics of Verilog-AMS text with the standard disciplines, without two warnings of
+/// SystemVerilog that are off by default.
 std::vector<DiagCode> front2(const std::string& text) {
     Compilation compilation;
     compilation.addSyntaxTree(vamsTree(Annex + text));
     auto result = codes(compilation);
+    std::erase(result, diag::CaseDefault);
+    std::erase(result, diag::IntBoolConv);
     if (result.empty()) {
-        // Every design that binds must also pass the analysis and serialize.
+        // Every design that binds must also serialize and pass the analysis.
+        JsonWriter writer;
+        ASTSerializer serializer(compilation, writer);
+        serializer.serialize(compilation.getRoot());
+
         compilation.freeze();
         analysis::AnalysisManager manager;
         manager.analyze(compilation);
         for (auto& d : manager.getDiagnostics())
             result.push_back(d.code);
-
-        JsonWriter writer;
-        ASTSerializer serializer(compilation, writer);
-        serializer.serialize(compilation.getRoot());
     }
     return result;
 }
@@ -2960,4 +2963,91 @@ TEST_CASE("VAMS FRONT-2: hierarchical access errors") {
     CHECK(check("analog x = V(nosuch.branch(p));") == Codes{diag::UndeclaredIdentifier});
     CHECK(check("analog x = u.branch(p);") == Codes{diag::HierarchicalBranchMisplaced});
     CHECK(check("analog x = sin(u.branch(p));") == Codes{diag::HierarchicalBranchMisplaced});
+}
+
+TEST_CASE("VAMS FRONT-2: indirect contributions (5.6.7)") {
+    // The LRM's ideal opamp, and the other forms of the left side.
+    Compilation compilation;
+    compilation.addSyntaxTree(vamsTree(Annex + R"(
+module opamp(out, pin, nin);
+    inout out, pin, nin;
+    electrical out, pin, nin;
+    parameter real c = 2;
+    analog begin
+        V(out) : V(pin, nin) == 0;
+        V(out) : ddt(V(pin)) == 1.0 == c;
+        V(out) : idt(V(pin), 0) == (c > 0) ? 1 : 2;
+        V(out) : idtmod(I(<pin>), 0, 1) == V(nin) + 1;
+        I(out) : I(<pin>) == 0;
+    end
+endmodule
+)"s));
+    CHECK(codes(compilation) == Codes{});
+
+    std::vector<const IndirectContributionStatement*> all;
+    compilation.getRoot().visit(makeVisitor(
+        [&](auto&, const IndirectContributionStatement& s) { all.push_back(&s); }));
+    REQUIRE(all.size() == 5);
+    CHECK(all[0]->target.kind == ExpressionKind::BranchAccess);
+    CHECK(all[0]->probe.as<BranchAccessExpression>().negative->net->name == "nin");
+    CHECK(all[0]->value.type->isFloating());
+    CHECK(all[1]->probe.kind == ExpressionKind::Call);
+
+    // The equation ends at the first `==`: the value is `1.0 == c`.
+    auto& value = all[1]->value.unwrapImplicitConversions();
+    REQUIRE(value.kind == ExpressionKind::BinaryOp);
+    CHECK(value.as<BinaryExpression>().op == BinaryOperator::Equality);
+    CHECK(all[2]->value.unwrapImplicitConversions().kind == ExpressionKind::ConditionalOp);
+
+    auto one = [](const std::string& stmt) {
+        INFO(stmt);
+        return front2("module m(a, b); inout a, b; electrical a, b; parameter p = 1; genvar i;\n"
+                      "reg d; real x; integer k; analog begin " +
+                      stmt + " end endmodule\n");
+    };
+
+    CHECK(one("if (p) V(a) : V(b) == 0; else V(a) : V(b) == 1;").empty());
+    CHECK(one("if (0) V(a) : V(b) == 0;").empty());
+    CHECK(one("case (p) 1: V(a) : V(b) == 0; default: ; endcase").empty());
+    CHECK(one("for (i = 0; i < 2; i = i + 1) begin if (i == 0) V(a) : V(b) == 0; end").empty());
+    CHECK(one("if (p) begin : blk V(a) : V(b) == 0; end").empty());
+
+    const Codes cond{diag::IndirectContributionCondition};
+    CHECK(one("if (V(b) > 1) V(a) : V(b) == 0;") == cond);
+    CHECK(one("if (x > 1) begin if (p) V(a) : V(b) == 0; end") == cond);
+    CHECK(one("if (p) ; else if (d) ; else V(a) : V(b) == 0;") == cond);
+    CHECK(one("case (k) 1: V(a) : V(b) == 0; endcase") == cond);
+    CHECK(one("case (1) k: V(a) : V(b) == 0; endcase") == cond);
+    CHECK(one("if (analysis(\"tran\") && x > 1) V(a) : V(b) == 0;") == cond);
+
+    CHECK(one("if (analysis(\"tran\")) V(a) : V(b) == 0;") == Codes{diag::VamsNotSupported});
+    CHECK(one("if (!analysis(\"dc\") && p) V(a) : V(b) == 0;") == Codes{diag::VamsNotSupported});
+    for (auto name : {"ic", "nodeset", "static"}) {
+        CHECK(one("if (analysis(\"tran\", \""s + name + "\")) V(a) : V(b) == 0;") ==
+              Codes{diag::IndirectContributionAnalysis});
+    }
+
+    CHECK(one("V(a) : x == 0;") == Codes{diag::IndirectContributionProbe});
+    CHECK(one("V(a) : sin(V(b)) == 0;") == Codes{diag::IndirectContributionProbe});
+    CHECK(one("V(a) : ddt(x) == 0;") == Codes{diag::IndirectContributionProbe});
+    CHECK(one("V(a) : V(b) + 1 == 0;") == Codes{diag::IndirectContributionProbe});
+    CHECK(one("x() : V(b) == 0;").size() == 1);
+    CHECK(one("I(<a>) : V(b) == 0;") == Codes{diag::PortBranchContribution});
+    CHECK(one("V(a) : V(b) == \"s\";") == Codes{diag::ContributionValueNotNumeric});
+    CHECK(one("V(a) : V(b) = 0;").size() > 0);
+    CHECK(one("while (p) V(a) : V(b) == 0;") == Codes{diag::NotAllowedInAnalogLoop});
+    CHECK(one("@(initial_step) V(a) : V(b) == 0;") ==
+          Codes{diag::ContributionInEventStatement});
+    CHECK(front2("module m; electrical a; initial V(a) : V(a) == 0; endmodule\n") ==
+          Codes{diag::ContributionOutsideAnalog});
+    CHECK(front2("module m; electrical a; analog initial V(a) : V(a) == 0; endmodule\n") ==
+          Codes{diag::ContributionInAnalogInitial});
+    CHECK(front2("module m; electrical a; analog function real f; input x; real x;\n"
+                 "V(a) : V(a) == 0; endfunction endmodule\n")
+              .size() > 0);
+
+    // A user function named V as a case label in digital code.
+    CHECK(front2("module m; function integer V; input integer x; V = x; endfunction\n"
+                 "initial case (3) V(2): ; V(3): $display(\"hit\"); endcase endmodule\n")
+              .empty());
 }

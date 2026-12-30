@@ -423,6 +423,47 @@ public:
     }
 };
 
+/// SVMake VAMS FRONT-2: a Verilog-AMS indirect branch contribution (VAMS-2023 5.6.7):
+/// `target : probe == value ;`. The target branch is driven so that the equation holds, and takes
+/// the tolerance of the probe.
+class SLANG_EXPORT IndirectContributionStatement final : public Statement {
+public:
+    /// The branch driven, a BranchAccessExpression.
+    const Expression& target;
+
+    /// The left side of the equation: a BranchAccessExpression, or a call of ddt, idt or idtmod
+    /// whose first argument is one.
+    const Expression& probe;
+
+    /// The right side, converted to real.
+    const Expression& value;
+
+    IndirectContributionStatement(const Expression& target, const Expression& probe,
+                                  const Expression& value, SourceRange sourceRange) :
+        Statement(StatementKind::IndirectContribution, sourceRange), target(target), probe(probe),
+        value(value) {}
+
+    EvalResult evalImpl(EvalContext& context) const;
+
+    static Statement& fromSyntax(Compilation& compilation,
+                                 const syntax::IndirectContributionStatementSyntax& syntax,
+                                 const ASTContext& context);
+
+    /// Checks the conditions around every indirect contribution of an analog block (5.6.7).
+    static void checkConditions(const Statement& body, const ASTContext& context);
+
+    void serializeTo(ASTSerializer& serializer) const;
+
+    static bool isKind(StatementKind kind) { return kind == StatementKind::IndirectContribution; }
+
+    template<typename TVisitor>
+    decltype(auto) visitExprs(TVisitor&& visitor) const {
+        target.visit(visitor);
+        probe.visit(visitor);
+        value.visit(visitor);
+    }
+};
+
 class SLANG_EXPORT ProceduralDeassignStatement final : public Statement {
 public:
     /// The target lvalue to deassign.

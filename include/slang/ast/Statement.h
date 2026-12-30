@@ -55,7 +55,8 @@ enum class StatementBlockKind : int;
     x(RandCase) \
     x(RandSequence) \
     x(ProceduralChecker) \
-    x(Contribution)
+    x(Contribution) \
+    x(IndirectContribution)
 SLANG_ENUM(StatementKind, STATEMENT)
 #undef STATEMENT
 // clang-format on

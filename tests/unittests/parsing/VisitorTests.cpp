@@ -1410,6 +1410,9 @@ static constexpr auto IgnoredSyntaxKinds = {
     SyntaxKind::ParameterValueRange,
     SyntaxKind::ParameterValueRangeList,
     SyntaxKind::ContributionStatement,
+    SyntaxKind::IndirectContributionStatement,
+    SyntaxKind::PortBranchExpression,
+    SyntaxKind::HierarchicalBranchExpression,
     SyntaxKind::Unknown,
     SyntaxKind::BadExpression,
     SyntaxKind::CellDefineDirective,
@@ -1495,7 +1498,8 @@ TEST_CASE("Visit all file") {
     flat_hash_set<ExpressionKind> exprKinds = {ExpressionKind::Invalid,
                                                ExpressionKind::BranchAccess}; // SVMake VAMS
     flat_hash_set<StatementKind> stmtKinds = {StatementKind::Invalid,
-                                              StatementKind::Contribution}; // SVMake VAMS
+                                              StatementKind::Contribution, // SVMake VAMS
+                                              StatementKind::IndirectContribution};
     flat_hash_set<AssertionExprKind> assertionExprKinds = {AssertionExprKind::Invalid};
     flat_hash_set<TimingControlKind> timingControlKinds = {
         TimingControlKind::Invalid, TimingControlKind::AnalogEvent}; // SVMake VAMS

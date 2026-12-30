@@ -293,6 +293,11 @@ protected:
         visit(stmt.lhs);
         visit(stmt.rhs);
     }
+    void visitStmt(const IndirectContributionStatement& stmt) {
+        visit(stmt.target);
+        visit(stmt.probe);
+        visit(stmt.value);
+    }
     void visitStmt(const TimedStatement& stmt) { visit(stmt.stmt); }
     void visitStmt(const EventTriggerStatement& stmt) { visit(stmt.target); }
     void visitStmt(const ProceduralAssignStatement& stmt) { visit(stmt.assignment); }
