@@ -9,6 +9,7 @@
 #include "slang/parsing/Preprocessor.h"
 
 #include "slang/diagnostics/ParserDiags.h"
+#include "slang/diagnostics/VamsDiags.h"
 #include "slang/util/SmallMap.h"
 
 namespace slang::parsing {
@@ -274,6 +275,19 @@ PortHeaderSyntax& Parser::parsePortHeader(Token constKeyword, Token direction,
             type = &parseDataType();
         else
             type = &factory.implicitType(Token(), nullptr, placeholderToken());
+
+        // SVMake VAMS FRONT-2: `input electrical wire a` (VAMS-2023 Syntax 6-7). No type can be
+        // followed by a net type, so the identifier is a discipline.
+        if (type->kind == SyntaxKind::NamedType && getPP().isVamsSource() &&
+            (isNetType(peek().kind) || peek(TokenKind::RegKeyword) ||
+             peek(TokenKind::SignedKeyword))) {
+            addDiag(diag::VamsNotSupported, type->sourceRange())
+                << "port declaration with both a discipline and a net type, 'reg' or 'signed'"sv;
+            while (isNetType(peek().kind) || peek(TokenKind::RegKeyword) ||
+                   peek(TokenKind::SignedKeyword)) {
+                skipToken({});
+            }
+        }
 
         return factory.variablePortHeader(constKeyword, direction, staticKeyword, Token(), *type);
     }
@@ -570,6 +584,15 @@ DataTypeSyntax& Parser::parseDataType(bitmask<TypeOptions> options) {
     auto type = getIntegerType(kind);
     if (type != SyntaxKind::Unknown) {
         auto keyword = consume();
+
+        // SVMake VAMS FRONT-2: `reg ddiscrete r;` (VAMS-2023 Syntax 3-7).
+        if (kind == TokenKind::RegKeyword && peek(TokenKind::Identifier) &&
+            peek(1).kind == TokenKind::Identifier && getPP().isVamsSource()) {
+            addDiag(diag::VamsNotSupported, peek().range())
+                << "discipline in a 'reg' declaration"sv;
+            skipToken({});
+        }
+
         auto signing = parseSigning();
         return factory.integerType(type, keyword, signing, parseDimensionList());
     }

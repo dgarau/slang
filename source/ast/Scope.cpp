@@ -395,6 +395,15 @@ void Scope::addMembers(const SyntaxNode& syntax) {
             break;
         }
         case SyntaxKind::NetDeclaration: {
+            // SVMake VAMS FRONT-2: `wire electrical a;` needs a lookup of the name, which has to
+            // wait until the scope is elaborated.
+            if (syntax.as<NetDeclarationSyntax>().type->kind == SyntaxKind::NamedType &&
+                isVamsScope(*this)) {
+                addDeferredMembers(syntax);
+                needsPrepass = true;
+                break;
+            }
+
             SmallVector<const NetSymbol*> nets;
             NetSymbol::fromSyntax(*this, syntax.as<NetDeclarationSyntax>(), nets);
             for (auto net : nets)
@@ -1097,6 +1106,22 @@ void Scope::checkImportConflict(const Symbol& member, const Symbol& existing) co
     }
 }
 
+struct Scope::PortDisciplines {
+    struct Line {
+        const DisciplineSymbol* discipline;
+        const DeclaratorSyntax* decl;
+        const ImplicitTypeSyntax* type;
+        SymbolIndex index;
+    };
+
+    // Discipline lines for ports whose I/O declaration has a type or a net type. Such a port makes
+    // its own symbol, later than these lines are seen.
+    SmallVector<Line> lines;
+
+    // The names of those ports.
+    std::optional<flat_hash_set<std::string_view>> typedPorts;
+};
+
 void Scope::elaborate() const {
     if (thisSym->kind == SymbolKind::InstanceBody && TimeTrace::isEnabled()) {
         TimeTrace::beginTrace("elaborate scope"sv, [&] { return thisSym->getHierarchicalPath(); });
@@ -1138,6 +1163,7 @@ void Scope::elaborate() const {
     const bool hasNonAnsiPorts = thisSym->kind == SymbolKind::InstanceBody &&
                                  thisSym->as<InstanceBodySymbol>().getDefinition().hasNonAnsiPorts;
     SmallVector<std::pair<const SyntaxNode*, const Symbol*>> nonAnsiPortDecls;
+    PortDisciplines portDisciplines;
     if (needsPrepass || hasNonAnsiPorts) {
         for (auto symbol = firstMember; symbol; symbol = symbol->nextInScope) {
             if (symbol->kind != SymbolKind::DeferredMember)
@@ -1153,9 +1179,15 @@ void Scope::elaborate() const {
                     insertMembers(nets, symbol);
                     break;
                 }
+                case SyntaxKind::NetDeclaration: {
+                    SmallVector<const NetSymbol*> nets;
+                    NetSymbol::fromSyntax(*this, node.as<NetDeclarationSyntax>(), nets);
+                    insertMembers(nets, symbol);
+                    break;
+                }
                 case SyntaxKind::DataDeclaration:
                     handleDataDeclaration(context, node.as<DataDeclarationSyntax>(), symbol,
-                                          nonAnsiPortDecls);
+                                          nonAnsiPortDecls, portDisciplines);
                     break;
                 case SyntaxKind::GroundDeclaration:
                     handleGroundDeclaration(node.as<GroundDeclarationSyntax>(), symbol);
@@ -1313,6 +1345,14 @@ void Scope::elaborate() const {
                 for (auto [implicitMember, insertionPoint] : implicitMembers)
                     insertMember(implicitMember, insertionPoint, false);
 
+                // SVMake VAMS FRONT-2: `ddiscrete q;` for a port declared as `output reg q;`.
+                for (auto& line : portDisciplines.lines) {
+                    if (!attachDiscipline(*line.discipline, *line.decl, *line.type, line.index)) {
+                        addDiag(diag::Redefinition, line.decl->name.range())
+                            << line.decl->name.valueText();
+                    }
+                }
+
                 // Let the instance know its list of ports. This is kind of annoying because it
                 // inverts the dependency tree but it's better than giving all symbols a virtual
                 // method just for this.
@@ -1436,6 +1476,7 @@ void Scope::elaborate() const {
                 break;
             }
             case SyntaxKind::UserDefinedNetDeclaration:
+            case SyntaxKind::NetDeclaration:
             case SyntaxKind::DataDeclaration:
             case SyntaxKind::GroundDeclaration:
                 // Already handled above.
@@ -1512,15 +1553,12 @@ void Scope::elaborate() const {
 
 NetSymbol* Scope::createDisciplineNet(const DisciplineSymbol& discipline,
                                       const DeclaratorSyntax& decl,
-                                      const SyntaxNode& typeSyntax) const {
+                                      const ImplicitTypeSyntax& typeSyntax) const {
     // SVMake VAMS P0.1: a net of the scope's default net type whose declared type is implicit
     // (logic, with the declaration's packed range when it has one).
     auto net = compilation.emplace<NetSymbol>(decl.name.valueText(), decl.name.location(),
                                               getDefaultNetType());
-    if (typeSyntax.kind == SyntaxKind::ImplicitType)
-        net->setDeclaredType(typeSyntax.as<ImplicitTypeSyntax>());
-    else
-        net->setDeclaredType(compilation.createEmptyTypeSyntax(decl.name.location()));
+    net->setDeclaredType(typeSyntax);
     net->discipline = &discipline;
 
     // Nodeset initializers (`electrical a = 5.0;`, 3.6.3.2) are P1: reported, and not bound
@@ -1535,6 +1573,82 @@ NetSymbol* Scope::createDisciplineNet(const DisciplineSymbol& discipline,
         net->setFromDeclarator(decl);
     }
     return net;
+}
+
+bool Scope::isTypedPort(std::string_view name, PortDisciplines& ports) const {
+    if (thisSym->kind != SymbolKind::InstanceBody ||
+        !thisSym->as<InstanceBodySymbol>().getDefinition().hasNonAnsiPorts) {
+        return false;
+    }
+
+    if (!ports.typedPorts) {
+        auto& names = ports.typedPorts.emplace();
+        for (auto symbol = firstMember; symbol; symbol = symbol->nextInScope) {
+            if (symbol->kind != SymbolKind::DeferredMember)
+                continue;
+
+            auto decl = symbol->as<DeferredMemberSymbol>().node.as_if<PortDeclarationSyntax>();
+            if (!decl)
+                continue;
+
+            bool typed = false;
+            if (auto var = decl->header->as_if<VariablePortHeaderSyntax>()) {
+                typed = var->varKeyword || (var->dataType->kind != SyntaxKind::ImplicitType &&
+                                            !DisciplineType::split(*this, *var->dataType).discipline);
+            }
+            else if (decl->header->kind == SyntaxKind::NetPortHeader) {
+                typed = true;
+            }
+
+            if (typed) {
+                for (auto declarator : decl->declarators)
+                    names.emplace(declarator->name.valueText());
+            }
+        }
+    }
+    return ports.typedPorts->contains(name);
+}
+
+bool Scope::attachDiscipline(const DisciplineSymbol& discipline, const DeclaratorSyntax& decl,
+                             const ImplicitTypeSyntax& type, SymbolIndex index) const {
+    // VAMS-2023 3.6.3: "disciplines of nets and regs". The declaration of a net, a variable or a
+    // port and the one of its discipline can stand in either order (6.5.2.2). Only a member of
+    // this very scope counts: in a generate block the line declares a net of its own.
+    if (thisSym->kind != SymbolKind::InstanceBody && thisSym->kind != SymbolKind::GenerateBlock)
+        return false;
+
+    auto symbol = find(decl.name.valueText());
+    if (!symbol || (symbol->kind != SymbolKind::Net && symbol->kind != SymbolKind::Variable))
+        return false;
+
+    auto& value = symbol->as<ValueSymbol>();
+    if (auto current = compilation.getDisciplineOf(value)) {
+        // The same line twice is a plain redefinition.
+        if (current == &discipline)
+            return false;
+
+        auto& diag = addDiag(diag::DisciplineConflict, decl.name.range());
+        diag << value.name << current->name << discipline.name;
+        diag.addNote(diag::NoteDeclarationHere, value.location);
+        return true;
+    }
+
+    if (decl.initializer) {
+        addDiag(diag::VamsNotSupported, decl.initializer->sourceRange())
+            << "net discipline initializers (nodesets)"sv;
+    }
+    if (!decl.dimensions.empty())
+        addDiag(diag::VamsNotSupported, decl.dimensions.sourceRange()) << "discipline of an array"sv;
+
+    // Lookups between the two lines have to find the symbol, as for a port and its net.
+    if (uint32_t(value.getIndex()) > uint32_t(index)) {
+        auto& mut = const_cast<ValueSymbol&>(value);
+        mut.getDeclaredType()->setOverrideIndex(value.getIndex());
+        mut.setIndex(index);
+    }
+
+    compilation.setDiscipline({this, &value, &discipline, decl.name.range(), &type, index});
+    return true;
 }
 
 void Scope::handleGroundDeclaration(const GroundDeclarationSyntax& syntax,
@@ -1591,7 +1705,8 @@ void Scope::handleGroundDeclaration(const GroundDeclarationSyntax& syntax,
 
 void Scope::handleDataDeclaration(
     const ASTContext& context, const DataDeclarationSyntax& syntax, const Symbol*& insertionPoint,
-    SmallVector<std::pair<const SyntaxNode*, const Symbol*>>& nonAnsiPortDecls) const {
+    SmallVector<std::pair<const SyntaxNode*, const Symbol*>>& nonAnsiPortDecls,
+    PortDisciplines& portDisciplines) const {
 
     auto insertMembers = [this, &insertionPoint](auto& members) {
         SLANG_ASSERT(insertionPoint);
@@ -1609,53 +1724,31 @@ void Scope::handleDataDeclaration(
 
     // SVMake VAMS P0.1: in Verilog-AMS source, a discipline name declares nets of that
     // discipline (VAMS-2023 3.6.3). A local symbol of the same name wins.
-    // `electrical [3:0] bus;` parses as a named type with a select on the name.
-    if (isVamsScope(*this)) {
-        std::string_view vamsName = name;
-        const IdentifierSelectNameSyntax* select = nullptr;
-        if (namedType.name->kind == SyntaxKind::IdentifierSelectName) {
-            select = &namedType.name->as<IdentifierSelectNameSyntax>();
-            vamsName = select->identifier.valueText();
-        }
+    if (auto split = symbol ? DisciplineType{} : DisciplineType::split(*this, namedType);
+        split.discipline) {
 
-        auto discipline = (symbol || (select && Lookup::unqualified(*this, vamsName)))
-                              ? nullptr
-                              : compilation.getDiscipline(vamsName);
-        if (discipline) {
-            const SyntaxNode* typeSyntax = &namedType;
-            if (select) {
-                // The range becomes the nets' packed dimension (VAMS-2023 3.6.3).
-                SmallVector<VariableDimensionSyntax*> dims;
-                for (auto sel : select->selectors) {
-                    if (!sel->selector || sel->selector->kind != SyntaxKind::SimpleRangeSelect) {
-                        addDiag(diag::VamsNotSupported, sel->sourceRange())
-                            << "discipline net declarations with this range"sv;
-                        continue;
-                    }
-                    auto clone = deepClone(*sel->selector, compilation);
-                    auto spec = compilation.emplace<RangeDimensionSpecifierSyntax>(*clone);
-                    dims.push_back(compilation.emplace<VariableDimensionSyntax>(
-                        sel->openBracket, spec, sel->closeBracket));
-                }
-                typeSyntax = compilation.emplace<ImplicitTypeSyntax>(
-                    Token(), SyntaxList<VariableDimensionSyntax>(compilation, dims),
-                    Token(compilation, TokenKind::Placeholder, {}, {},
-                          select->identifier.location()));
+        // 3.13.3: a net can not be declared local to a block.
+        if (thisSym->kind == SymbolKind::StatementBlock)
+            addDiag(diag::NetDeclaredInBlock, syntax.sourceRange());
+
+        insertionPoint->indexInScope -= (uint32_t)syntax.declarators.size();
+        for (auto decl : syntax.declarators) {
+            auto index = SymbolIndex(uint32_t(insertionPoint->indexInScope) + 1);
+            if (attachDiscipline(*split.discipline, *decl, *split.type, index))
+                continue;
+
+            if (auto declName = decl->name.valueText();
+                !find(declName) && isTypedPort(declName, portDisciplines)) {
+                portDisciplines.lines.push_back({split.discipline, decl, split.type, index});
+                continue;
             }
 
-            // 3.13.3: a net can not be declared local to a block.
-            if (thisSym->kind == SymbolKind::StatementBlock)
-                addDiag(diag::NetDeclaredInBlock, syntax.sourceRange());
-
-            insertionPoint->indexInScope -= (uint32_t)syntax.declarators.size();
-            for (auto decl : syntax.declarators) {
-                auto net = createDisciplineNet(*discipline, *decl, *typeSyntax);
-                net->setAttributes(*this, syntax.attributes);
-                insertMember(net, insertionPoint, true);
-                insertionPoint = net;
-            }
-            return;
+            auto net = createDisciplineNet(*split.discipline, *decl, *split.type);
+            net->setAttributes(*this, syntax.attributes);
+            insertMember(net, insertionPoint, true);
+            insertionPoint = net;
         }
+        return;
     }
 
     // If we find a net type, this is actually one or more net symbols.
@@ -2060,6 +2153,8 @@ static size_t countMembers(const SyntaxNode& syntax) {
             return syntax.as<DataDeclarationSyntax>().declarators.size();
         case SyntaxKind::UserDefinedNetDeclaration:
             return syntax.as<UserDefinedNetDeclarationSyntax>().declarators.size();
+        case SyntaxKind::NetDeclaration:
+            return syntax.as<NetDeclarationSyntax>().declarators.size();
         case SyntaxKind::GroundDeclaration:
             return syntax.as<GroundDeclarationSyntax>().declarators.size();
         case SyntaxKind::PortDeclaration:

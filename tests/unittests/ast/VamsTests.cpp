@@ -1036,9 +1036,8 @@ endmodule
     Compilation compilation;
     compilation.addSyntaxTree(tree);
     auto c = codes(compilation);
-    // ANSI discipline ports are P1: today the port type `electrical` is an unknown type.
-    CHECK(c == std::vector<DiagCode>{diag::VamsNotSupported, diag::VamsNotSupported,
-                                     diag::UndeclaredIdentifier});
+    // The nodeset initializer. The other two forms are served since FRONT-2.
+    CHECK(c == std::vector<DiagCode>{diag::VamsNotSupported});
 
     // Misuse of the new expression kinds is diagnosed, not asserted.
     auto t2 = vamsTree(R"(
@@ -2549,4 +2548,226 @@ module e; endmodule
     auto sv = SyntaxTree::fromText("`default_transition 1n\nmodule m; endmodule\n");
     REQUIRE(!sv->diagnostics().empty());
     CHECK(sv->diagnostics()[0].code == diag::UnknownDirective);
+}
+
+// ----- FRONT-2: connection syntax -----
+
+namespace {
+
+const char* const Annex = "`include \"disciplines.vams\"\n";
+
+/// The diagnostics of Verilog-AMS text with the standard disciplines.
+std::vector<DiagCode> front2(const std::string& text) {
+    Compilation compilation;
+    compilation.addSyntaxTree(vamsTree(Annex + text));
+    auto result = codes(compilation);
+    if (result.empty()) {
+        // Every design that binds must also pass the analysis and serialize.
+        compilation.freeze();
+        analysis::AnalysisManager manager;
+        manager.analyze(compilation);
+        for (auto& d : manager.getDiagnostics())
+            result.push_back(d.code);
+
+        JsonWriter writer;
+        ASTSerializer serializer(compilation, writer);
+        serializer.serialize(compilation.getRoot());
+    }
+    return result;
+}
+
+using Codes = std::vector<DiagCode>;
+
+} // namespace
+
+TEST_CASE("VAMS FRONT-2: a discipline line attaches to a net or reg (3.6.3, 6.5.2.2)") {
+    // The lines in every order, for a reg and for a wire.
+    std::vector<std::string> lines{"output o;", "reg o;", "ddiscrete o;"};
+    std::ranges::sort(lines);
+    do {
+        auto text = "module m(o); " + lines[0] + lines[1] + lines[2] +
+                    " initial o = 1; endmodule\n";
+        INFO(text);
+        Compilation compilation;
+        compilation.addSyntaxTree(vamsTree(Annex + text));
+        CHECK(codes(compilation).empty());
+        auto& sym = compilation.getRoot().lookupName<VariableSymbol>("m.o");
+        CHECK(compilation.getDisciplineOf(sym) == compilation.getDiscipline("ddiscrete"));
+        CHECK(front2(text).empty());
+    } while (std::ranges::next_permutation(lines).found);
+
+    lines = {"inout p;", "wire p;", "electrical p;"};
+    std::ranges::sort(lines);
+    do {
+        auto text = "module m(p); " + lines[0] + lines[1] + lines[2] +
+                    " analog V(p) <+ 1; endmodule\n";
+        INFO(text);
+        Compilation compilation;
+        compilation.addSyntaxTree(vamsTree(Annex + text));
+        CHECK(codes(compilation).empty());
+        CHECK(net(compilation, "m.p").discipline == compilation.getDiscipline("electrical"));
+        CHECK(front2(text).empty());
+    } while (std::ranges::next_permutation(lines).found);
+
+    // The name is known from the first of the two lines on.
+    CHECK(front2("module m; electrical w; analog V(w) <+ 1; wire w; endmodule\n").empty());
+    CHECK(front2("module m; ddiscrete w; wire v; assign v = w; reg w; endmodule\n").empty());
+
+    // A port whose direction line has a type makes its own symbol.
+    for (auto text : {"module m(o); output reg o; ddiscrete o; initial o = 1; endmodule\n",
+                      "module m(o); ddiscrete o; output reg o; initial o = 1; endmodule\n",
+                      "module m(o); output reg [3:0] o; ddiscrete [3:0] o; endmodule\n"}) {
+        INFO(text);
+        Compilation compilation;
+        compilation.addSyntaxTree(vamsTree(Annex + std::string(text)));
+        CHECK(codes(compilation).empty());
+        auto& sym = compilation.getRoot().lookupName<VariableSymbol>("m.o");
+        CHECK(compilation.getDisciplineOf(sym) == compilation.getDiscipline("ddiscrete"));
+    }
+    CHECK(front2("module m(p); inout wire p; electrical p; analog V(p) <+ 1; endmodule\n").empty());
+    CHECK(front2("module m(o); output reg o; ddiscrete o; ddiscrete o; endmodule\n") ==
+          Codes{diag::Redefinition});
+
+    // `ground` after the discipline.
+    CHECK(front2("module m; wire g; electrical g; ground g; endmodule\n").empty());
+    CHECK(front2("module m; wire g; ground g; electrical g; endmodule\n") ==
+          Codes{diag::GroundNotContinuous});
+
+    // In a generate block the line declares a net of its own.
+    Compilation compilation;
+    compilation.addSyntaxTree(vamsTree(
+        Annex + "module m; wire w; if (1) begin : g electrical w; end endmodule\n"s));
+    CHECK(codes(compilation).empty());
+    CHECK(net(compilation, "m.w").discipline == nullptr);
+    CHECK(net(compilation, "m.g.w").discipline == compilation.getDiscipline("electrical"));
+}
+
+TEST_CASE("VAMS FRONT-2: disciplines in port and net declarations (3.7, 6.5.2)") {
+    auto check = [](const std::string& text, std::string_view path, std::string_view discipline,
+                    uint32_t width = 1) {
+        INFO(text);
+        Compilation compilation;
+        compilation.addSyntaxTree(vamsTree(Annex + text));
+        CHECK(codes(compilation).empty());
+        auto& n = net(compilation, path);
+        CHECK(n.discipline == compilation.getDiscipline(discipline));
+        CHECK(n.getType().getBitWidth() == width);
+    };
+
+    check("module m(inout electrical p, n); endmodule\n", "m.p", "electrical");
+    check("module m(inout electrical p, n); endmodule\n", "m.n", "electrical");
+    check("module m(inout electrical p, input c); endmodule\n", "m.c", "");
+    check("module m(inout electrical [3:0] p); endmodule\n", "m.p", "electrical", 4);
+    check("module m(output ddiscrete p); endmodule\n", "m.p", "ddiscrete");
+    check("module m(input voltage, output current); endmodule\n", "m.voltage", "");
+    check("module m(p); inout electrical p; endmodule\n", "m.p", "electrical");
+    check("module m(p); inout electrical p; electrical p; endmodule\n", "m.p", "electrical");
+    check("module m(p); electrical p; inout electrical p; endmodule\n", "m.p", "electrical");
+    check("module m(p); inout electrical p; wire p; endmodule\n", "m.p", "electrical");
+    check("module m(p); inout electrical [0:2] p; endmodule\n", "m.p", "electrical", 3);
+    check("module m; wire electrical w; endmodule\n", "m.w", "electrical");
+    check("module m; wire electrical [1:0] w; endmodule\n", "m.w", "electrical", 2);
+    check("module m; wire a; wire electrical w; wire b; assign a = b; endmodule\n", "m.b", "");
+    check("module m; wand ddiscrete w; endmodule\n", "m.w", "ddiscrete");
+    check("`default_nettype tri1\nmodule m; electrical w; endmodule\n", "m.w", "electrical");
+    check("`default_nettype tri1\nmodule m(inout electrical w); endmodule\n", "m.w", "electrical");
+
+    CHECK(front2("module m(o); output ddiscrete o; reg o; initial o = 1; endmodule\n").empty());
+    CHECK(front2("module m(o); reg o; output ddiscrete o; initial o = 1; endmodule\n").empty());
+
+    // No discipline names in SystemVerilog text.
+    auto tree = SyntaxTree::fromText("typedef logic electrical;\n"
+                                     "module m(input electrical a); wire electrical b; endmodule\n");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+}
+
+TEST_CASE("VAMS FRONT-2: discipline declaration errors") {
+    auto one = [](std::string_view items) {
+        return front2("module m; "s + std::string(items) + " endmodule\n");
+    };
+
+    // 3.10: two disciplines.
+    CHECK(one("wire w; electrical w; thermal w;") == Codes{diag::DisciplineConflict});
+    CHECK(one("electrical w; thermal w;") == Codes{diag::DisciplineConflict});
+    CHECK(front2("module m(p); inout electrical p; thermal p; endmodule\n") ==
+          Codes{diag::DisciplineConflict});
+    CHECK(one("electrical w; electrical w;") == Codes{diag::Redefinition});
+    CHECK(one("electrical w, w;") == Codes{diag::Redefinition});
+    CHECK(one("wire w; electrical w, w;") == Codes{diag::Redefinition});
+    CHECK(front2("module m(inout electrical p); electrical p; endmodule\n") ==
+          Codes{diag::Redefinition});
+
+    // 6.5.2.2: equal ranges.
+    CHECK(one("wire [3:0] w; electrical [3:0] w;").empty());
+    CHECK(one("wire [3:0] w; electrical [0:3] w;") == Codes{diag::DisciplineRangeMismatch});
+    CHECK(one("wire [3:0] w; electrical w;") == Codes{diag::DisciplineRangeMismatch});
+    CHECK(one("wire w; electrical [3:0] w;") == Codes{diag::DisciplineRangeMismatch});
+    CHECK(one("reg signed [3:0] w; ddiscrete [3:0] w;").empty());
+    CHECK(one("reg w [0:3]; ddiscrete w;") == Codes{diag::DisciplineNotReg});
+    CHECK(one("wire w [0:3]; ddiscrete w;") == Codes{diag::VamsNotSupported});
+
+    // Regs are digital.
+    CHECK(one("reg w; electrical w;") == Codes{diag::DisciplineOnVariable});
+    CHECK(one("electrical w; reg w;") == Codes{diag::DisciplineOnVariable});
+    CHECK(one("real w; ddiscrete w;") == Codes{diag::DisciplineNotReg});
+    CHECK(one("integer w; ddiscrete w;") == Codes{diag::DisciplineNotReg});
+
+    // Other kinds of names.
+    CHECK(one("parameter w = 1; electrical w;") == Codes{diag::RedefinitionDifferentType});
+    for (auto text : {"genvar w; electrical w;",
+                      "electrical a; branch (a) w; electrical w;"}) {
+        INFO(text);
+        CHECK(one(text) == Codes{diag::Redefinition});
+    }
+
+    // A digital driver in the declaration of an analog net.
+    for (auto text :
+         {"wire w = 1'b1; electrical w;", "electrical w; wire w = 1'b1;",
+          "wire electrical w = 1'b1;", "wand w = 1'b1; electrical w;", "wire #3 w; electrical w;",
+          "supply1 w; electrical w;", "electrical w; tri1 w;", "trireg w; electrical w;",
+          "supply0 electrical w;"}) {
+        INFO(text);
+        CHECK(one(text) == Codes{diag::VamsNotSupported});
+    }
+    CHECK(one("wire (pull0, pull1) w = 1'b1; electrical w;") == Codes{diag::VamsNotSupported});
+    CHECK(one("wire w = 1'b1; ddiscrete w;").empty());
+    CHECK(one("wire ddiscrete w = 1'b1;").empty());
+
+    // Refused by name.
+    CHECK(one("reg ddiscrete w;") == Codes{diag::VamsNotSupported});
+    CHECK(front2("module m(input electrical wire a); endmodule\n") ==
+          Codes{diag::VamsNotSupported});
+    CHECK(front2("module m(a); output ddiscrete reg a; endmodule\n") ==
+          Codes{diag::VamsNotSupported});
+
+    // 3.6.2.2: a discrete discipline binds no natures (VD-84).
+    CHECK(front2("discipline dv; potential Voltage; domain discrete; enddiscipline\n"
+                 "module m; endmodule\n") == Codes{diag::DisciplineDiscreteNature});
+}
+
+TEST_CASE("VAMS FRONT-2: the ranges are judged per instance") {
+    std::string text = R"(
+module s(i, o);
+    parameter W = 2;
+    input [0:W-1] i; output [W-1:0] o;
+    reg [W-1:0] o;
+    ddiscrete [0:W-1] i;
+    ddiscrete [W-1:0] o;
+    initial o = ~i;
+endmodule
+module bad(o);
+    parameter W = 2;
+    output [W-1:0] o;
+    reg [W-1:0] o;
+    ddiscrete [1:0] o;
+endmodule
+module top;
+    wire [4:0] w; wire [1:0] a; wire [2:0] b;
+    s #(.W(5)) u(5'b00110, w);
+    bad g(a);
+)";
+    CHECK(front2(text + "endmodule\n").empty());
+    CHECK(front2(text + "bad #(.W(3)) h(b); endmodule\n") == Codes{diag::DisciplineRangeMismatch});
 }

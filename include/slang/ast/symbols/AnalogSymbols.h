@@ -24,10 +24,39 @@ class Scope;
 class Statement;
 class StatementBlockSymbol;
 class SubroutineSymbol;
+class DisciplineSymbol;
+class ValueSymbol;
 
 /// True if @a scope belongs to a definition parsed as Verilog-AMS source text
 /// (DefinitionSymbol::isVams). Compilation-unit scopes are never VAMS scopes.
 SLANG_EXPORT bool isVamsScope(const Scope& scope);
+
+/// A data type that names a discipline: `electrical` or `electrical [3:0]`.
+struct SLANG_EXPORT DisciplineType {
+    const DisciplineSymbol* discipline = nullptr;
+
+    /// What is left of the type without the discipline: an implicit type, with the range.
+    const syntax::ImplicitTypeSyntax* type = nullptr;
+
+    /// Splits @a syntax. In a scope that is not Verilog-AMS, or when the name is no discipline
+    /// or is declared as something else there, the result has no discipline.
+    static DisciplineType split(const Scope& scope, const syntax::DataTypeSyntax& syntax);
+};
+
+/// One use of a discipline whose rules need the types, or the natures, and so have to wait until
+/// the scope has been elaborated.
+struct SLANG_EXPORT DisciplineUse {
+    const Scope* scope;
+    const ValueSymbol* symbol;
+    const DisciplineSymbol* discipline;
+    SourceRange range;
+
+    /// The type of the discipline's own line when the symbol has another declaration, else null.
+    const syntax::ImplicitTypeSyntax* type = nullptr;
+    SymbolIndex index{0};
+
+    void check() const;
+};
 
 /// True if @a syntax is part of an analog block. The answer comes from the syntax alone, since
 /// it is asked for before the symbols of the block are attached to their scope.

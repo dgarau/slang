@@ -15,6 +15,7 @@
 #include "slang/diagnostics/ExpressionsDiags.h"
 #include "slang/diagnostics/LookupDiags.h"
 #include "slang/diagnostics/ParserDiags.h"
+#include "slang/diagnostics/VamsDiags.h"
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxFacts.h"
 #include "slang/text/SourceManager.h"
@@ -178,6 +179,17 @@ private:
                 if (!header.direction && !header.varKeyword && isEmpty(*header.dataType))
                     return addInherited(decl, syntax.attributes);
 
+                // SVMake VAMS FRONT-2: `inout electrical p` (VAMS-2023 6.5.2.1) is a net of the
+                // default net type with a discipline, not a port of a named type.
+                if (header.direction && !header.varKeyword) {
+                    if (auto split = DisciplineType::split(scope, *header.dataType);
+                        split.discipline) {
+                        return add(decl, getDirection(header.direction), split.type,
+                                   &getDefaultNetType(scope, decl.name.location()),
+                                   syntax.attributes, false, split.discipline);
+                    }
+                }
+
                 // It's possible that this is actually an interface port if the data type is just an
                 // identifier. The only way to know is to do a lookup and see what comes back.
                 std::string_view simpleName = SyntaxFacts::getSimpleTypeName(*header.dataType);
@@ -300,6 +312,7 @@ private:
         lastDirection = port->direction;
         lastType = nullptr;
         lastNetType = nullptr;
+        lastDiscipline = nullptr;
         lastImplicitInputNet = false;
         lastInterface = nullptr;
         lastModport = ""sv;
@@ -327,13 +340,14 @@ private:
                 lastNetType = &getDefaultNetType(scope, decl.name.location(), true);
         }
 
-        return add(decl, lastDirection, lastType, lastNetType, attrs, lastImplicitInputNet);
+        return add(decl, lastDirection, lastType, lastNetType, attrs, lastImplicitInputNet,
+                   lastDiscipline);
     }
 
     Symbol* add(const DeclaratorSyntax& decl, ArgumentDirection direction,
                 const DataTypeSyntax* type, const NetType* netType,
                 std::span<const AttributeInstanceSyntax* const> attrs,
-                bool implicitInputNet = false) {
+                bool implicitInputNet = false, const DisciplineSymbol* discipline = nullptr) {
         auto port = comp.emplace<PortSymbol>(decl.name.valueText(), decl.name.location(),
                                              /* isAnsiPort */ true);
         port->direction = direction;
@@ -391,6 +405,9 @@ private:
             symbol->setAttributes(scope, attrs);
             port->internalSymbol = symbol;
             implicitMembers.emplace_back(symbol, port);
+
+            if (discipline)
+                comp.setDiscipline({&scope, symbol, discipline, decl.name.range()});
         }
 
         if (decl.initializer) {
@@ -412,6 +429,7 @@ private:
         lastDirection = direction;
         lastType = type;
         lastNetType = netType;
+        lastDiscipline = discipline;
         lastImplicitInputNet = implicitInputNet;
         lastInterface = nullptr;
         lastModport = ""sv;
@@ -436,6 +454,7 @@ private:
         lastDirection = ArgumentDirection::InOut;
         lastType = nullptr;
         lastNetType = nullptr;
+        lastDiscipline = nullptr;
         lastImplicitInputNet = false;
         lastInterface = iface;
         lastModport = modport;
@@ -452,6 +471,7 @@ private:
     ArgumentDirection lastDirection = ArgumentDirection::InOut;
     const DataTypeSyntax* lastType = nullptr;
     const NetType* lastNetType = nullptr;
+    const DisciplineSymbol* lastDiscipline = nullptr;
     const DefinitionSymbol* lastInterface = nullptr;
     std::string_view lastModport;
     bool lastImplicitInputNet = false;
@@ -648,9 +668,20 @@ private:
                 if (varHeader.staticKeyword)
                     scope.addDiag(diag::StaticPortNotAllowed, varHeader.staticKeyword.range());
 
+                // SVMake VAMS FRONT-2: a discipline is no type. The direction declaration stands
+                // beside "any other declaration for a particular port - for example, a
+                // net_discipline, reg, or wire" (VAMS-2023 6.5.2.2).
+                const DataTypeSyntax* dataType = varHeader.dataType;
+                DisciplineType split;
+                if (!varHeader.varKeyword) {
+                    split = DisciplineType::split(scope, *dataType);
+                    if (split.discipline)
+                        dataType = split.type;
+                }
+
                 // If the port has any kind of type declared, this constitutes a full symbol
                 // definition. Otherwise we need to see if there's an existing symbol to match with.
-                if (varHeader.varKeyword || varHeader.dataType->kind != SyntaxKind::ImplicitType) {
+                if (varHeader.varKeyword || dataType->kind != SyntaxKind::ImplicitType) {
                     if (!varHeader.varKeyword) {
                         auto typeName = SyntaxFacts::getSimpleTypeName(*varHeader.dataType);
                         auto result = Lookup::unqualified(scope, typeName, LookupFlags::Type);
@@ -696,13 +727,26 @@ private:
                     }
 
                     val.getDeclaredType()->mergeImplicitPort(
-                        varHeader.dataType->as<ImplicitTypeSyntax>(), declLoc, decl.dimensions);
+                        dataType->as<ImplicitTypeSyntax>(), declLoc, decl.dimensions);
                 }
                 else {
                     // No symbol and no data type defaults to a basic net.
                     auto net = comp.emplace<NetSymbol>(name, declLoc,
                                                        getDefaultNetType(scope, declLoc));
-                    setInternalSymbol(*net, decl, varHeader.dataType, info);
+                    setInternalSymbol(*net, decl, dataType, info);
+                }
+
+                if (split.discipline) {
+                    auto& value = info.internalSymbol->as<ValueSymbol>();
+                    if (auto current = comp.getDisciplineOf(value);
+                        current && current != split.discipline) {
+                        auto& diag = scope.addDiag(diag::DisciplineConflict, decl.name.range());
+                        diag << name << current->name << split.discipline->name;
+                        diag.addNote(diag::NoteDeclarationHere, value.location);
+                    }
+                    else if (!current) {
+                        comp.setDiscipline({&scope, &value, split.discipline, decl.name.range()});
+                    }
                 }
 
                 if (info.direction == ArgumentDirection::InOut &&

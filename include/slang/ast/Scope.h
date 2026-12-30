@@ -290,16 +290,24 @@ private:
     void elaborate() const;
     void handleNameConflict(const Symbol& member) const;
     void handleNameConflict(const Symbol& member, const Symbol*& existing) const;
+    struct PortDisciplines;
     void handleDataDeclaration(
         const ASTContext& context, const syntax::DataDeclarationSyntax& syntax,
         const Symbol*& insertionPoint,
-        SmallVector<std::pair<const syntax::SyntaxNode*, const Symbol*>>& nonAnsiPortDecls) const;
+        SmallVector<std::pair<const syntax::SyntaxNode*, const Symbol*>>& nonAnsiPortDecls,
+        PortDisciplines& portDisciplines) const;
     void handleNestedDefinition(const syntax::ModuleDeclarationSyntax& syntax) const;
 
     // SVMake VAMS P0.1
     NetSymbol* createDisciplineNet(const DisciplineSymbol& discipline,
                                    const syntax::DeclaratorSyntax& decl,
-                                   const syntax::SyntaxNode& typeSyntax) const;
+                                   const syntax::ImplicitTypeSyntax& typeSyntax) const;
+
+    // SVMake VAMS FRONT-2: gives an existing net or variable the discipline of a separate
+    // declaration. False if there is none, so that the line declares a net (or is an error).
+    bool attachDiscipline(const DisciplineSymbol& discipline, const syntax::DeclaratorSyntax& decl,
+                          const syntax::ImplicitTypeSyntax& type, SymbolIndex index) const;
+    bool isTypedPort(std::string_view name, PortDisciplines& ports) const;
     void handleGroundDeclaration(const syntax::GroundDeclarationSyntax& syntax,
                                  const Symbol*& insertionPoint) const;
     void handleExportedMethods() const;

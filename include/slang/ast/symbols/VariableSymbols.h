@@ -180,8 +180,10 @@ public:
     enum ExpansionHint { None, Vectored, Scalared } expansionHint = None;
     bool isImplicit = false;
 
-    /// SVMake VAMS P0.1: the net's Verilog-AMS discipline (VAMS-2023 3.6.3), or null.
-    const DisciplineSymbol* discipline = nullptr;
+    /// SVMake VAMS P0.1: the net's Verilog-AMS discipline (VAMS-2023 3.6.3), or null. Set while
+    /// the scope is elaborated, by the net's declaration or by a separate discipline declaration.
+    /// Compilation::getDisciplineOf also answers for a variable.
+    mutable const DisciplineSymbol* discipline = nullptr;
 
     /// SVMake VAMS P0.1: the net was declared ground (VAMS-2023 3.6.4). Set by the scope's
     /// member prepass, before any lookup can see the net.

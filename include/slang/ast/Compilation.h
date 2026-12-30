@@ -34,6 +34,7 @@ class CompilationUnitSymbol;
 class ConfigBlockSymbol;
 class DefinitionSymbol;
 class DisciplineSymbol;
+struct DisciplineUse;
 class Expression;
 class NatureSymbol;
 class GenericClassDefSymbol;
@@ -652,6 +653,14 @@ public:
     const DisciplineSymbol* getDiscipline(std::string_view name) const;
     std::span<const NatureSymbol* const> getNatures() const { return natureList; }
     std::span<const DisciplineSymbol* const> getDisciplines() const { return disciplineList; }
+
+    /// SVMake VAMS FRONT-2: the discipline of a net, or of a variable that has one from a
+    /// declaration such as `reg q; ddiscrete q;`. Null when there is none.
+    const DisciplineSymbol* getDisciplineOf(const ValueSymbol& symbol) const;
+
+    /// SVMake VAMS FRONT-2: gives a net or a variable its discipline and notes the use, whose
+    /// rules are checked once the design has been elaborated.
+    void setDiscipline(const DisciplineUse& use);
 
     /// SVMake VAMS P0.1: the Verilog-AMS builtin named by keyword @a kind (sin, ddt, ...), or the
     /// VAMS-only system function @a name ($abstime); null if there is none.
@@ -1432,6 +1441,10 @@ private:
     flat_hash_map<std::string_view, const DisciplineSymbol*> disciplineMap;
     std::vector<const NatureSymbol*> natureList;
     std::vector<const DisciplineSymbol*> disciplineList;
+
+    // SVMake VAMS FRONT-2: disciplines of variables, and the uses of disciplines to check.
+    flat_hash_map<const ValueSymbol*, const DisciplineSymbol*> variableDisciplines;
+    std::vector<DisciplineUse> disciplineUses;
 
     // SVMake VAMS P0.4 C6: hidden A2D event variables, per scope, in source order.
     flat_hash_map<const Scope*, std::vector<const VariableSymbol*>> vamsA2DVariables;

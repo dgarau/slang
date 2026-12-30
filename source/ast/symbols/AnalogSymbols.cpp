@@ -7,11 +7,14 @@
 //------------------------------------------------------------------------------
 #include "slang/ast/symbols/AnalogSymbols.h"
 
+#include <fmt/format.h>
+
 #include "slang/ast/ASTContext.h"
 #include "slang/ast/ASTSerializer.h"
 #include "slang/ast/ASTVisitor.h"
 #include "slang/ast/Compilation.h"
 #include "slang/ast/Expression.h"
+#include "slang/ast/Lookup.h"
 #include "slang/ast/expressions/MiscExpressions.h"
 #include "slang/ast/expressions/SelectExpressions.h"
 #include "slang/ast/symbols/CompilationUnitSymbols.h"
@@ -22,6 +25,7 @@
 #include "slang/diagnostics/LookupDiags.h"
 #include "slang/diagnostics/VamsDiags.h"
 #include "slang/syntax/AllSyntax.h"
+#include "slang/syntax/SyntaxVisitor.h"
 
 namespace slang::ast {
 
@@ -118,6 +122,137 @@ bool isVamsScope(const Scope& scope) {
         current = sym.getParentScope();
     }
     return false;
+}
+
+// ----- Disciplines in declarations -----
+
+DisciplineType DisciplineType::split(const Scope& scope, const DataTypeSyntax& syntax) {
+    // SVMake VAMS P0.1: `electrical [3:0] bus;` parses as a named type with a select on the name.
+    if (syntax.kind != SyntaxKind::NamedType || !isVamsScope(scope))
+        return {};
+
+    Token identifier;
+    const IdentifierSelectNameSyntax* select = nullptr;
+    auto& name = *syntax.as<NamedTypeSyntax>().name;
+    if (name.kind == SyntaxKind::IdentifierSelectName) {
+        select = &name.as<IdentifierSelectNameSyntax>();
+        identifier = select->identifier;
+    }
+    else if (name.kind == SyntaxKind::IdentifierName) {
+        identifier = name.as<IdentifierNameSyntax>().identifier;
+    }
+    else {
+        return {};
+    }
+
+    // A local symbol of the same name wins.
+    auto& comp = scope.getCompilation();
+    auto discipline = comp.getDiscipline(identifier.valueText());
+    if (!discipline || Lookup::unqualified(scope, identifier.valueText()))
+        return {};
+
+    // The range becomes the packed dimension (VAMS-2023 3.6.3).
+    SmallVector<VariableDimensionSyntax*> dims;
+    if (select) {
+        for (auto sel : select->selectors) {
+            if (!sel->selector || sel->selector->kind != SyntaxKind::SimpleRangeSelect) {
+                scope.addDiag(diag::VamsNotSupported, sel->sourceRange())
+                    << "discipline net declarations with this range"sv;
+                continue;
+            }
+            auto clone = deepClone(*sel->selector, comp);
+            auto spec = comp.emplace<RangeDimensionSpecifierSyntax>(*clone);
+            dims.push_back(comp.emplace<VariableDimensionSyntax>(sel->openBracket, spec,
+                                                                 sel->closeBracket));
+        }
+    }
+
+    DisciplineType result;
+    result.discipline = discipline;
+    result.type = comp.emplace<ImplicitTypeSyntax>(
+        Token(), SyntaxList<VariableDimensionSyntax>(comp, dims),
+        Token(comp, TokenKind::Placeholder, {}, {}, identifier.location()));
+    return result;
+}
+
+void DisciplineUse::check() const {
+    auto& name = symbol->name;
+    if (symbol->kind == SymbolKind::Variable) {
+        // 3.6.3: disciplines of nets and regs. The discipline of a reg is a digital one (7.2.3).
+        if (discipline->isContinuous()) {
+            scope->addDiag(diag::DisciplineOnVariable, range) << name << discipline->name;
+            return;
+        }
+
+        auto& ct = symbol->getType().getCanonicalType();
+        if (ct.isError())
+            return;
+        if (ct.kind != SymbolKind::ScalarType && ct.kind != SymbolKind::PackedArrayType) {
+            scope->addDiag(diag::DisciplineNotReg, range) << name << symbol->getType();
+            return;
+        }
+    }
+    else if (discipline->isContinuous()) {
+        // A digital driver on an analog net needs a connect module. One that stands in the
+        // declaration itself is seen nowhere else, so refuse it here.
+        auto syntax = symbol->getSyntax();
+        auto notSupported = [&](std::string_view what) {
+            scope->addDiag(diag::VamsNotSupported, range) << what;
+        };
+
+        const DeclaratorSyntax* decl = syntax ? syntax->as_if<DeclaratorSyntax>() : nullptr;
+        if (decl && decl->initializer) {
+            notSupported("assignment (a digital driver) in the declaration of a net with a "
+                         "continuous discipline"sv);
+            return;
+        }
+
+        if (decl && decl->parent && decl->parent->kind == SyntaxKind::NetDeclaration) {
+            auto& netDecl = decl->parent->as<NetDeclarationSyntax>();
+            if (netDecl.strength || netDecl.delay) {
+                notSupported("strength or delay (of a digital driver) in the declaration of a net "
+                             "with a continuous discipline"sv);
+                return;
+            }
+
+            // Only a net type written there: with `default_nettype the net is an analog one.
+            switch (netDecl.netType.kind) {
+                case TokenKind::Supply0Keyword:
+                case TokenKind::Supply1Keyword:
+                case TokenKind::Tri0Keyword:
+                case TokenKind::Tri1Keyword:
+                case TokenKind::TriRegKeyword:
+                    notSupported(fmt::format("'{}' net with a continuous discipline",
+                                             netDecl.netType.valueText()));
+                    return;
+                default:
+                    break;
+            }
+        }
+    }
+
+    if (type) {
+        auto& declared = symbol->getType();
+        auto& own = scope->getCompilation().getType(
+            *type, ASTContext(*scope, LookupLocation(scope, uint32_t(index))));
+        if (declared.isError() || own.isError())
+            return;
+
+        if (declared.isUnpackedArray()) {
+            scope->addDiag(diag::VamsNotSupported, range) << "discipline of an array"sv;
+        }
+        else if (declared.isIntegral() && own.isIntegral()) {
+            // 6.5.2.2: the ranges of the declarations are equal.
+            auto isVector = [](const Type& t) {
+                return t.getCanonicalType().kind == SymbolKind::PackedArrayType;
+            };
+            if (isVector(declared) != isVector(own) ||
+                declared.getFixedRange() != own.getFixedRange() ||
+                declared.getBitWidth() != own.getBitWidth()) {
+                scope->addDiag(diag::DisciplineRangeMismatch, range) << name;
+            }
+        }
+    }
 }
 
 // ----- NatureSymbol -----
@@ -402,6 +537,10 @@ void DisciplineSymbol::resolve() const {
                 break;
         }
     }
+
+    // 3.6.2.2: a domain of discrete with a nature binding is an error.
+    if (domain == Domain::Discrete && (potential || flow))
+        scope->addDiag(diag::DisciplineDiscreteNature, location) << name;
 
     if (potential && flow && !potential->getAccessName().empty() &&
         potential->getAccessName() == flow->getAccessName()) {

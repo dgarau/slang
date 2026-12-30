@@ -467,18 +467,11 @@ void NetSymbol::fromSyntax(const Scope& scope, const NetDeclarationSyntax& synta
             break;
     }
 
-    // SVMake VAMS P0.1: `wire electrical a;` (a net type with a discipline, VAMS-2023 3.6.3) is P1.
+    // SVMake VAMS FRONT-2: `wire electrical a;`, a net type with a discipline (VAMS-2023 3.6.3).
     const DataTypeSyntax* typeSyntax = syntax.type;
-    if (typeSyntax->kind == SyntaxKind::NamedType &&
-        typeSyntax->as<NamedTypeSyntax>().name->kind == SyntaxKind::IdentifierName &&
-        isVamsScope(scope)) {
-        auto name = typeSyntax->as<NamedTypeSyntax>().name->as<IdentifierNameSyntax>().identifier;
-        if (comp.getDiscipline(name.valueText()) && !Lookup::unqualified(scope, name.valueText())) {
-            scope.addDiag(diag::VamsNotSupported, name.range())
-                << "net declarations with both a net type and a discipline"sv;
-            typeSyntax = &comp.createEmptyTypeSyntax(name.location());
-        }
-    }
+    auto split = DisciplineType::split(scope, *typeSyntax);
+    if (split.discipline)
+        typeSyntax = split.type;
 
     for (auto declarator : syntax.declarators) {
         auto net = comp.emplace<NetSymbol>(declarator->name.valueText(),
@@ -487,6 +480,8 @@ void NetSymbol::fromSyntax(const Scope& scope, const NetDeclarationSyntax& synta
         net->setDeclaredType(*typeSyntax);
         net->setFromDeclarator(*declarator);
         net->setAttributes(scope, syntax.attributes);
+        if (split.discipline)
+            comp.setDiscipline({&scope, net, split.discipline, declarator->name.range()});
         results.push_back(net);
     }
 }

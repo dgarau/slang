@@ -1913,6 +1913,22 @@ const DisciplineSymbol* Compilation::getDiscipline(std::string_view name) const 
     return it == disciplineMap.end() ? nullptr : it->second;
 }
 
+const DisciplineSymbol* Compilation::getDisciplineOf(const ValueSymbol& symbol) const {
+    if (symbol.kind == SymbolKind::Net)
+        return symbol.as<NetSymbol>().discipline;
+    auto it = variableDisciplines.find(&symbol);
+    return it == variableDisciplines.end() ? nullptr : it->second;
+}
+
+void Compilation::setDiscipline(const DisciplineUse& use) {
+    SLANG_ASSERT(!isFrozen());
+    if (use.symbol->kind == SymbolKind::Net)
+        use.symbol->as<NetSymbol>().discipline = use.discipline;
+    else
+        variableDisciplines[use.symbol] = use.discipline;
+    disciplineUses.push_back(use);
+}
+
 const SystemSubroutine* Compilation::getAnalogBuiltin(parsing::TokenKind kind) const {
     auto& map = builtins::Builtins::Instance.analogBuiltins;
     auto it = map.find(kind);
@@ -2947,6 +2963,12 @@ void Compilation::elaborate() {
             SLANG_ASSERT(scope);
             scope->handleNameConflict(*symbol);
         }
+    }
+
+    // SVMake VAMS FRONT-2: a check can elaborate more scopes, so don't hold on to an iterator.
+    for (size_t i = 0; i < disciplineUses.size(); i++) {
+        auto use = disciplineUses[i];
+        use.check();
     }
 
     // Report on unused out-of-block definitions. These are always a real error.
