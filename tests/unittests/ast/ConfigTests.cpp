@@ -3210,6 +3210,58 @@ TEST_CASE("SVMake K-1554: a cell that is not found is noted where its library ho
     CHECK(found == 1);
 }
 
+TEST_CASE("SVMake K-5103: what only a replaced cell instantiates can be a top") {
+    const std::string_view leaf = "module leaf; endmodule";
+    std::string_view files[] = {"module x; leaf l(); endmodule", "module x; endmodule", leaf};
+    CHECK(MapLibraryRun(files).tops() == "leaf x ");
+
+    // The same as if the replaced cell were not there; and the later cell counts.
+    std::string_view without[] = {files[1], leaf};
+    CHECK(MapLibraryRun(without).tops() == "leaf x ");
+    std::string_view later[] = {files[1], files[0], leaf};
+    CHECK(MapLibraryRun(later).tops() == "x ");
+
+    // A nested module and a bind in the replaced cell go with it. Other modules still count, and a
+    // directive outside of a module.
+    std::string_view nested[] = {"module x; module i; leaf l(); endmodule endmodule", files[1], leaf};
+    CHECK(MapLibraryRun(nested).tops() == "leaf x ");
+    std::string_view other[] = {files[0], files[1], leaf, "module y; leaf l(); endmodule"};
+    CHECK(MapLibraryRun(other).tops() == "x y ");
+    // With a bare parameter value it looks like a primitive.
+    const std::string_view leafP = "module leaf #(int P = 0); endmodule";
+    std::string_view bare[] = {"module x; leaf #1 l(); endmodule", files[1], leafP};
+    CHECK(MapLibraryRun(bare).tops() == "leaf x ");
+    std::string_view otherBare[] = {files[0], files[1], leafP, "module y; leaf #1 l(); endmodule"};
+    CHECK(MapLibraryRun(otherBare).tops() == "x y ");
+    std::string_view bind[] = {files[0], files[1], leaf, "bind x leaf b();"};
+    CHECK(MapLibraryRun(bind).tops() == "x ");
+
+    // Without a library map the duplicate is an error, and the last definition is the one used.
+    auto plainTops = [](std::initializer_list<std::string_view> texts) {
+        Compilation compilation;
+        for (auto text : texts)
+            compilation.addSyntaxTree(SyntaxTree::fromText(text));
+        std::string result;
+        for (auto top : compilation.getRoot().topInstances)
+            result.append(top->name).append(" ");
+        return result;
+    };
+    CHECK(plainTops({files[0], files[1], leaf}) == "leaf x ");
+    CHECK(plainTops({files[0], files[0], files[1], leaf}) == "leaf x ");
+    CHECK(plainTops({files[1], files[0], leaf}) == "x ");
+
+    // A cell of another library replaces nothing.
+    SourceLibrary libA{"la", 1}, libB{"lb", 2};
+    Compilation two;
+    for (auto [text, lib] : {std::pair{files[1], &libA}, std::pair{files[0], &libB}}) {
+        two.addSyntaxTree(SyntaxTree::fromText(text, SyntaxTree::getDefaultSourceManager(),
+                                               "source", "", {}, lib));
+    }
+    two.addSyntaxTree(SyntaxTree::fromText("module leaf; endmodule module y; endmodule"));
+    REQUIRE(two.getRoot().topInstances.size() == 1);
+    CHECK(two.getRoot().topInstances[0]->name == "y");
+}
+
 TEST_CASE("SVMake K-1554: the time scale of a replaced cell counts for nothing") {
     std::string_view without[] = {"module c; endmodule",
                                   "module c; timeunit 1ns; timeprecision 1ns; endmodule",
