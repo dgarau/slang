@@ -2187,6 +2187,108 @@ module top; electrical x, y, z; c #(2) u(x); c #(2) v(y); c #(3) t(z); endmodule
           std::vector<DiagCode>{diag::UndeclaredIdentifier});
 }
 
+TEST_CASE("VAMS FRONT-1: the same result with and without instance caching") {
+    // Nested genvar loops, a value range and an alias in a cell that is instantiated three times.
+    // x is i*10+j over j <= i < w: 0 + 10 + 11 for w = 2, and 20 + 21 + 22 more for w = 3.
+    struct Instance {
+        int contributions;
+        int64_t sum;
+        bool operator==(const Instance&) const = default;
+    };
+    struct Case {
+        const char* value;
+        const char* instances;
+        std::vector<DiagCode> diags;
+        std::vector<Instance> expected; // a, b, d
+        bool same;                      // b has a's body as its canonical one
+    };
+    // An error in the body makes the whole analog block a bad statement: nothing in it is visited.
+    const Instance two{3, 21}, three{6, 84}, none{0, 0};
+    const Case cases[] = {
+        {"i*10+j", "c a(x); c b(y); c d(z);", {}, {two, two, two}, true},
+        {"nosuch",
+         "c a(x); c b(y); c d(z);",
+         {diag::UndeclaredIdentifier},
+         {none, none, none},
+         true},
+        {"i*10+j", "c a(x); c b(y); c d(z); defparam b.ww = 3;", {}, {two, three, two}, false},
+        {"i*10+j",
+         "c a(x); c b(y); c #(.ww(12)) d(z);",
+         {diag::ParamValueOutOfRange},
+         {two, two}, // not judged: d
+         true},
+        {"i*10+j",
+         "c a(x); c b(y); c d(z); defparam b.ww = 0;",
+         {diag::ParamValueOutOfRange},
+         {two, none, two},
+         false},
+    };
+
+    for (auto& test : cases) {
+        for (bool caching : {true, false}) {
+            CAPTURE(test.value, test.instances, caching);
+            const std::string text = std::string(R"(
+`include "disciplines.vams"
+module c(p); inout p; electrical p;
+  parameter integer w = 2 from [1:9]; aliasparam ww = w; genvar i, j;
+  analog for (i=0;i<w;i=i+1) begin : o for (j=0;j<=i;j=j+1) begin : q
+    real x; x = )") + test.value + R"(; I(p) <+ x*1m; end end
+endmodule
+module top; electrical x, y, z; )" + test.instances +
+                                     "\nendmodule\n";
+            CompilationOptions co;
+            if (!caching)
+                co.flags |= CompilationFlags::DisableInstanceCaching;
+            Bag bag = vamsOptions();
+            bag.set(co);
+            Compilation compilation(bag);
+            compilation.addSyntaxTree(vamsTree(text, bag));
+            CHECK(judged(codes(compilation)) == test.diags);
+
+            std::vector<Instance> found;
+            for (auto name : {"top.a", "top.b", "top.d"}) {
+                auto& instance = compilation.getRoot().lookupName<InstanceSymbol>(name);
+                Instance result{0, 0};
+                bool own = true;
+                for (auto& member : instance.body.members()) {
+                    if (member.kind != SymbolKind::AnalogBlock)
+                        continue;
+                    member.as<AnalogBlockSymbol>().getBody().visit(makeVisitor(
+                        [&](auto& v, const ContributionStatement& stmt) {
+                            result.contributions++;
+                            v.visitDefault(stmt);
+                        },
+                        [&](auto& v, const BlockStatement& stmt) {
+                            // Every iteration's block belongs to this instance's own body.
+                            if (stmt.blockSymbol) {
+                                auto scope = stmt.blockSymbol->getParentScope();
+                                while (scope && scope->asSymbol().kind != SymbolKind::InstanceBody)
+                                    scope = scope->asSymbol().getParentScope();
+                                own &= scope && &scope->asSymbol() == &instance.body;
+                            }
+                            v.visitDefault(stmt);
+                        },
+                        [&](auto&, const AssignmentExpression& expr) {
+                            EvalContext eval(instance.body);
+                            auto value = expr.right().eval(eval);
+                            if (value.isReal())
+                                result.sum += int64_t(value.real());
+                        }));
+                }
+                CHECK(own);
+                found.push_back(result);
+            }
+            for (size_t i = 0; i < test.expected.size(); i++) {
+                CAPTURE(i, found[i].contributions, found[i].sum);
+                CHECK(found[i] == test.expected[i]);
+            }
+            // It is recorded in both modes; only with caching does the elaboration skip b's body.
+            auto& b = compilation.getRoot().lookupName<InstanceSymbol>("top.b");
+            CHECK((b.getCanonicalBody() != nullptr) == test.same);
+        }
+    }
+}
+
 TEST_CASE("VAMS FRONT-1: above, timer and absdelta as events") {
     auto tree = vamsTree(R"(
 `include "disciplines.vams"
