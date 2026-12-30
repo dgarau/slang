@@ -984,7 +984,9 @@ public:
             noteVirtualIfaceFlowImpl(to, from, symbol, scope, range);
     }
 
-    void compareVirtualIfaceKeys(bool on);
+    /// Sets whether types are only being compared, so that a virtual interface type that matches
+    /// another one brings nothing into it. Returns what was set before.
+    bool compareVirtualIfaceTypes(bool on);
     void noteVirtualIfaceMatch(const VirtualInterfaceType& a, const VirtualInterfaceType& b);
 
     const Type& createTrackedVif(const VirtualInterfaceType& type, VirtualIfaceNode& node,
