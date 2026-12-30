@@ -258,6 +258,65 @@ TEST_CASE("SVMake K-4999: a comparison brings nothing into a virtual interface t
                         "task automatic f(ref virtual hi q); endtask")));
 }
 
+TEST_CASE("SVMake K-4958: a module that is in no design can use the interface of any library") {
+    auto run = [](std::string_view inModule, const Setup& setup = {}, std::string_view top = "") {
+        const std::string text = std::string(TwoDesigns) + "package p; virtual hi g; endpackage\n" +
+                                 "module u; virtual hi v; virtual ck k; int n; " +
+                                 std::string(inModule) + " endmodule\nmodule t1; hi c(); " +
+                                 "initial p::g = c; " + std::string(top) +
+                                 " endmodule\nmodule t2; hi c(); endmodule\n";
+        INFO(text);
+        return arrivalsOf(text, setup);
+    };
+
+    // A member that only one library's ck has, directly and in an instance of the interface.
+    for (bool inA : {true, false}) {
+        Setup setup;
+        (inA ? setup.inLibA : setup.inLibB) = "interface sub; int q; endinterface\n";
+        (inA ? setup.inLibB : setup.inLibA) = "interface sub; int z; endinterface\n";
+        const std::string hs = "endmodule interface hs; sub s(); endinterface module w; virtual hs h; ";
+        CHECK(run(hs + "int a, b; initial begin a = h.s.q; b = h.s.z; end", setup) == "la");
+        // In a module of the design one of them is wrong, and what no library has is wrong anywhere.
+        CHECK(run(hs + "int a, b; initial begin a = h.s.q; b = h.s.z; end", setup, "w y();")
+                  .find("CouldNotResolveHierarchicalPath") != std::string::npos);
+        CHECK(run(hs + "int a; initial a = h.s.nosuch;", setup).find(
+                  "CouldNotResolveHierarchicalPath") != std::string::npos);
+    }
+    CHECK(run("initial n = v.nosuch;").find("CouldNotResolveHierarchicalPath") != std::string::npos);
+    CHECK(run("initial n = v.b.s;") == "la");
+
+    // What the type stands for in the module does not have to fit either.
+    CHECK(run("initial p::g = v;") == "la");
+    CHECK(run("initial v = p::g;") == "la");
+
+    // The same if the interface itself is in both libraries, but not in a module of the design.
+    Setup both{.inLibA = "interface hz; logic [7:0] s; endinterface\n",
+               .inLibB = "interface hz; logic [15:0] s; endinterface\n"};
+    const std::string hz = "endmodule package q; virtual hz g; endpackage module w; virtual hz v; ";
+    for (auto hands : {"initial q::g = v;", "initial v = q::g;"}) {
+        CHECK(run(hz + hands, both, "hz z(); initial q::g = z;") == "la");
+        auto used = both;
+        used.tops = {"c1:config", "c3:config"};
+        CHECK(run(hz + hands, used,
+                  "hz z(); initial q::g = z; endmodule config c3; design t3; default liblist lb "
+                  "work; endconfig module t3; w y();")
+                  .find("BadAssignment") != std::string::npos);
+    }
+
+    // Without a config the names are plainly wrong.
+    Setup plain{.tops = {"t1", "t2"}, .inLibB = "interface zz; endinterface\n"};
+    CHECK(run("initial n = v.b.nosuch;", plain).find("CouldNotResolveHierarchicalPath") !=
+          std::string::npos);
+    Setup unconfigured{.tops = {"t1", "t2"},
+                       .inLibA = "interface hy; int a; endinterface\n",
+                       .inLibB = "interface hy; int b; endinterface\n"};
+    CHECK(run("virtual hy y; initial n = y.a + y.b;", unconfigured)
+              .find("CouldNotResolveHierarchicalPath") != std::string::npos);
+
+    // An interface of another name is the wrong type in any library.
+    CHECK(run("initial v = k;").find("BadAssignment") != std::string::npos);
+}
+
 TEST_CASE("A virtual interface type in which nothing arrives") {
     Setup setup{.vars = {"p::g", "p::h"}, .warnings = true};
     const std::string package = "package p; virtual hi g, h; int n = $bits(h.b.s); endpackage\n";

@@ -969,6 +969,14 @@ public:
     /// assigned to them, so that these assignments have to be known (SVMake K-4788).
     bool isTrackingVirtualIfaces() const { return vifTracking != nullptr; }
 
+    /// True if a config selects a top of the design. A module that is in no design is then checked
+    /// with interfaces that no config has chosen for it.
+    bool isAnyTopConfigured() const { return hasConfiguredTop; }
+
+    /// Returns true if the scope lies in the body of a virtual interface type and has a member of
+    /// that name if another library's cell is taken for an interface on the way to it.
+    bool canOtherLibraryHaveMember(const Scope& scope, std::string_view name) const;
+
     /// Returns false if the given instance is known not to get into any virtual interface type
     /// with the given body. The two have the same type, but what is inside of them comes from
     /// different libraries.
@@ -1579,6 +1587,9 @@ private:
 
     // The number of top definitions, set before any instance is created.
     size_t numTopDefs = 0;
+
+    // Set at the same time: if a config selects any of the tops.
+    bool hasConfiguredTop = false;
 
     // The configuration that binds in compilation units are under, once it was asked for.
     std::optional<const ResolvedConfig*> unitBindConfig;

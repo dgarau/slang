@@ -13,11 +13,13 @@
 #include "slang/ast/Bitstream.h"
 #include "slang/ast/Compilation.h"
 #include "slang/ast/EvalContext.h"
+#include "slang/ast/VirtualIfaceTracking.h"
 #include "slang/ast/expressions/LiteralExpressions.h"
 #include "slang/ast/expressions/MiscExpressions.h"
 #include "slang/ast/expressions/OperatorExpressions.h"
 #include "slang/ast/symbols/CompilationUnitSymbols.h"
 #include "slang/ast/symbols/InstanceSymbols.h"
+#include "slang/ast/symbols/MemberSymbols.h"
 #include "slang/ast/symbols/ParameterSymbols.h"
 #include "slang/ast/symbols/VariableSymbols.h"
 #include "slang/ast/types/AllTypes.h"
@@ -224,18 +226,18 @@ static void noteDifferingIfaceParam(Diagnostic& diag, const Symbol& value, const
     }
 }
 
+static const VirtualInterfaceType* getVirtualInterface(const Type& type) {
+    auto curr = &type.getCanonicalType();
+    while (curr->isUnpackedArray())
+        curr = &curr->getArrayElementType()->getCanonicalType();
+    return curr->as_if<VirtualInterfaceType>();
+}
+
 // Interfaces of one name from two libraries look the same in the message of a bad assignment,
 // so say which is which.
 static void noteInterfaceLibraries(Diagnostic& diag, const Type& target, const Type& source) {
-    auto getInterface = [](const Type& type) -> const VirtualInterfaceType* {
-        auto curr = &type.getCanonicalType();
-        while (curr->isUnpackedArray())
-            curr = &curr->getArrayElementType()->getCanonicalType();
-        return curr->as_if<VirtualInterfaceType>();
-    };
-
-    auto to = getInterface(target);
-    auto from = getInterface(source);
+    auto to = getVirtualInterface(target);
+    auto from = getVirtualInterface(source);
     if (!to || !from)
         return;
 
@@ -248,6 +250,29 @@ static void noteInterfaceLibraries(Diagnostic& diag, const Type& target, const T
     note << toDef.name << toDef.sourceLibrary.name << fromDef.name << fromDef.sourceLibrary.name;
     if (to->isFromOwnLibrary)
         diag.addNote(diag::NoteVirtualIfaceNoLiblist, to->location) << toDef.sourceLibrary.name;
+}
+
+// Returns true if two virtual interface types differ only by the libraries that their interfaces,
+// or what is in these, come from.
+static bool onlyLibrariesDiffer(const Type& target, const Type& source) {
+    auto to = getVirtualInterface(target);
+    auto from = getVirtualInterface(source);
+    if (!to || !from)
+        return false;
+
+    auto& toDef = to->iface.getDefinition();
+    auto& fromDef = from->iface.getDefinition();
+    if (toDef.name != fromDef.name)
+        return false;
+
+    // This is wrong with any library.
+    if (from->modport && (!to->modport || to->modport->name != from->modport->name))
+        return false;
+    if (&toDef != &fromDef)
+        return &toDef.sourceLibrary != &fromDef.sourceLibrary;
+
+    const InstanceSymbol* virtInst = nullptr;
+    return findBindingMismatch(from->iface.body, to->iface.body, virtInst) != nullptr;
 }
 
 Expression& Expression::convertAssignment(const ASTContext& context, const Type& type,
@@ -340,6 +365,13 @@ Expression& Expression::convertAssignment(const ASTContext& context, const Type&
                                                         expr.sourceRange);
             result->syntax = expr.syntax;
             return *result;
+        }
+
+        // A module that is in no design can name the interface of any library, as no config has a
+        // say in it (SVMake K-4958).
+        if (comp.isAnyTopConfigured() && context.scope->isUninstantiated() &&
+            onlyLibrariesDiffer(type, *rt)) {
+            return badExpr(comp, &expr);
         }
 
         DiagCode code = diag::BadAssignment;

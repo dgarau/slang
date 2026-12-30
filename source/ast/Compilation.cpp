@@ -749,6 +749,9 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
     // they were resolved in.
     SLANG_ASSERT(numTopDefs == 0 || numTopDefs == topDefs.size());
     numTopDefs = topDefs.size();
+    hasConfiguredTop = std::ranges::any_of(topDefs, [](auto& entry) {
+        return entry.first.configRoot != nullptr;
+    });
 
     // SVMake FIELD-d2: a virtual interface type's body is bound under the design's
     // configuration, so its nested instances bind as the configuration binds them by
@@ -1310,6 +1313,93 @@ const BindDirectiveInfo* BindDirectiveInfo::findFromOtherInstance(const Instance
             return &info;
     }
     return nullptr;
+}
+
+namespace {
+
+// Finds what a cell declares under a name, by its syntax alone: whether there is anything, and the
+// name of the cell if it is an instance.
+struct DeclaredNameFinder : public SyntaxVisitor<DeclaredNameFinder> {
+    std::string_view name;
+    std::string_view cellName;
+    bool found = false;
+
+    explicit DeclaredNameFinder(std::string_view name) : name(name) {}
+
+    void check(Token token) { found |= token.valueText() == name; }
+
+    void handle(const DeclaratorSyntax& s) { check(s.name); }
+    void handle(const TypeAssignmentSyntax& s) { check(s.name); }
+    void handle(const TypedefDeclarationSyntax& s) { check(s.name); }
+    void handle(const ModportItemSyntax& s) { check(s.name); }
+    void handle(const NamedBlockClauseSyntax& s) { check(s.name); }
+    void handle(const PropertyDeclarationSyntax& s) { check(s.name); }
+    void handle(const SequenceDeclarationSyntax& s) { check(s.name); }
+    void handle(const FunctionPrototypeSyntax& s) { check(s.name->getLastToken()); }
+    void handle(const ClockingDeclarationSyntax& s) { check(s.blockName); }
+    void handle(const HierarchyInstantiationSyntax& s) {
+        for (auto inst : s.instances) {
+            if (inst->decl && inst->decl->name.valueText() == name) {
+                found = true;
+                cellName = s.type.valueText();
+            }
+        }
+    }
+};
+
+} // namespace
+
+bool Compilation::canOtherLibraryHaveMember(const Scope& scope, std::string_view name) const {
+    // Calls the function for each interface of that name that can be bound somewhere.
+    auto forEachCell = [&](std::string_view cellName, auto&& func) {
+        auto it = definitionMap.find(std::tuple{cellName, root.get()});
+        return it != definitionMap.end() &&
+               std::ranges::any_of(it->second.first, [&](const Symbol* sym) {
+                   return sym->kind == SymbolKind::Definition &&
+                          !isReplacedCell(it->second.first, *sym) &&
+                          sym->as<DefinitionSymbol>().definitionKind == DefinitionKind::Interface &&
+                          func(sym->as<DefinitionSymbol>());
+               });
+    };
+
+    // The names from an interface on the way down to the member, the last one first.
+    SmallVector<std::string_view> path;
+    path.push_back(name);
+    auto hasPath = [&](auto&& self, const DefinitionSymbol& def, size_t length) -> bool {
+        auto syntax = def.getSyntax();
+        if (!syntax)
+            return false;
+
+        DeclaredNameFinder finder(path[length - 1]);
+        syntax->visit(finder);
+        if (length == 1 || !finder.found)
+            return finder.found;
+        return forEachCell(finder.cellName, [&](auto& child) {
+            return self(self, child, length - 1);
+        });
+    };
+
+    bool found = false;
+    auto body = scope.getContainingInstance();
+    while (body && body->parentInstance) {
+        auto& def = body->getDefinition();
+        if (def.definitionKind != DefinitionKind::Interface)
+            return false;
+
+        found = found || forEachCell(def.name, [&](auto& other) {
+                    return &other.sourceLibrary != &def.sourceLibrary &&
+                           hasPath(hasPath, other, path.size());
+                });
+        if (body->flags.has(InstanceFlags::Virtual))
+            return found;
+
+        auto& inst = *body->parentInstance;
+        path.push_back(inst.name.empty() ? inst.getArrayName() : inst.name);
+
+        auto parent = inst.getParentScope();
+        body = parent ? parent->getContainingInstance() : nullptr;
+    }
+    return false;
 }
 
 const DefinitionSymbol* Compilation::getDefinition(const Scope& scope,
