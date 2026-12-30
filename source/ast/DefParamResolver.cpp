@@ -552,11 +552,13 @@ struct Compilation::OverrideState {
 
     SmallVector<OverrideEntry, 4> overrides;
     SmallVector<BindEntry> binds;
+    decltype(Compilation::enclosingBinds) enclosingBinds;
     Diagnostics diags;
     bool isComplete = false; // otherwise there was an error, and nothing is applied
 };
 
 void Compilation::applyOverrides(const OverrideState& state, Compilation& c, bool isFinal) {
+    c.enclosingBinds = state.enclosingBinds;
     if (isFinal) {
         c.root->addDiags(state.diags);
         if (!state.isComplete)
@@ -686,6 +688,7 @@ std::shared_ptr<const Compilation::OverrideState> Compilation::resolveDefParamsA
     };
 
     size_t numBindsSaved = 0;
+    bool reachChanged = false;
     auto saveState = [&](DefParamVisitor& visitor, Compilation& c) {
         overrides.clear();
         for (auto defparam : visitor.found) {
@@ -709,6 +712,9 @@ std::shared_ptr<const Compilation::OverrideState> Compilation::resolveDefParamsA
         binds.clear();
         SLANG_ASSERT(numTopDefs == 0 || numTopDefs == c.numTopDefs);
         numTopDefs = c.numTopDefs;
+        c.updateEnclosingBinds();
+        reachChanged |= c.enclosingBinds != state->enclosingBinds;
+        state->enclosingBinds = c.enclosingBinds;
         auto bindDirs = c.bindDirectives;
         numBindsSaved = bindDirs.size();
 
@@ -936,6 +942,16 @@ std::shared_ptr<const Compilation::OverrideState> Compilation::resolveDefParamsA
     size_t numBlocksSeen = 0;
     size_t numBindsSeen = 0;
     size_t numDefParamsSeen = 0;
+    auto startOver = [&] {
+        // What a bind reaches moved, so instances with blocks, defparams and other binds in them
+        // can be gone. That happens twice for a directive at most.
+        reachChanged = false;
+        generateLevel = 0;
+        numBlocksSeen = 0;
+        numDefParamsSeen = 0;
+        numBindsSeen = 0;
+    };
+
     while (true) {
         // Traverse the design and find all defparams and their values.
         // defparam resolution happens in a cloned compilation unit because we will be
@@ -987,6 +1003,10 @@ std::shared_ptr<const Compilation::OverrideState> Compilation::resolveDefParamsA
             // and potentially add blocks and defparams to our set for this level.
             // Only the binds we saved count: looking up their targets can elaborate deeper
             // blocks and so register more of them, which still have to be found (SVMake K-4780).
+            if (reachChanged) {
+                startOver();
+                continue;
+            }
             if (numBindsSaved > numBindsSeen) {
                 // Reset the number of defparams seen to ensure that
                 // we re-resolve everything after the next iteration.
@@ -1077,8 +1097,13 @@ std::shared_ptr<const Compilation::OverrideState> Compilation::resolveDefParamsA
                 }
             }
 
-            if (allSame)
+            if (allSame) {
+                // The values are the same, but the binds that they lead to need not be.
+                c.updateEnclosingBinds();
+                if (c.enclosingBinds != state->enclosingBinds)
+                    saveState(v, c);
                 break;
+            }
 
             saveState(v, c);
         }
@@ -1086,6 +1111,11 @@ std::shared_ptr<const Compilation::OverrideState> Compilation::resolveDefParamsA
         // If we gave up due to a potential infinite loop, continue exiting.
         if (!allSame)
             break;
+
+        if (reachChanged) {
+            startOver();
+            continue;
+        }
 
         if (nextIt())
             break;

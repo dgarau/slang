@@ -1305,6 +1305,10 @@ private:
     static void applyOverrides(const OverrideState& state, Compilation& c, bool isFinal);
     void cloneInto(Compilation& c, const OverrideState* overrides) const;
 
+    // Finds how far the binds to enclosing modules that are known now reach, given what was found
+    // before. Returns the directives that are held below a single top.
+    flat_hash_set<const syntax::BindDirectiveSyntax*> updateEnclosingBinds();
+
     const ResolvedConfig* getUnitBindConfig(const Scope& scope);
 
     // Returns true if a rule of the config block can give an instance another library list
@@ -1588,8 +1592,20 @@ private:
     // The number of top definitions, set before any instance is created.
     size_t numTopDefs = 0;
 
-    // Set at the same time: if a config selects any of the tops.
+    // Set at the same time: if a config selects any of the tops, and if it is one config, or none,
+    // that all of them are under.
     bool hasConfiguredTop = false;
+    bool doTopsShareConfig = false;
+
+    // With several tops, a bind to the module around the directive reaches all instances of that
+    // module [23.11] if what holds the directive lies below only one of the tops. A bind can itself
+    // bring in another holder, so an answer that was taken back once stays so (SVMake K-4847).
+    struct EnclosingBindReach {
+        bool isWide = false;
+        bool wasTakenBack = false;
+        bool operator==(const EnclosingBindReach&) const = default;
+    };
+    flat_hash_map<const syntax::BindDirectiveSyntax*, EnclosingBindReach> enclosingBinds;
 
     // The configuration that binds in compilation units are under, once it was asked for.
     std::optional<const ResolvedConfig*> unitBindConfig;

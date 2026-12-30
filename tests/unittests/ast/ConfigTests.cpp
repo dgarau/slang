@@ -4142,6 +4142,8 @@ TEST_CASE("A bind to an enclosing module with one and with several tops") {
     const std::string ck = "module ck #(int Q = 0); endmodule\n"
                            "interface ick #(int Q = 0); int s; endinterface\n"
                            "config both; design t1 t2; endconfig\n"
+                           "config one; design t1; endconfig\n"
+                           "config two; design t2; endconfig\n"
                            "module t; t1 x(); t2 y(); endmodule\n";
     const std::string generate = ck + R"(
 module hi #(int I = 1); if (I == 2) begin : g bind hi ck b(); end endmodule
@@ -4163,6 +4165,25 @@ module t2; endmodule
 module hi #(int I = 1); if (I == 2) begin : g bind hi ck b(); end endmodule
 module t1; hi #(2) c(); endmodule
 module t2; hi #(1) c(); endmodule
+)";
+    // The other instance is several generate blocks down.
+    const std::string late = ck + R"(
+module hi #(int I = 1); if (I == 2) begin : g bind hi ck b(); end endmodule
+module t1; hi #(2) c(); endmodule
+module t2; if (1) begin : g if (1) begin : h localparam int L = 1; end end hi #(1) c(); endmodule
+)";
+    // Which instance holds the bind is decided by a defparam.
+    const std::string byDefparam = ck + R"(
+module hi #(int I = 1); if (I == 2) begin : g bind hi ck b(); end endmodule
+module t1; hi c(); hi e(); defparam e.I = 2; endmodule
+module t2; hi #(2) c(); defparam c.I = 1; endmodule
+)";
+    const std::string makesHolder = R"(
+module ck #(int Q = 0); if (Q == 1) begin : k hi #(2) x(); end endmodule
+module hi #(int I = 1); if (I == 2) begin : g bind hi ck #(I) b(); end endmodule
+module t1; hi #(2) c(); endmodule
+module t2; hi #(1) c(); endmodule
+config both; design t1 t2; endconfig
 )";
     const std::string eachModule = ck + R"(
 module hi #(int I = 1); localparam int L = 10 * I; bind hi ck #(L) b(); endmodule
@@ -4202,12 +4223,18 @@ module t2; hi c(); p::C o; endmodule
         CHECK(run(eachIface, {"t"}, first) == "t.x.c.b=10 t.y.c.b=20 DuplicateBind");
         CHECK(run(isTop, {"t1"}, first) == "t1.b=0");
 
-        // Two tops, also if they come from one config: only the instance around the bind is.
+        // Two tops, also if they come from one config. If only one of them holds the bind that is
+        // the same, and the instances of the other one are bound too (SVMake K-4847).
         for (auto tops : {std::initializer_list<std::string_view>{"t1", "t2"}, {"both:config"}}) {
-            CHECK(run(generate, tops, first) == "t1.e.b=0");
-            CHECK(run(child, tops, first) == "t1.e.b=0");
-            CHECK(run(twice, tops, first) == "t1.c.b=0 t1.e.b=0");
-            CHECK(run(onlyFirst, tops, first) == "t1.c.b=0");
+            CHECK(run(generate, tops, first) == "t1.c.b=0 t1.e.b=0");
+            CHECK(run(child, tops, first) == "t1.c.b=0 t1.e.b=0");
+            CHECK(run(twice, tops, first) == "t1.c.b=0 t1.e.b=0 DuplicateBind");
+            CHECK(run(onlyFirst, tops, first) == "t1.c.b=0 t2.c.b=0");
+            CHECK(run(late, tops, first) == "t1.c.b=0 t2.c.b=0");
+            CHECK(run(byDefparam, tops, first) == "t1.c.b=0 t1.e.b=0 t2.c.b=0");
+            // What the bind brings in holds a copy, and only then: there is no right answer.
+            CHECK(run(makesHolder, tops, first) == "t1.c.b=2 DuplicateBind");
+            // Held below each of them: only the instance around each copy is bound.
             CHECK(run(eachModule, tops, first) == "t1.c.b=10 t2.c.b=20");
             CHECK(run(eachIface, tops, first) == "t1.c.b=10 t2.c.b=20");
             CHECK(run(type, tops, first) == "t1.c.b=0 t2.c.b=0");
@@ -4216,6 +4243,10 @@ module t2; hi c(); p::C o; endmodule
             CHECK(run(isTopTwice, tops, first) == "t1.b=0 t2.i.b=0 DuplicateBind");
         }
 
+        // Two configs: what is bound below the other top could be another cell.
+        CHECK(run(onlyFirst, {"one:config", "two:config"}, first) == "t1.c.b=0");
+        CHECK(run(onlyFirst, {"one:config", "t2"}, first) == "t1.c.b=0");
+
         // A module that nothing instantiates is a top if none is named.
         const std::string one = R"(
 module ck; endmodule
@@ -4223,7 +4254,7 @@ module hi #(int I = 1); if (I == 2) begin : g bind hi ck b(); end endmodule
 module t1; hi #(1) c(); hi #(2) e(); endmodule
 )";
         CHECK(run(one, {}, first) == "t1.c.b t1.e.b");
-        CHECK(run(one + "module spare; endmodule\n", {}, first) == "t1.e.b");
+        CHECK(run(one + "module spare; endmodule\n", {}, first) == "t1.c.b t1.e.b");
     }
 }
 
