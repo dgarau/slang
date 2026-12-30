@@ -304,6 +304,9 @@ void Compilation::addSyntaxTree(std::shared_ptr<SyntaxTree> tree) {
     root->addMember(*unit);
     compilationUnits.push_back(unit);
 
+    for (auto directive : tree->getPreprocessorMetadata().defaultDisciplines)
+        defaultDisciplineDirectives.emplace_back(unit, directive);
+
     for (auto& [n, scale] : tree->getMetadata().memberTimeScales)
         memberTimeScales.emplace(n, scale);
     if (tree->getMetadata().firstTimeScale)
@@ -330,6 +333,7 @@ void Compilation::addSyntaxTree(std::shared_ptr<SyntaxTree> tree) {
         result.cellDefine = meta.cellDefine;
         result.vamsSource = meta.vamsSource;
         result.defaultTransition = meta.defaultTransition;
+        result.defaultDisciplines = meta.defaultDisciplines;
 
         syntaxMetadata[n] = result;
     }
@@ -1645,6 +1649,7 @@ void Compilation::createDefinition(const Scope& scope, LookupLocation location,
 
     def->isVams = metadata.vamsSource;
     def->defaultTransition = metadata.defaultTransition;
+    def->defaultDisciplines = metadata.defaultDisciplines;
     if (def->isVams)
         anyVamsDefinition = true; // SVMake VAMS-OWED (C6F-L3): gates the A2D walk
     insertDefinition(*def, scope);
@@ -2891,6 +2896,17 @@ void Compilation::elaborate() {
         discipline->check();
     for (auto rules : std::vector<const ConnectRulesSymbol*>(connectRuleList))
         rules->check();
+
+    // SVMake VAMS FRONT-2: the discipline of a `default_discipline directive is for discrete
+    // signals (VAMS-2023 3.8, 10.2).
+    for (auto [unit, directive] : defaultDisciplineDirectives) {
+        auto token = directive->discipline;
+        auto discipline = getDiscipline(token.valueText());
+        if (!discipline)
+            unit->addDiag(diag::UnknownDiscipline, token.range()) << token.valueText();
+        else if (discipline->isContinuous())
+            unit->addDiag(diag::DefaultDisciplineContinuous, token.range()) << discipline->name;
+    }
 
     // VAMS-2023 3.13.1: natures and disciplines are defined at the same level of scope as
     // modules. The LRM states no rule for a clash, so it is a warning (decision CR-L7).

@@ -5,6 +5,7 @@
 
 #include "Test.h"
 #include <fstream>
+#include <map>
 
 #include "slang/analysis/AnalysisManager.h"
 #include "slang/ast/ASTSerializer.h"
@@ -16,6 +17,7 @@
 #include "slang/diagnostics/VamsDiags.h"
 #include "slang/parsing/Preprocessor.h"
 #include "slang/syntax/AllSyntax.h"
+#include "slang/syntax/SyntaxPrinter.h"
 #include "slang/syntax/SyntaxTree.h"
 #include "slang/text/Json.h"
 #include "slang/text/SourceManager.h"
@@ -2874,6 +2876,102 @@ TEST_CASE("VAMS FRONT-2: a wreal net and a net of another type at a port (3.7)")
     // A name that is not declared yet stays an error.
     CHECK(front2("module c(input p); endmodule\nmodule m; c u(w); wreal w; endmodule\n") ==
           front2("module c(input p); endmodule\nmodule m; c u(w); wire w; endmodule\n"));
+}
+
+TEST_CASE("VAMS FRONT-2: `default_discipline (3.8, 10.2)") {
+    using List = std::vector<parsing::DefaultDiscipline>;
+    const std::string text = Annex + R"(
+module a; endmodule
+`default_discipline ddiscrete
+module b; endmodule
+`default_discipline \logic wire
+`default_discipline ddiscrete reg // comment
+module c; endmodule
+`define DISC \logic
+`default_discipline `DISC module d; endmodule
+`default_discipline
+module e; endmodule
+`default_discipline ddiscrete tri1 module f; endmodule
+`resetall
+module g; endmodule
+`define SET `default_discipline ddiscrete wreal
+`SET
+module h; endmodule
+`default_discipline /* none */ module i; endmodule
+)"s;
+    const std::map<std::string_view, List> expected{
+        {"a", {}},
+        {"b", {{TokenKind::Unknown, "ddiscrete"}}},
+        {"c",
+         {{TokenKind::Unknown, "ddiscrete"},
+          {TokenKind::WireKeyword, "logic"},
+          {TokenKind::RegKeyword, "ddiscrete"}}},
+        {"d",
+         {{TokenKind::Unknown, "logic"},
+          {TokenKind::WireKeyword, "logic"},
+          {TokenKind::RegKeyword, "ddiscrete"}}},
+        {"e", {}},
+        {"f", {{TokenKind::Tri1Keyword, "ddiscrete"}}},
+        {"g", {}},
+        {"h", {{TokenKind::WRealKeyword, "ddiscrete"}}},
+        {"i", {}}};
+
+    auto tree = vamsTree(text);
+    CHECK(tree->diagnostics().empty());
+    CHECK(SyntaxPrinter::printFile(*tree).find("`default_discipline ddiscrete reg // comment\n") !=
+          std::string::npos);
+    // Also from a tree that is made of syntax nodes.
+    auto rebuilt = parsing::ParserMetadata::fromSyntax(tree->root());
+    REQUIRE(rebuilt.nodeMeta.size() == expected.size());
+    for (auto& [decl, node] : rebuilt.nodeMeta) {
+        INFO(decl->header->name.valueText());
+        CHECK((node.defaultDisciplines == expected.at(decl->header->name.valueText())));
+    }
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    CHECK(codes(compilation) == Codes{});
+    for (auto top : compilation.getRoot().topInstances) {
+        INFO(top->name);
+        CHECK((top->getDefinition().defaultDisciplines == expected.at(top->name)));
+    }
+
+    for (std::string qualifier : {"integer", "real", "reg", "wreal", "wire", "tri", "wand", "triand",
+                                  "wor", "trior", "trireg", "tri0", "tri1", "supply0", "supply1"}) {
+        INFO(qualifier);
+        CHECK(front2("`default_discipline ddiscrete " + qualifier + "\nmodule m; endmodule\n") ==
+              Codes{});
+    }
+
+    // Each directive is checked once, also when no module follows.
+    CHECK(front2("`default_discipline nosuch\nmodule m; endmodule\nmodule n; endmodule\n") ==
+          Codes{diag::UnknownDiscipline});
+    CHECK(front2("module m; endmodule\n`default_discipline nosuch") ==
+          Codes{diag::UnknownDiscipline});
+    CHECK(front2("`default_discipline electrical\nmodule m; endmodule\n") ==
+          Codes{diag::DefaultDisciplineContinuous});
+
+    auto check = [](const std::string& source, DiagCode code) {
+        INFO(source);
+        auto t = vamsTree(source);
+        REQUIRE(t->diagnostics().size() == 1);
+        CHECK(t->diagnostics()[0].code == code);
+        CHECK(SyntaxPrinter::printFile(*t).find(source) != std::string::npos);
+    };
+    check("`default_discipline ddiscrete uwire\nmodule m; endmodule\n",
+          diag::DefaultDisciplineQualifier);
+    check("`default_discipline ddiscrete other words\nmodule m; endmodule\n",
+          diag::DefaultDisciplineQualifier);
+    check("`default_discipline wire\nmodule m; endmodule\n", diag::DefaultDisciplineName);
+    check("module m;\n`default_discipline ddiscrete\nendmodule\n", diag::VamsNotSupported);
+
+    // A macro of that name goes first, and SystemVerilog has no such directive.
+    auto macro = vamsTree("`define default_discipline(x) localparam P = x;\n"
+                          "module m; `default_discipline(3) endmodule\n");
+    CHECK(macro->diagnostics().empty());
+    auto sv = SyntaxTree::fromText("`default_discipline ddiscrete\nmodule m; endmodule\n");
+    REQUIRE(!sv->diagnostics().empty());
+    CHECK(sv->diagnostics()[0].code == diag::UnknownDirective);
 }
 
 TEST_CASE("VAMS: no net of an analog discipline is undriven (VD-85)") {

@@ -10,6 +10,7 @@
 #include <optional>
 #include <vector>
 
+#include "slang/parsing/PreprocessorMetadata.h"
 #include "slang/parsing/Token.h"
 #include "slang/syntax/SyntaxFwd.h"
 #include "slang/util/Function.h"
@@ -32,6 +33,9 @@ struct SLANG_EXPORT ParserMetadata {
 
         /// SVMake VAMS FRONT-1: the value of the `default_transition directive in force, in seconds.
         std::optional<double> defaultTransition;
+
+        /// SVMake VAMS FRONT-2: the disciplines of the `default_discipline directives in force.
+        std::vector<DefaultDiscipline> defaultDisciplines;
     };
 
     /// Specific metadata that was in effect when certain syntax nodes were parsed

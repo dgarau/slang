@@ -15,6 +15,7 @@
 #include "slang/ast/OpaqueInstancePath.h"
 #include "slang/ast/Scope.h"
 #include "slang/numeric/Time.h"
+#include "slang/parsing/PreprocessorMetadata.h"
 #include "slang/syntax/SyntaxFwd.h"
 #include "slang/syntax/SyntaxNode.h"
 #include "slang/util/Bag.h"
@@ -1454,6 +1455,9 @@ private:
     std::vector<const DisciplineSymbol*> disciplineList;
     flat_hash_map<std::string_view, const ConnectRulesSymbol*> connectRuleMap;
     std::vector<const ConnectRulesSymbol*> connectRuleList;
+    std::vector<std::pair<const CompilationUnitSymbol*,
+                          const syntax::DefaultDisciplineDirectiveSyntax*>>
+        defaultDisciplineDirectives;
 
     // SVMake VAMS FRONT-2: disciplines of variables, and the uses of disciplines to check.
     flat_hash_map<const ValueSymbol*, const DisciplineSymbol*> variableDisciplines;
@@ -1500,6 +1504,7 @@ private:
         bool cellDefine = false;
         bool vamsSource = false; // SVMake VAMS P0.1
         std::optional<double> defaultTransition; // SVMake VAMS FRONT-1
+        std::vector<parsing::DefaultDiscipline> defaultDisciplines; // SVMake VAMS FRONT-2
     };
 
     // Map from syntax nodes to parse-time metadata about them.

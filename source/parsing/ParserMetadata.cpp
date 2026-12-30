@@ -124,6 +124,7 @@ public:
         meta.nodeMeta.emplace_back(&syntax, ParserMetadata::Node{defaultNetType, unconnectedDrive,
                                                                  cellDefine, timeScale});
         meta.nodeMeta.back().second.defaultTransition = defaultTransition;
+        meta.nodeMeta.back().second.defaultDisciplines = defaultDisciplines;
     }
 
     void visitToken(Token token) {
@@ -175,8 +176,13 @@ public:
                         }
                         break;
                     }
+                    case SyntaxKind::DefaultDisciplineDirective:
+                        DefaultDiscipline::apply(defaultDisciplines,
+                                                 s->as<DefaultDisciplineDirectiveSyntax>());
+                        break;
                     case SyntaxKind::ResetAllDirective:
                         defaultTransition = {};
+                        defaultDisciplines.clear();
                         defaultNetType = TokenKind::WireKeyword;
                         unconnectedDrive = TokenKind::Unknown;
                         cellDefine = false;
@@ -196,9 +202,29 @@ private:
     bool cellDefine = false;
     std::optional<TimeScale> timeScale;
     std::optional<double> defaultTransition;
+    std::vector<DefaultDiscipline> defaultDisciplines;
 };
 
 } // namespace
+
+void DefaultDiscipline::apply(std::vector<DefaultDiscipline>& list,
+                              const DefaultDisciplineDirectiveSyntax& syntax) {
+    if (!syntax.discipline) {
+        list.clear();
+        return;
+    }
+
+    // A missing name marks an erroneous directive, which changes nothing.
+    if (syntax.discipline.isMissing())
+        return;
+
+    DefaultDiscipline entry{syntax.qualifier.kind, syntax.discipline.valueText()};
+    auto it = std::ranges::find(list, entry.qualifier, &DefaultDiscipline::qualifier);
+    if (it == list.end())
+        list.push_back(entry);
+    else
+        *it = entry;
+}
 
 ParserMetadata ParserMetadata::fromSyntax(const SyntaxNode& root) {
     MetadataVisitor visitor;

@@ -369,6 +369,7 @@ void Preprocessor::resetAllDirectives() {
     unconnectedDrive = TokenKind::Unknown;
     cellDefine = false;
     defaultTransition = std::nullopt;
+    defaultDisciplines.clear();
     resetProtectState();
 }
 
@@ -530,15 +531,22 @@ Token Preprocessor::handleDirectives(Token token) {
                         trivia.push_back(handleDefineDirective(token));
                         break;
                     case SyntaxKind::MacroUsage: {
-                        // SVMake VAMS FRONT-1: a directive in Verilog-AMS source only, unless the
-                        // source defines a macro of that name.
-                        const bool isTransition = currentVamsSource &&
-                                                  LF::getDirectiveName(token.valueText()) ==
-                                                      "default_transition"sv &&
-                                                  !findMacro(token).valid();
-                        auto [directive, extra] = isTransition
-                                                      ? handleDefaultTransitionDirective(token)
-                                                      : handleMacroUsage(token);
+                        // SVMake VAMS FRONT-1, FRONT-2: directives in Verilog-AMS source only,
+                        // unless the source defines a macro of that name.
+                        std::string_view vamsDirective;
+                        if (currentVamsSource) {
+                            auto name = LF::getDirectiveName(token.valueText());
+                            if ((name == "default_transition"sv ||
+                                 name == "default_discipline"sv) &&
+                                !findMacro(token).valid()) {
+                                vamsDirective = name;
+                            }
+                        }
+                        auto [directive, extra] =
+                            vamsDirective.empty() ? handleMacroUsage(token)
+                            : vamsDirective == "default_transition"sv
+                                ? handleDefaultTransitionDirective(token)
+                                : handleDefaultDisciplineDirective(token);
                         trivia.push_back(directive);
                         if (extra)
                             trivia.push_back(extra);
@@ -1604,6 +1612,98 @@ std::pair<Trivia, Trivia> Preprocessor::handleDefaultTransitionDirective(Token d
         skippedTrivia = Trivia(TriviaKind::SkippedTokens, skipped.copy(alloc));
 
     auto result = alloc.emplace<DefaultTransitionDirectiveSyntax>(directive, value);
+    return {Trivia(TriviaKind::Directive, result), skippedTrivia};
+}
+
+static bool isDefaultDisciplineQualifier(TokenKind kind) {
+    switch (kind) {
+        case TokenKind::IntegerKeyword:
+        case TokenKind::RealKeyword:
+        case TokenKind::RegKeyword:
+        case TokenKind::WRealKeyword:
+        case TokenKind::WireKeyword:
+        case TokenKind::TriKeyword:
+        case TokenKind::WAndKeyword:
+        case TokenKind::TriAndKeyword:
+        case TokenKind::WOrKeyword:
+        case TokenKind::TriOrKeyword:
+        case TokenKind::TriRegKeyword:
+        case TokenKind::Tri0Keyword:
+        case TokenKind::Tri1Keyword:
+        case TokenKind::Supply0Keyword:
+        case TokenKind::Supply1Keyword:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// `default_discipline [ discipline_identifier [ qualifier ] ]    (VAMS-2023 Syntax 10-1)
+std::pair<Trivia, Trivia> Preprocessor::handleDefaultDisciplineDirective(Token directive) {
+    // Both have to be on the line of the directive; anything after them belongs to the source.
+    auto nextOnLine = [&] {
+        if (!peekSameLine())
+            return Token();
+        auto next = peek();
+        return peekSameLine() && next.kind != TokenKind::EndOfFile ? next : Token();
+    };
+
+    bool good = true;
+    if (designElementDepth) {
+        addDiag(diag::VamsNotSupported, directive.range())
+            << "`default_discipline inside a design element"sv;
+        good = false;
+    }
+
+    SmallVector<Token, 4> skipped;
+    auto reject = [&](Token token, DiagCode code) {
+        auto& diag = addDiag(code, token.range());
+        if (code == diag::DefaultDisciplineQualifier)
+            diag << token.rawText();
+        good = false;
+        while (nextOnLine())
+            skipped.push_back(consume());
+    };
+
+    // The bare form has no name; a directive with an error has a missing one.
+    Token discipline, qualifier;
+    if (auto next = nextOnLine(); next.kind == TokenKind::Identifier) {
+        discipline = consume();
+        if (auto after = nextOnLine(); isDefaultDisciplineQualifier(after.kind))
+            qualifier = consume();
+        else if (after.kind == TokenKind::Identifier ||
+                 SyntaxFacts::isPossibleDataType(after.kind) || SyntaxFacts::isNetType(after.kind))
+            reject(after, diag::DefaultDisciplineQualifier);
+    }
+    else if (isDefaultDisciplineQualifier(next.kind)) {
+        reject(next, diag::DefaultDisciplineName);
+    }
+
+    if (!good) {
+        // Keep the tokens in the tree.
+        SmallVector<Token, 4> all;
+        for (auto token : {discipline, qualifier}) {
+            if (token)
+                all.push_back(token);
+        }
+        all.append_range(skipped);
+        skipped = std::move(all);
+
+        discipline = Token::createMissing(alloc, TokenKind::Identifier, directive.location());
+        qualifier = {};
+    }
+
+    auto result = alloc.emplace<DefaultDisciplineDirectiveSyntax>(directive, discipline,
+                                                                  qualifier);
+    if (good) {
+        DefaultDiscipline::apply(defaultDisciplines, *result);
+        if (discipline)
+            metadata.defaultDisciplines.push_back(result);
+    }
+
+    Trivia skippedTrivia;
+    if (!skipped.empty())
+        skippedTrivia = Trivia(TriviaKind::SkippedTokens, skipped.copy(alloc));
     return {Trivia(TriviaKind::Directive, result), skippedTrivia};
 }
 

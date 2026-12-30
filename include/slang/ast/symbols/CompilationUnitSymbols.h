@@ -232,6 +232,10 @@ public:
     /// (VAMS-2023 10.3).
     std::optional<double> defaultTransition;
 
+    /// SVMake VAMS FRONT-2: the disciplines of the `default_discipline directives in force at the
+    /// definition, for its discrete signals without a discipline (VAMS-2023 3.8, 10.2).
+    std::vector<parsing::DefaultDiscipline> defaultDisciplines;
+
     /// SVMake VAMS FRONT-1: other names of the parameters (VAMS-2023 3.4.7).
     struct ParameterAlias {
         std::string_view name;

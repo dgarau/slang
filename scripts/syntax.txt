@@ -2294,6 +2294,10 @@ token strength
 DefaultTransitionDirective base=Directive
 token value
 
+DefaultDisciplineDirective base=Directive
+token discipline
+token qualifier
+
 LineDirective base=Directive
 token lineNumber
 token fileName

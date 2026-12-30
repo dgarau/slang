@@ -169,6 +169,12 @@ public:
     /// seconds, from the last `default_transition directive (VAMS-2023 10.3).
     std::optional<double> getDefaultTransition() const { return defaultTransition; }
 
+    /// SVMake VAMS FRONT-2: the disciplines of the `default_discipline directives in force
+    /// (VAMS-2023 10.2), at most one for each qualifier.
+    const std::vector<DefaultDiscipline>& getDefaultDisciplines() const {
+        return defaultDisciplines;
+    }
+
     /// Gets the currently active keyword version in use by the preprocessor.
     KeywordVersion getCurrentKeywordVersion() const { return keywordVersionStack.back().version; }
 
@@ -242,6 +248,7 @@ private:
     Trivia handleEndCellDefineDirective(Token directive);
     Trivia handleDefaultDecayTimeDirective(Token directive);
     std::pair<Trivia, Trivia> handleDefaultTransitionDirective(Token directive);
+    std::pair<Trivia, Trivia> handleDefaultDisciplineDirective(Token directive);
     Trivia handleDefaultTriregStrengthDirective(Token directive);
     Trivia createSimpleDirective(Token directive);
     std::pair<Trivia, Trivia> handlePragmaDirective(Token directive);
@@ -605,6 +612,7 @@ private:
     uint64_t vamsTokenCount = 0;
     MacroDef vamsEnableMacro;
     std::optional<double> defaultTransition;
+    std::vector<DefaultDiscipline> defaultDisciplines;
 
     /// Various state set by preprocessor directives.
     std::vector<KeywordVersionState> keywordVersionStack;

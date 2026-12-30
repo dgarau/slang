@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include "slang/parsing/TokenKind.h"
 #include "slang/syntax/SyntaxFwd.h"
 #include "slang/text/SourceLocation.h"
 
@@ -31,8 +32,25 @@ struct SLANG_EXPORT MacroRefMetadata {
     const syntax::DefineDirectiveSyntax* definition;
 };
 
+/// SVMake VAMS FRONT-2: one discipline that a `default_discipline directive puts in force
+/// (VAMS-2023 10.2).
+struct SLANG_EXPORT DefaultDiscipline {
+    /// The qualifier: `integer`, `real`, `reg`, `wreal` or a net type. Unknown for none.
+    TokenKind qualifier = TokenKind::Unknown;
+    std::string_view name;
+
+    bool operator==(const DefaultDiscipline&) const = default;
+
+    /// Changes @a list as the directive @a syntax does.
+    static void apply(std::vector<DefaultDiscipline>& list,
+                      const syntax::DefaultDisciplineDirectiveSyntax& syntax);
+};
+
 /// Various bits of metadata collected during preprocessing.
 struct SLANG_EXPORT PreprocessorMetadata {
+    /// SVMake VAMS FRONT-2: the `default_discipline directives that name a discipline.
+    std::vector<const syntax::DefaultDisciplineDirectiveSyntax*> defaultDisciplines;
+
     /// The macros that were defined at the end of preprocessing.
     std::vector<const syntax::DefineDirectiveSyntax*> definedMacros;
 
