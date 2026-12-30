@@ -2395,6 +2395,20 @@ static bool isUsableBefore(const Symbol* symbol, bitmask<LookupFlags> flags) {
                                 LookupFlags::GenericClass | LookupFlags::TypeReference));
 }
 
+// The same for a later constant of the enumeration that a reference is written in. The constant
+// is a value, so what can't give one here, such as an instance or a task, is no answer either.
+static bool isUsableBeforeEnumValue(const Symbol* symbol, bitmask<LookupFlags> flags) {
+    if (!symbol)
+        return false;
+
+    if (symbol->kind == SymbolKind::Subroutine) {
+        auto& sub = symbol->as<SubroutineSymbol>();
+        return !sub.declaredReturnType.isEvaluating() && !sub.getReturnType().isVoid();
+    }
+    return symbol->isValue() || symbol->kind == SymbolKind::LetDecl ||
+           (isTypeName(*symbol) && isUsableBefore(symbol, flags));
+}
+
 // Decides about a class member that is declared after the reference to it, where the normal
 // rule would continue the search outside of the class.
 //
@@ -2754,6 +2768,24 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
                             flags &= ~LookupFlags::AllowDeclaredAfter;
                     }
                 }
+            }
+        }
+
+        if (!locationGood && anyOrder && scope.asSymbol().kind == SymbolKind::EnumType) {
+            // The same for the later constants of an enumeration (SVMake K-5818). This is for
+            // every lookup in any order, since calls are looked up like that by default.
+            LookupLocation parent = LookupLocation::after(scope.asSymbol());
+            if (parent.getScope()) {
+                // Nothing outside of a package can be referenced in it [26.2].
+                auto outerFlags = declaredBefore(flags) | LookupFlags::Peek;
+                if (getContainingPackage(scope.asSymbol()))
+                    outerFlags |= LookupFlags::DisallowUnitReferences;
+
+                LookupResult outer;
+                unqualifiedImpl(*parent.getScope(), name, parent, sourceRange, outerFlags, {},
+                                outer, originalScope, originalSyntax);
+                if (outer.hasError() || isUsableBeforeEnumValue(outer.found, flags))
+                    flags &= ~LookupFlags::AllowDeclaredAfter;
             }
         }
 

@@ -5458,3 +5458,65 @@ TEST_CASE("SVMake K-5817: the search goes on from a class within a method's clas
                      "class c; typedef enum {Z = X, X = 7} e; endclass\nlocalparam int X = 3; endclass\n"
                      "module t; localparam int p = o::c::Z; endmodule") == "9 warned / 9");
 }
+
+TEST_CASE("SVMake K-5818: a later constant of an enumeration gives way to what is above") {
+    auto module = [](const std::string& above, const std::string& items) {
+        return ext67Value(above + "\nmodule t;\n" + items + " localparam int p = Z;\nendmodule\n");
+    };
+    const std::string X = "localparam int X = 7;";
+    const std::string e = "typedef enum {Z = X, X = 3} e;", e1 = "typedef enum {Z = X + 1, X = 3} e;";
+    const std::string none = "UsedBeforeDeclared / ";
+
+    CHECK(module(X, e) == "7");
+    CHECK(module(X, e1) == "8");
+    CHECK(ext67Value(X + "class c; " + e + " endclass module t; localparam int p = c::Z; endmodule") ==
+          "7");
+    CHECK(ext67Value("class b; " + X + " endclass class c extends b; " + e +
+                     " endclass module t; localparam int p = c::Z; endmodule") == "7");
+    CHECK(module("package q; " + X + " endpackage import q::*;", e) == "7");
+    CHECK(module("let X = 7;", e1) == "8");
+
+    // The later constants see each other in order, and the option gives a value where there
+    // is none without it.
+    CHECK(module("localparam int X = 7, Y = 20;", "typedef enum {Z = X + Y, Y = X + 2, X = 3} e;") ==
+          "27");
+    CHECK(module("", e1) == none + "4");
+
+    // A variable is what is meant, although it has no constant value.
+    CHECK(module("bit [6:0] X;", "typedef enum {Z = $bits(X), X = 3} e;") == "7");
+    CHECK(module("int X = 7;", e1) == "ConstEvalNonConstVariable");
+
+    // A type is meant only where it can be.
+    CHECK(module("typedef bit [6:0] X;", "typedef enum {Z = $bits(X), X = 3} e;") == "7");
+    CHECK(module("typedef bit [6:0] X;", e1).ends_with(" / 4"));
+
+    // What can't be a value is no answer.
+    CHECK(module("", "typedef enum {Z = t + 1, t = 3} e;").ends_with(" / 4"));
+    CHECK(ext67Value("module t; task X(); endtask class c; " + e1 +
+                     " endclass localparam int p = c::Z; endmodule")
+              .ends_with(" / 4"));
+
+    // Two packages have it.
+    CHECK(module("package a; " + X + " endpackage package b; " + X +
+                     " endpackage import a::*; import b::*;",
+                 e) == "AmbiguousWildcardImport");
+
+    // The compilation unit is not visible in a package [26.2].
+    CHECK(ext67Value(X + " package q; " + e1 + " endpackage module t; localparam int p = q::Z; endmodule")
+              .ends_with(" / 4"));
+    CHECK(ext67Value("package q; " + X + " class c; " + e1 +
+                     " endclass endpackage module t; localparam int p = q::c::Z; endmodule") == "8");
+}
+
+TEST_CASE("SVMake K-5818: a call in an enumeration doesn't mean a later constant of it") {
+    // Calls are looked up in any order by default.
+    const std::string f = "function automatic int X(int a = 1); return 6 + a; endfunction\n";
+    for (std::string call : {"X()", "X(1)"}) {
+        CHECK(ext67Value(f + "module t; typedef enum {Z = " + call +
+                         ", X = 3} e; localparam int p = Z; endmodule") == "7");
+    }
+
+    // The type of the function is still being looked at.
+    CHECK(ext67Value("function automatic bit [$bits(enum {Z = X(1), X = 3}):0] X(int a); return 1; "
+                     "endfunction module t; localparam int p = X(1); endmodule") != "1");
+}
