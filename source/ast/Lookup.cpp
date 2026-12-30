@@ -328,6 +328,33 @@ const Symbol* findCloseMatch(std::string_view name, const Scope& scope) {
     return nullptr;
 }
 
+// Checks whether the given symbol is a function and what it returns has the given member. A name
+// doesn't call a function when a member select follows it [13.4.1], so `f.member` looks for
+// something declared in f; the user may have meant `f().member`.
+static bool returnsMember(const Symbol& symbol, std::string_view member) {
+    if (symbol.kind != SymbolKind::Subroutine)
+        return false;
+
+    auto& sub = symbol.as<SubroutineSymbol>();
+    if (sub.declaredReturnType.isEvaluating())
+        return false;
+
+    auto& type = sub.getReturnType().getCanonicalType();
+    switch (type.kind) {
+        case SymbolKind::PackedStructType:
+        case SymbolKind::UnpackedStructType:
+        case SymbolKind::PackedUnionType:
+        case SymbolKind::UnpackedUnionType:
+        case SymbolKind::ClassType:
+            return type.as<Scope>().find(member) != nullptr;
+        case SymbolKind::CovergroupType:
+            return type.as<CovergroupType>().getBody().find(member) != nullptr;
+        default:
+            return symbol.getParentScope()->getCompilation().getSystemMethod(type.kind, member) !=
+                   nullptr;
+    }
+}
+
 // Returns true if the lookup was ok, or if it failed in a way that allows us to continue
 // looking up in other ways. Returns false if the entire lookup has failed and should be
 // aborted.
@@ -581,6 +608,14 @@ bool lookupDownward(std::span<const NamePlusLoc> nameParts, NameComponents name,
                     if (comp.isAnyTopConfigured() && context.scope->isUninstantiated() &&
                         comp.canOtherLibraryHaveMember(scope, name.text)) {
                         return false;
+                    }
+
+                    // In a module that is in no design the path may still lead somewhere, so
+                    // that keeps the error that says so.
+                    if (!context.scope->isUninstantiated() && returnsMember(prevSym, name.text)) {
+                        result.addDiag(*context.scope, diag::ChainedMethodParens, it->dotLocation)
+                            << name.range;
+                        return true;
                     }
 
                     auto& diag = result.addDiag(*context.scope,
