@@ -480,6 +480,7 @@ SyntaxKind SyntaxFacts::getModuleHeaderKind(TokenKind kind) {
     switch (kind) {
         case TokenKind::ModuleKeyword: return SyntaxKind::ModuleHeader;
         case TokenKind::MacromoduleKeyword: return SyntaxKind::ModuleHeader;
+        case TokenKind::ConnectModuleKeyword: return SyntaxKind::ModuleHeader;
         case TokenKind::ProgramKeyword: return SyntaxKind::ProgramHeader;
         case TokenKind::InterfaceKeyword: return SyntaxKind::InterfaceHeader;
         case TokenKind::PackageKeyword: return SyntaxKind::PackageHeader;
@@ -491,6 +492,7 @@ SyntaxKind SyntaxFacts::getModuleDeclarationKind(TokenKind kind) {
     switch (kind) {
         case TokenKind::ModuleKeyword: return SyntaxKind::ModuleDeclaration;
         case TokenKind::MacromoduleKeyword: return SyntaxKind::ModuleDeclaration;
+        case TokenKind::ConnectModuleKeyword: return SyntaxKind::ModuleDeclaration;
         case TokenKind::ProgramKeyword: return SyntaxKind::ProgramDeclaration;
         case TokenKind::InterfaceKeyword: return SyntaxKind::InterfaceDeclaration;
         case TokenKind::PackageKeyword: return SyntaxKind::PackageDeclaration;
@@ -502,6 +504,7 @@ parsing::TokenKind SyntaxFacts::getModuleEndKind(TokenKind kind) {
     switch (kind) {
         case TokenKind::ModuleKeyword: return TokenKind::EndModuleKeyword;
         case TokenKind::MacromoduleKeyword: return TokenKind::EndModuleKeyword;
+        case TokenKind::ConnectModuleKeyword: return TokenKind::EndModuleKeyword;
         case TokenKind::ProgramKeyword: return TokenKind::EndProgramKeyword;
         case TokenKind::InterfaceKeyword: return TokenKind::EndInterfaceKeyword;
         case TokenKind::PackageKeyword: return TokenKind::EndPackageKeyword;
@@ -538,6 +541,7 @@ parsing::TokenKind SyntaxFacts::getSkipToKind(TokenKind kind) {
         case TokenKind::InterfaceKeyword: return TokenKind::EndInterfaceKeyword;
         case TokenKind::ModuleKeyword: return TokenKind::EndModuleKeyword;
         case TokenKind::MacromoduleKeyword: return TokenKind::EndModuleKeyword;
+        case TokenKind::ConnectModuleKeyword: return TokenKind::EndModuleKeyword;
         case TokenKind::PackageKeyword: return TokenKind::EndPackageKeyword;
         case TokenKind::PrimitiveKeyword: return TokenKind::EndPrimitiveKeyword;
         case TokenKind::ProgramKeyword: return TokenKind::EndProgramKeyword;
@@ -1394,6 +1398,7 @@ bool SyntaxFacts::isAllowedInCompilationUnit(SyntaxKind kind) {
         // SVMake VAMS P0.1: Verilog-AMS description items.
         case SyntaxKind::NatureDeclaration:
         case SyntaxKind::DisciplineDeclaration:
+        case SyntaxKind::ConnectRulesDeclaration:
             return true;
         default:
             return isAllowedInPackage(kind);

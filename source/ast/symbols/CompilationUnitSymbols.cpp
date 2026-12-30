@@ -552,6 +552,7 @@ DefinitionSymbol::DefinitionSymbol(const Scope& scope, LookupLocation lookupLoca
     setAttributes(scope, syntax.attributes);
 
     definitionKind = SemanticFacts::getDefinitionKind(syntax.kind);
+    isConnectModule = syntax.header->moduleKeyword.kind == TokenKind::ConnectModuleKeyword;
     defaultLifetime = SemanticFacts::getVariableLifetime(syntax.header->lifetime)
                           .value_or(VariableLifetime::Static);
 

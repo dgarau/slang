@@ -327,6 +327,9 @@ void Scope::addMembers(const SyntaxNode& syntax) {
         case SyntaxKind::DisciplineDeclaration:
             compilation.addDiscipline(syntax.as<DisciplineDeclarationSyntax>(), *this);
             break;
+        case SyntaxKind::ConnectRulesDeclaration:
+            compilation.addConnectRules(syntax.as<ConnectRulesDeclarationSyntax>(), *this);
+            break;
         case SyntaxKind::GroundDeclaration:
             addDeferredMembers(syntax);
             needsPrepass = true;

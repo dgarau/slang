@@ -2453,6 +2453,36 @@ token semi
 list<SyntaxNode> items
 token end
 
+ConnectPort
+token direction
+token discipline
+
+// VAMS-2023 7.7.1
+ConnectInsertion
+token keyword
+token module
+token mode
+ParameterValueAssignment? parameters
+ConnectPort? first
+token comma
+ConnectPort? second
+token semi
+
+// VAMS-2023 7.7.2. The disciplines are separated by commas or by nothing (7.7.2 writes both).
+ConnectResolution
+token keyword
+tokenlist disciplines
+token resolveTo
+token target
+token semi
+
+ConnectRulesDeclaration base=Member
+token keyword
+token name
+token semi
+list<SyntaxNode> items
+token end
+
 GroundDeclaration base=Member
 token keyword
 token discipline

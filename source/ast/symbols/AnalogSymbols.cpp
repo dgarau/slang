@@ -23,6 +23,7 @@
 #include "slang/ast/symbols/SubroutineSymbols.h"
 #include "slang/ast/symbols/VariableSymbols.h"
 #include "slang/ast/types/Type.h"
+#include "slang/diagnostics/DeclarationsDiags.h"
 #include "slang/diagnostics/LookupDiags.h"
 #include "slang/diagnostics/VamsDiags.h"
 #include "slang/syntax/AllSyntax.h"
@@ -477,6 +478,225 @@ void NatureSymbol::serializeTo(ASTSerializer& serializer) const {
         serializer.writeLink("ddtNature", *d);
     if (auto i = getIdtNature(); i && i != this)
         serializer.writeLink("idtNature", *i);
+}
+
+// ----- ConnectRulesSymbol -----
+
+bool ConnectRulesSymbol::checkParameters(const Scope& scope, const DefinitionSymbol& module,
+                                         const ParameterValueAssignmentSyntax& syntax) const {
+    // The parameters that an instance can set.
+    SmallVector<std::string_view> settable;
+    for (auto& param : module.parameters) {
+        if (!param.isLocalParam)
+            settable.push_back(param.name);
+    }
+
+    bool good = true;
+    auto checkValue = [&](const ExpressionSyntax& expr) {
+        ASTContext context(scope, LookupLocation::max);
+        auto& value = Expression::bind(expr, context);
+        if (value.bad())
+            good = false;
+        else if (!context.tryEval(value)) {
+            scope.addDiag(diag::ConnectParameterNotConstant, expr.sourceRange());
+            good = false;
+        }
+    };
+
+    size_t ordered = 0;
+    SmallSet<std::string_view, 4> seen;
+    for (auto param : syntax.parameters) {
+        if (param->kind == SyntaxKind::OrderedParamAssignment) {
+            if (!seen.empty()) {
+                scope.addDiag(diag::MixingOrderedAndNamedParams, param->sourceRange());
+                return false;
+            }
+            ordered++;
+            checkValue(*param->as<OrderedParamAssignmentSyntax>().expr);
+            continue;
+        }
+
+        if (ordered) {
+            scope.addDiag(diag::MixingOrderedAndNamedParams, param->sourceRange());
+            return false;
+        }
+
+        auto& named = param->as<NamedParamAssignmentSyntax>();
+        auto paramName = named.name.valueText();
+        if (paramName.empty())
+            return false;
+
+        // 3.4.7: an alias stands for its parameter.
+        auto target = paramName;
+        for (auto& alias : module.parameterAliases) {
+            if (alias.name == paramName)
+                target = alias.target;
+        }
+
+        if (std::ranges::find(settable, target) == settable.end()) {
+            scope.addDiag(diag::ConnectUnknownParameter, named.name.range())
+                << module.name << paramName;
+            good = false;
+        }
+        else if (!seen.insert(target).second) {
+            scope.addDiag(diag::DuplicateParamAssignment, named.name.range()) << paramName;
+            good = false;
+        }
+        if (named.expr)
+            checkValue(*named.expr);
+    }
+
+    if (ordered > settable.size()) {
+        scope.addDiag(diag::TooManyParamAssignments, syntax.sourceRange())
+            << module.name << ordered << settable.size();
+        good = false;
+    }
+    return good;
+}
+
+void ConnectRulesSymbol::resolve() const {
+    if (resolved)
+        return;
+    resolved = true;
+
+    auto scope = getParentScope();
+    auto syntax = getSyntax();
+    SLANG_ASSERT(scope && syntax);
+    auto& comp = scope->getCompilation();
+
+    // Null with a diagnostic if there is no such discipline.
+    auto findDiscipline = [&](Token token) -> const DisciplineSymbol* {
+        auto disciplineName = token.valueText();
+        if (disciplineName.empty())
+            return nullptr;
+        auto result = comp.getDiscipline(disciplineName);
+        if (!result)
+            scope->addDiag(diag::UnknownDiscipline, token.range()) << disciplineName;
+        return result;
+    };
+
+    auto addInsertion = [&](const ConnectInsertionSyntax& item) -> std::optional<Insertion> {
+        Insertion result;
+        result.syntax = &item;
+        result.isSplit = item.mode.kind == TokenKind::SplitKeyword;
+
+        auto moduleName = item.module.valueText();
+        if (moduleName.empty())
+            return std::nullopt;
+
+        bool good = true;
+        auto def = comp.tryGetDefinition(moduleName, *scope).definition;
+        if (!def) {
+            scope->addDiag(diag::ConnectUnknownModule, item.module.range()) << moduleName;
+            good = false;
+        }
+        else if (def->kind != SymbolKind::Definition ||
+                 !def->as<DefinitionSymbol>().isConnectModule) {
+            auto& diag = scope->addDiag(diag::ConnectNotConnectModule, item.module.range());
+            diag << moduleName;
+            diag.addNote(diag::NoteDeclarationHere, def->location);
+            good = false;
+        }
+        else {
+            result.module = &def->as<DefinitionSymbol>();
+            if (item.parameters)
+                good = checkParameters(*scope, *result.module, *item.parameters);
+        }
+
+        if (item.first && item.second) {
+            const ConnectPortSyntax* ports[] = {item.first, item.second};
+            for (int i = 0; i < 2; i++) {
+                result.disciplines[i] = findDiscipline(ports[i]->discipline);
+                good &= result.disciplines[i] != nullptr;
+                if (ports[i]->direction)
+                    result.directions[i] = SemanticFacts::getDirection(ports[i]->direction.kind);
+            }
+
+            // 7.8: one shall be discrete and the other continuous.
+            if (result.disciplines[0] && result.disciplines[1] &&
+                result.disciplines[0]->isContinuous() == result.disciplines[1]->isContinuous()) {
+                scope->addDiag(diag::ConnectTwoDisciplines,
+                               SourceRange(item.first->sourceRange().start(),
+                                           item.second->sourceRange().end()));
+                good = false;
+            }
+
+            using enum ArgumentDirection;
+            auto a = result.directions[0], b = result.directions[1];
+            if (!((!a && !b) || (a == In && b == Out) || (a == Out && b == In) ||
+                  (a == InOut && b == InOut))) {
+                scope->addDiag(diag::ConnectDirections,
+                               SourceRange(item.first->sourceRange().start(),
+                                           item.second->sourceRange().end()));
+                good = false;
+            }
+        }
+        return good ? std::optional(result) : std::nullopt;
+    };
+
+    auto addResolution = [&](const ConnectResolutionSyntax& item) -> std::optional<Resolution> {
+        Resolution result;
+        result.syntax = &item;
+
+        bool good = true;
+        SmallVector<const DisciplineSymbol*> list;
+        for (auto token : item.disciplines) {
+            if (token.kind == TokenKind::Identifier) {
+                list.push_back(findDiscipline(token));
+                good &= list.back() != nullptr;
+            }
+        }
+        result.disciplines = list.copy(comp);
+
+        if (item.target.kind == TokenKind::Identifier) {
+            result.target = findDiscipline(item.target);
+            good &= result.target != nullptr;
+        }
+        return good ? std::optional(result) : std::nullopt;
+    };
+
+    SmallVector<Insertion> insertionList;
+    SmallVector<Resolution> resolutionList;
+    for (auto item : syntax->as<ConnectRulesDeclarationSyntax>().items) {
+        if (item->kind == SyntaxKind::ConnectInsertion) {
+            if (auto insertion = addInsertion(item->as<ConnectInsertionSyntax>()))
+                insertionList.push_back(*insertion);
+        }
+        else if (auto resolution = addResolution(item->as<ConnectResolutionSyntax>())) {
+            resolutionList.push_back(*resolution);
+        }
+    }
+    insertions = insertionList.copy(comp);
+    resolutions = resolutionList.copy(comp);
+}
+
+std::span<const ConnectRulesSymbol::Insertion> ConnectRulesSymbol::getInsertions() const {
+    resolve();
+    return insertions;
+}
+
+std::span<const ConnectRulesSymbol::Resolution> ConnectRulesSymbol::getResolutions() const {
+    resolve();
+    return resolutions;
+}
+
+void ConnectRulesSymbol::serializeTo(ASTSerializer& serializer) const {
+    serializer.startArray("insertions");
+    for (auto& insertion : getInsertions()) {
+        serializer.startObject();
+        serializer.write("module", insertion.module->name);
+        serializer.write("mode", insertion.isSplit ? "split"sv : "merged"sv);
+        serializer.endObject();
+    }
+    serializer.endArray();
+
+    serializer.startArray("resolutions");
+    for (auto& resolution : getResolutions()) {
+        serializer.startObject();
+        serializer.write("target", resolution.target ? resolution.target->name : "exclude"sv);
+        serializer.endObject();
+    }
+    serializer.endArray();
 }
 
 // ----- DisciplineSymbol -----

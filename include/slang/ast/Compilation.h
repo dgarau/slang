@@ -37,6 +37,7 @@ class DisciplineSymbol;
 struct DisciplineUse;
 class Expression;
 class NatureSymbol;
+class ConnectRulesSymbol;
 class GenericClassDefSymbol;
 class InstanceSymbol;
 class InterfacePortSymbol;
@@ -654,6 +655,10 @@ public:
     std::span<const NatureSymbol* const> getNatures() const { return natureList; }
     std::span<const DisciplineSymbol* const> getDisciplines() const { return disciplineList; }
 
+    /// SVMake VAMS FRONT-2: the connect rules of the design (VAMS-2023 7.7), kept the same way,
+    /// in the order of the source text.
+    std::span<const ConnectRulesSymbol* const> getConnectRules() const { return connectRuleList; }
+
     /// SVMake VAMS FRONT-2: the discipline of a net, or of a variable that has one from a
     /// declaration such as `reg q; ddiscrete q;`. Null when there is none.
     const DisciplineSymbol* getDisciplineOf(const ValueSymbol& symbol) const;
@@ -699,6 +704,7 @@ public:
     /// SVMake VAMS P0.1: registers a nature or discipline declared in @a unit.
     void addNature(const syntax::NatureDeclarationSyntax& syntax, const Scope& unit);
     void addDiscipline(const syntax::DisciplineDeclarationSyntax& syntax, const Scope& unit);
+    void addConnectRules(const syntax::ConnectRulesDeclarationSyntax& syntax, const Scope& unit);
 
     /// Gets the built-in 'std' package.
     const PackageSymbol& getStdPackage() const { return *stdPkg; }
@@ -1446,6 +1452,8 @@ private:
     flat_hash_map<std::string_view, const DisciplineSymbol*> disciplineMap;
     std::vector<const NatureSymbol*> natureList;
     std::vector<const DisciplineSymbol*> disciplineList;
+    flat_hash_map<std::string_view, const ConnectRulesSymbol*> connectRuleMap;
+    std::vector<const ConnectRulesSymbol*> connectRuleList;
 
     // SVMake VAMS FRONT-2: disciplines of variables, and the uses of disciplines to check.
     flat_hash_map<const ValueSymbol*, const DisciplineSymbol*> variableDisciplines;

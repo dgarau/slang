@@ -590,7 +590,7 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
                 if (!def.syntaxTree || !def.syntaxTree->isLibraryUnit) {
                     if (def.definitionKind == DefinitionKind::Module ||
                         def.definitionKind == DefinitionKind::Program) {
-                        if (isValidTop(def)) {
+                        if (!def.isConnectModule && isValidTop(def)) {
                             // This definition can be automatically instantiated. Break out
                             // of the inner loop since there may be duplicate definitions
                             // with the same name; we only want to instantiate one of them.
@@ -608,6 +608,15 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
     else {
         SmallMap<std::string_view, size_t, 4> topNameMap;
         auto tryAddTop = [&](DefinitionLookupResult result, SourceRange sourceRange) {
+            // SVMake VAMS FRONT-2: a connect module is no top, not even one of a config.
+            if (auto top = result.definition->as_if<DefinitionSymbol>();
+                top && top->isConnectModule) {
+                root->addDiag(diag::InvalidTopModule, sourceRange.start() ? sourceRange
+                                                                         : SourceRange::NoLocation)
+                    << top->name;
+                return;
+            }
+
             // Make sure this definition's name doesn't collide with a top
             // module we already previously selected.
             auto def = result.definition;
@@ -1903,6 +1912,11 @@ void Compilation::addDiscipline(const DisciplineDeclarationSyntax& syntax, const
                                          "discipline"sv);
 }
 
+void Compilation::addConnectRules(const ConnectRulesDeclarationSyntax& syntax, const Scope& unit) {
+    addVamsDeclaration<ConnectRulesSymbol>(*this, syntax, unit, connectRuleMap, connectRuleList,
+                                           "connectrules"sv);
+}
+
 const NatureSymbol* Compilation::getNature(std::string_view name) const {
     auto it = natureMap.find(name);
     return it == natureMap.end() ? nullptr : it->second;
@@ -2873,6 +2887,8 @@ void Compilation::elaborate() {
         nature->check();
     for (auto discipline : std::vector<const DisciplineSymbol*>(disciplineList))
         discipline->check();
+    for (auto rules : std::vector<const ConnectRulesSymbol*>(connectRuleList))
+        rules->check();
 
     // VAMS-2023 3.13.1: natures and disciplines are defined at the same level of scope as
     // modules. The LRM states no rule for a clash, so it is a warning (decision CR-L7).

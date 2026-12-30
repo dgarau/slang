@@ -124,6 +124,7 @@ enum class RandMode;
     x(ConfigBlock) \
     x(Nature) \
     x(Discipline) \
+    x(ConnectRules) \
     x(Branch) \
     x(AnalogBlock) \
     x(ParameterAlias)

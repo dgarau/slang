@@ -141,6 +141,127 @@ DisciplineDeclarationSyntax& Parser::parseDisciplineDeclaration(AttrList attribu
                                          {alloc, items}, end);
 }
 
+// connect_insertion ::= connect connectmodule_identifier [ merged | split ]
+//                       [ parameter_value_assignment ] [ connect_port_overrides ] ;
+// connect_resolution ::= connect discipline { , discipline } resolveto discipline_or_exclude ;
+//
+// The text of VAMS-2023 7.4.1, 7.7.2 and 7.8.1 leaves the commas out, so they are optional here.
+SyntaxNode& Parser::parseConnectRule() {
+    auto isResolution = [&] {
+        for (uint32_t i = 1;; i++) {
+            switch (peek(i).kind) {
+                case TokenKind::ResolveToKeyword:
+                    return true;
+                case TokenKind::Semicolon:
+                case TokenKind::ConnectKeyword:
+                case TokenKind::EndConnectRulesKeyword:
+                case TokenKind::EndModuleKeyword:
+                case TokenKind::EndOfFile:
+                    return false;
+                default:
+                    break;
+            }
+        }
+    }();
+
+    auto keyword = consume();
+    if (isResolution) {
+        SmallVector<Token> disciplines;
+        disciplines.push_back(expect(TokenKind::Identifier));
+        while (true) {
+            if (peek(TokenKind::Comma)) {
+                disciplines.push_back(consume());
+                disciplines.push_back(expect(TokenKind::Identifier));
+            }
+            else if (peek(TokenKind::Identifier)) {
+                disciplines.push_back(consume());
+            }
+            else {
+                break;
+            }
+        }
+
+        auto resolveTo = expect(TokenKind::ResolveToKeyword);
+        auto target = peek(TokenKind::ExcludeKeyword) ? consume() : expect(TokenKind::Identifier);
+        auto semi = expect(TokenKind::Semicolon);
+        return factory.connectResolution(keyword, {alloc, disciplines}, resolveTo, target, semi);
+    }
+
+    auto module = expect(TokenKind::Identifier);
+    Token mode;
+    if (peek(TokenKind::MergedKeyword) || peek(TokenKind::SplitKeyword))
+        mode = consume();
+    auto parameters = parseParameterValueAssignment();
+
+    auto isPort = [&] {
+        switch (peek().kind) {
+            case TokenKind::InputKeyword:
+            case TokenKind::OutputKeyword:
+            case TokenKind::InOutKeyword:
+            case TokenKind::Identifier:
+                return true;
+            default:
+                return false;
+        }
+    };
+    auto parsePort = [&]() -> ConnectPortSyntax& {
+        Token direction;
+        if (!peek(TokenKind::Identifier) && isPort())
+            direction = consume();
+        return factory.connectPort(direction, expect(TokenKind::Identifier));
+    };
+
+    ConnectPortSyntax* first = nullptr;
+    ConnectPortSyntax* second = nullptr;
+    Token comma;
+    if (isPort()) {
+        first = &parsePort();
+        if (peek(TokenKind::Comma))
+            comma = consume();
+        second = &parsePort();
+    }
+
+    auto semi = expect(TokenKind::Semicolon);
+    return factory.connectInsertion(keyword, module, mode, parameters, first, comma, second, semi);
+}
+
+// connectrules_declaration ::= connectrules connectrules_identifier ;
+//                              { connectrules_item } endconnectrules
+ConnectRulesDeclarationSyntax& Parser::parseConnectRulesDeclaration(AttrList attributes) {
+    sawVamsSyntax = true;
+    auto keyword = consume();
+    auto name = expect(TokenKind::Identifier);
+    auto semi = expect(TokenKind::Semicolon);
+
+    // A block without an end stops at the next description.
+    auto isEnd = [&] {
+        switch (peek().kind) {
+            case TokenKind::EndConnectRulesKeyword:
+            case TokenKind::ModuleKeyword:
+            case TokenKind::MacromoduleKeyword:
+            case TokenKind::ConnectModuleKeyword:
+            case TokenKind::ConnectRulesKeyword:
+            case TokenKind::NatureKeyword:
+            case TokenKind::DisciplineKeyword:
+            case TokenKind::EndOfFile:
+                return true;
+            default:
+                return false;
+        }
+    };
+
+    SmallVector<SyntaxNode*> items;
+    while (!isEnd()) {
+        if (peek(TokenKind::ConnectKeyword))
+            items.push_back(&parseConnectRule());
+        else
+            skipToken(diag::ExpectedConnectRule);
+    }
+
+    auto end = expect(TokenKind::EndConnectRulesKeyword);
+    return factory.connectRulesDeclaration(attributes, keyword, name, semi, {alloc, items}, end);
+}
+
 // ground [ discipline_identifier ] [ range ] list_of_net_identifiers ;
 GroundDeclarationSyntax& Parser::parseGroundDeclaration(AttrList attributes) {
     auto keyword = consume();

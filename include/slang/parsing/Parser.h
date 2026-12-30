@@ -423,6 +423,8 @@ private:
     syntax::NatureDeclarationSyntax& parseNatureDeclaration(AttrList attributes);
     syntax::NatureAttributeSyntax* parseNatureAttribute();
     syntax::DisciplineDeclarationSyntax& parseDisciplineDeclaration(AttrList attributes);
+    syntax::ConnectRulesDeclarationSyntax& parseConnectRulesDeclaration(AttrList attributes);
+    syntax::SyntaxNode& parseConnectRule();
     syntax::GroundDeclarationSyntax& parseGroundDeclaration(AttrList attributes);
     syntax::BranchDeclarationSyntax& parseBranchDeclaration(AttrList attributes);
     syntax::ExpressionSyntax& parseBranchTerminal();

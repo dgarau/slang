@@ -292,6 +292,7 @@ decltype(auto) Symbol::visit(TVisitor&& visitor, Args&&... args) const {
         // SVMake VAMS P0.1
         SYMBOL(Nature);
         SYMBOL(Discipline);
+        SYMBOL(ConnectRules);
         SYMBOL(Branch);
         SYMBOL(AnalogBlock);
         SYMBOL(ParameterAlias);

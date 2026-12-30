@@ -9,6 +9,7 @@
 
 #include <optional>
 
+#include "slang/ast/SemanticFacts.h"
 #include "slang/ast/Symbol.h"
 #include "slang/syntax/SyntaxFwd.h"
 #include "slang/util/Hash.h"
@@ -18,6 +19,7 @@ namespace slang::ast {
 
 class ASTContext;
 class ASTSerializer;
+class DefinitionSymbol;
 class Expression;
 class HierarchicalReference;
 class InstanceBodySymbol;
@@ -177,6 +179,57 @@ private:
     mutable const NatureSymbol* potential = nullptr;
     mutable const NatureSymbol* flow = nullptr;
     mutable Domain domain = Domain::Unspecified;
+};
+
+/// SVMake VAMS FRONT-2: a block of connect rules (VAMS-2023 7.7), of which the statements are
+/// resolved. Whether the disciplines fit the ports of the module is left to its insertion.
+class SLANG_EXPORT ConnectRulesSymbol final : public Symbol {
+public:
+    /// `connect module ...;` (7.7.1).
+    struct Insertion {
+        const syntax::ConnectInsertionSyntax* syntax = nullptr;
+        const DefinitionSymbol* module = nullptr;
+
+        /// The mode is `split`, not `merged` (7.7.4).
+        bool isSplit = false;
+
+        /// The disciplines and directions that replace the ones of the module's ports: null and
+        /// nullopt where the statement has none.
+        const DisciplineSymbol* disciplines[2] = {};
+        std::optional<ArgumentDirection> directions[2];
+    };
+
+    /// `connect a, b resolveto c;` (7.7.2).
+    struct Resolution {
+        const syntax::ConnectResolutionSyntax* syntax = nullptr;
+        std::span<const DisciplineSymbol* const> disciplines;
+
+        /// Null for `resolveto exclude`.
+        const DisciplineSymbol* target = nullptr;
+    };
+
+    ConnectRulesSymbol(std::string_view name, SourceLocation loc) :
+        Symbol(SymbolKind::ConnectRules, name, loc) {}
+
+    /// The statements without an error, in the order of the source text.
+    std::span<const Insertion> getInsertions() const;
+    std::span<const Resolution> getResolutions() const;
+
+    /// Resolves everything and issues this block's diagnostics.
+    void check() const { resolve(); }
+
+    void serializeTo(ASTSerializer& serializer) const;
+
+    static bool isKind(SymbolKind kind) { return kind == SymbolKind::ConnectRules; }
+
+private:
+    void resolve() const;
+    bool checkParameters(const Scope& scope, const DefinitionSymbol& module,
+                         const syntax::ParameterValueAssignmentSyntax& syntax) const;
+
+    mutable bool resolved = false;
+    mutable std::span<const Insertion> insertions;
+    mutable std::span<const Resolution> resolutions;
 };
 
 /// One terminal of a branch or of a branch access function: a net with a continuous

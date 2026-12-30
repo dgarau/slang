@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: MIT
 //------------------------------------------------------------------------------
 #include "slang/diagnostics/ParserDiags.h"
+#include "slang/diagnostics/VamsDiags.h"
 #include "slang/parsing/LexerFacts.h"
 #include "slang/parsing/Parser.h"
 #include "slang/parsing/Preprocessor.h"
@@ -64,6 +65,13 @@ MemberSyntax& Parser::parseModule(AttrList attributes, SyntaxKind parentKind,
 
     auto& header = parseModuleHeader();
     auto endKind = getModuleEndKind(header.moduleKeyword.kind);
+
+    // SVMake VAMS FRONT-2: a connect module (VAMS-2023 7.5) stands at the level of the modules.
+    if (header.moduleKeyword.kind == TokenKind::ConnectModuleKeyword) {
+        sawVamsSyntax = true;
+        if (parentKind != SyntaxKind::CompilationUnit)
+            addDiag(diag::ConnectModuleNested, header.moduleKeyword.range());
+    }
 
     // If the parent isn't a compilation unit, that means we're a nested definition.
     // Record our name in the decl stack so that child instantiations know they're
@@ -224,6 +232,7 @@ MemberSyntax* Parser::parseMemberImpl(AttrList attributes, SyntaxKind parentKind
             return &parseTimeUnitsDeclaration(attributes);
         case TokenKind::ModuleKeyword:
         case TokenKind::MacromoduleKeyword:
+        case TokenKind::ConnectModuleKeyword: // only lexed in VAMS source
         case TokenKind::ProgramKeyword:
         case TokenKind::PackageKeyword:
             // modules, interfaces, and programs share the same syntax
@@ -347,6 +356,8 @@ MemberSyntax* Parser::parseMemberImpl(AttrList attributes, SyntaxKind parentKind
             return &parseNatureDeclaration(attributes);
         case TokenKind::DisciplineKeyword:
             return &parseDisciplineDeclaration(attributes);
+        case TokenKind::ConnectRulesKeyword:
+            return &parseConnectRulesDeclaration(attributes);
         case TokenKind::GroundKeyword:
             return &parseGroundDeclaration(attributes);
         case TokenKind::BranchKeyword:

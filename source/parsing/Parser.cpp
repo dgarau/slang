@@ -1226,6 +1226,7 @@ bool Parser::isMember() {
         case TokenKind::TimePrecisionKeyword:
         case TokenKind::ModuleKeyword:
         case TokenKind::MacromoduleKeyword:
+        case TokenKind::ConnectModuleKeyword:
         case TokenKind::ProgramKeyword:
         case TokenKind::PackageKeyword:
         case TokenKind::InterfaceKeyword:

@@ -2583,6 +2583,187 @@ using Codes = std::vector<DiagCode>;
 
 } // namespace
 
+namespace {
+
+const std::string ConnectModules = R"(
+connectmodule l2e(c, e); parameter real vh = 1.0; parameter real vl = 0.0; localparam k = 1; aliasparam top = vh;
+    input c; output e; ddiscrete c; electrical e;
+    analog V(e) <+ transition(c ? vh : vl);
+endmodule
+connectmodule e2l(e, c);
+    input e; output c; electrical e; ddiscrete c; reg c;
+    always @(cross(V(e) - 0.5, 1)) c = 1;
+endmodule
+)";
+
+} // namespace
+
+TEST_CASE("VAMS FRONT-2: connect modules (7.5)") {
+    auto design = [](const std::string& text, CompilationOptions options = {}) {
+        options.flags &= ~CompilationFlags::AllowTopLevelIfacePorts;
+        Compilation compilation(options);
+        compilation.addSyntaxTree(vamsTree(Annex + text));
+        std::vector<std::string> tops;
+        for (auto top : compilation.getRoot().topInstances)
+            tops.emplace_back(top->name);
+        return std::pair(tops, codes(compilation));
+    };
+    using Names = std::vector<std::string>;
+
+    // Never a top, but checked as another unused module is.
+    CHECK(design(ConnectModules + "module top; endmodule\n") == std::pair(Names{"top"}, Codes{}));
+    CHECK(front2(ConnectModules + "module top; endmodule\n").empty());
+    CHECK(design(ConnectModules) == std::pair(Names{}, Codes{diag::NoTopModules}));
+    CHECK(front2("connectmodule c(a); input a; analog x = 1; endmodule\nmodule top; endmodule\n") ==
+          Codes{diag::UndeclaredIdentifier});
+
+    CompilationOptions options;
+    options.topModules.emplace("l2e");
+    CHECK(design(ConnectModules + "module top; endmodule\n", options) ==
+          std::pair(Names{}, Codes{diag::InvalidTopModule, diag::NoTopModules}));
+    options.flags |= CompilationFlags::AllowInvalidTop;
+    CHECK(design(ConnectModules + "module top; endmodule\n", options) ==
+          std::pair(Names{}, Codes{diag::InvalidTopModule, diag::NoTopModules}));
+    options.topModules = {"cfg"};
+    CHECK(design(ConnectModules + "config cfg; design l2e; endconfig\n", options) ==
+          std::pair(Names{}, Codes{diag::InvalidTopModule, diag::NoTopModules}));
+
+    // One can be instantiated by hand.
+    CHECK(design(ConnectModules +
+                 "module top; electrical e; reg c; l2e #(.vh(3)) u(c, e); endmodule\n") ==
+          std::pair(Names{"top"}, Codes{}));
+
+    // Only at the level of the modules.
+    CHECK(front2("module top; connectmodule c(a); input a; endmodule\nendmodule\n") ==
+          Codes{diag::ConnectModuleNested});
+    CHECK(front2("module top; if (1) begin : g connectmodule c(a); input a; endmodule end "
+                 "endmodule\n") == Codes{diag::NotAllowedInGenerate, diag::ConnectModuleNested});
+
+    // No keyword in SystemVerilog.
+    auto sv = SyntaxTree::fromText("module connectmodule; int connectrules, connect, merged, split,"
+                                   " resolveto; endmodule\n");
+    CHECK(sv->diagnostics().empty());
+
+    // The design does not name its connect modules, so none is reported as unused.
+    Compilation compilation;
+    compilation.addSyntaxTree(vamsTree(Annex + ConnectModules + "module top; endmodule\n"));
+    CHECK(codes(compilation).empty());
+    compilation.freeze();
+    analysis::AnalysisOptions analysisOptions;
+    analysisOptions.flags = analysis::AnalysisFlags::CheckUnused;
+    analysis::AnalysisManager manager(analysisOptions);
+    manager.analyze(compilation);
+    for (auto& d : manager.getDiagnostics())
+        CHECK(d.code != diag::UnusedDefinition);
+}
+
+TEST_CASE("VAMS FRONT-2: connect rules (7.7)") {
+    auto rules = [](const std::string& text) {
+        return front2(ConnectModules + "module plain; endmodule\nconnectrules cr; " + text +
+                      " endconnectrules\n");
+    };
+
+    Compilation compilation;
+    compilation.addSyntaxTree(vamsTree(Annex + R"(
+connectrules cr;
+    connect l2e;
+    connect e2l split;
+    connect l2e merged #(.vh(3.3), .vl(0.1));
+    connect l2e ddiscrete, electrical;
+    connect e2l split input electrical, output ddiscrete;
+    connect l2e output electrical, input \logic ;
+    connect l2e #(2.5) inout ddiscrete, inout electrical;
+    connect ddiscrete, \logic resolveto ddiscrete;
+    connect ddiscrete \logic resolveto exclude;
+    connect l2e input ddiscrete output electrical;
+endconnectrules
+)"s + ConnectModules + "module top; endmodule\n"));
+    CHECK(codes(compilation).empty());
+    REQUIRE(compilation.getConnectRules().size() == 1);
+    auto& cr = *compilation.getConnectRules()[0];
+    CHECK(cr.name == "cr");
+
+    auto insertions = cr.getInsertions();
+    REQUIRE(insertions.size() == 8);
+    auto ddiscrete = compilation.getDiscipline("ddiscrete");
+    auto logic = compilation.getDiscipline("logic");
+    auto electrical = compilation.getDiscipline("electrical");
+    auto check = [&](size_t i, std::string_view module, bool isSplit, const DisciplineSymbol* a,
+                     const DisciplineSymbol* b, std::optional<ArgumentDirection> da,
+                     std::optional<ArgumentDirection> db) {
+        INFO(i);
+        CHECK(insertions[i].module->name == module);
+        CHECK(insertions[i].isSplit == isSplit);
+        CHECK(insertions[i].disciplines[0] == a);
+        CHECK(insertions[i].disciplines[1] == b);
+        CHECK(insertions[i].directions[0] == da);
+        CHECK(insertions[i].directions[1] == db);
+    };
+    using enum ArgumentDirection;
+    check(0, "l2e", false, nullptr, nullptr, {}, {});
+    check(1, "e2l", true, nullptr, nullptr, {}, {});
+    check(2, "l2e", false, nullptr, nullptr, {}, {});
+    check(3, "l2e", false, ddiscrete, electrical, {}, {});
+    check(4, "e2l", true, electrical, ddiscrete, In, Out);
+    check(5, "l2e", false, electrical, logic, Out, In);
+    check(6, "l2e", false, ddiscrete, electrical, InOut, InOut);
+    check(7, "l2e", false, ddiscrete, electrical, In, Out);
+
+    auto resolutions = cr.getResolutions();
+    REQUIRE(resolutions.size() == 2);
+    for (auto& r : resolutions)
+        CHECK(std::ranges::equal(r.disciplines, std::array{ddiscrete, logic}));
+    CHECK(resolutions[0].target == ddiscrete);
+    CHECK(resolutions[1].target == nullptr);
+
+    CHECK(rules("connect l2e #(.top(2));").empty());
+    CHECK(rules("connect l2e #(.vh());").empty());
+    CHECK(rules("connect nosuch;") == Codes{diag::ConnectUnknownModule});
+    CHECK(rules("connect plain;") == Codes{diag::ConnectNotConnectModule});
+    CHECK(rules("connect l2e ddiscrete, nosuch;") == Codes{diag::UnknownDiscipline});
+    CHECK(rules("connect ddiscrete, nosuch resolveto ddiscrete;") == Codes{diag::UnknownDiscipline});
+    CHECK(rules("connect ddiscrete, \\logic resolveto nosuch;") == Codes{diag::UnknownDiscipline});
+    CHECK(rules("connect l2e #(.nosuch(1));") == Codes{diag::ConnectUnknownParameter});
+    CHECK(rules("connect l2e #(.k(1));") == Codes{diag::ConnectUnknownParameter});
+    CHECK(rules("connect l2e #(.vh(1), .vh(2));") == Codes{diag::DuplicateParamAssignment});
+    CHECK(rules("connect l2e #(.vh(1), .top(2));") == Codes{diag::DuplicateParamAssignment});
+    CHECK(rules("connect l2e #(1, 2, 3);") == Codes{diag::TooManyParamAssignments});
+    CHECK(rules("connect l2e #(1, .vl(3));") == Codes{diag::MixingOrderedAndNamedParams});
+    CHECK(rules("connect l2e #(.vh(nosuch));") == Codes{diag::UndeclaredIdentifier});
+    CHECK(rules("connect l2e #(.vh($time));") == Codes{diag::ConnectParameterNotConstant});
+    CHECK(rules("connect l2e ddiscrete, \\logic ;") == Codes{diag::ConnectTwoDisciplines});
+    CHECK(rules("connect l2e electrical, thermal;") == Codes{diag::ConnectTwoDisciplines});
+    for (std::string pair : {"input ddiscrete, input electrical", "output ddiscrete, output electrical",
+                             "inout ddiscrete, input electrical", "input ddiscrete, electrical",
+                             "ddiscrete, output electrical"}) {
+        INFO(pair);
+        CHECK(rules("connect l2e " + pair + ";") == Codes{diag::ConnectDirections});
+    }
+
+    // The same block read twice is one; another body is an error.
+    const std::string block = "connectrules cr; connect l2e; endconnectrules\n";
+    CHECK(front2(ConnectModules + "module top; endmodule\n" + block + block).empty());
+    CHECK(front2(ConnectModules + "module top; endmodule\n" + block +
+                 "connectrules cr; connect e2l; endconnectrules\n") ==
+          Codes{diag::NatureRedefinition});
+}
+
+TEST_CASE("VAMS FRONT-2: malformed connect rules are errors and end") {
+    for (std::string text :
+         {"connect ;", "connect , , ;", "connect l2e #(;", "connect", "connect l2e", "connect l2e ddiscrete;",
+          "connect l2e ddiscrete, ;", "connect l2e input;", "connect resolveto;",
+          "connect ddiscrete, resolveto ddiscrete;", "connect ddiscrete resolveto;", "nonsense;",
+          "connect l2e split merged;", "resolveto x;", "connect ddiscrete, "}) {
+        for (std::string end : {" endconnectrules\n", " module x; endmodule\n", "\n"}) {
+            INFO(text << end);
+            auto tree = vamsTree(Annex + ConnectModules + "connectrules cr; " + text + end);
+            CHECK(!tree->diagnostics().empty());
+        }
+    }
+    CHECK(!vamsTree("connectrules")->diagnostics().empty());
+    CHECK(!vamsTree("module top; connectrules cr; endconnectrules endmodule\n")->diagnostics().empty());
+}
+
 TEST_CASE("VAMS: no net of an analog discipline is undriven (VD-85)") {
     Compilation compilation;
     compilation.addSyntaxTree(vamsTree(Annex + R"(

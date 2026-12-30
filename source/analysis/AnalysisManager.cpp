@@ -109,6 +109,10 @@ void AnalysisManager::analyze(const Compilation& compilation) {
     // Report on unused definitions.
     if (hasFlag(AnalysisFlags::CheckUnused)) {
         for (auto def : compilation.getUnreferencedDefinitions()) {
+            // SVMake VAMS FRONT-2: a design does not name the connect modules it uses.
+            if (def->isConnectModule)
+                continue;
+
             if (!def->name.empty() && def->name != "_"sv && !hasUnusedAttrib(compilation, *def)) {
                 state.context.addDiag(*def, diag::UnusedDefinition) << def->getKindString();
             }

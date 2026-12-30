@@ -1398,6 +1398,10 @@ static constexpr auto IgnoredSyntaxKinds = {
     SyntaxKind::NatureParentClause,
     SyntaxKind::NatureAttribute,
     SyntaxKind::DisciplineDeclaration,
+    SyntaxKind::ConnectPort,
+    SyntaxKind::ConnectInsertion,
+    SyntaxKind::ConnectResolution,
+    SyntaxKind::ConnectRulesDeclaration,
     SyntaxKind::DisciplineNatureBinding,
     SyntaxKind::DisciplineDomainBinding,
     SyntaxKind::DisciplineAttributeOverride,
@@ -1476,7 +1480,7 @@ static constexpr auto IgnoredSymbolKinds = {SymbolKind::Unknown,     SymbolKind:
                                             // SVMake VAMS P0.1 (see IgnoredSyntaxKinds)
                                             SymbolKind::Nature,      SymbolKind::Discipline,
                                             SymbolKind::Branch,      SymbolKind::AnalogBlock,
-                                            SymbolKind::ParameterAlias};
+                                            SymbolKind::ParameterAlias, SymbolKind::ConnectRules};
 
 TEST_CASE("Visit all file") {
     // Load a file containing all the SystemVerilog constructs and visit them
