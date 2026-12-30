@@ -1072,3 +1072,39 @@ TEST_CASE("Library map file path that can't be a path") {
     std::error_code ec;
     fs::remove(mapPath, ec);
 }
+
+TEST_CASE("SVMake K-5896: a file that one library names several times is in that library") {
+    auto library = [](std::string_view map) {
+        auto guard = OS::captureOutput();
+        Driver driver;
+        driver.addStandardArgs();
+
+        auto testDir = findTestDir();
+        auto args = fmt::format("testfoo \"{0}test6.sv\" --libmap \"{0}/library/{1}\"", testDir,
+                                map);
+        CHECK(driver.parseCommandLine(args));
+        CHECK(driver.processOptions());
+        (void)driver.parseAllSources();
+
+        std::string result;
+        for (auto& error : driver.sourceLoader.getErrors()) {
+            if (contains(error, "multiple libraries"))
+                result += "tie ";
+        }
+
+        auto& sm = driver.sourceManager;
+        for (auto buf : sm.getAllBuffers()) {
+            if (contains(sm.getRawFileName(buf), "libmod.qv")) {
+                if (auto lib = sm.getLibraryFor(buf))
+                    result += lib->name;
+            }
+        }
+        return result;
+    };
+
+    CHECK(library("same_list.map") == "libone");
+    CHECK(library("same_decl.map") == "libone");
+    CHECK(library("tie_aba.map").starts_with("tie"));
+    CHECK(library("tie_baa.map").starts_with("tie"));
+    CHECK(library("tie_cleared.map") == "libtwo");
+}

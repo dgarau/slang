@@ -1,0 +1,2 @@
+library libtwo "lib*.qv";
+library libone "*.qv", "libm*.qv";
