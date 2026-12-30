@@ -110,7 +110,7 @@ void Preprocessor::pushSource(SourceBuffer buffer) {
         std::optional<KeywordVersion> bufVersion;
         auto& bufferPath = sourceManager.getFullPath(buffer.id);
         for (auto& [pattern, version] : options.keywordMapping) {
-            if (svGlobMatches(bufferPath, pattern)) {
+            if (svGlobMatchesFile(bufferPath, pattern)) {
                 bufVersion = version;
                 break;
             }

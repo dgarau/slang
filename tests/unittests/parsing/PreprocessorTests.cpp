@@ -3684,6 +3684,32 @@ endconfig
     CHECK(diagnostics[0].code == diag::ExpectedDeclarator);
 }
 
+TEST_CASE("SVMake: a keyword mapping of files does not take a folder with such a name") {
+    // `logic` is a keyword in SystemVerilog and a name in Verilog-2001.
+    auto isKeyword = [](std::string_view name, std::string_view pattern) {
+        SourceManager sourceManager;
+        BumpAllocator alloc;
+        Diagnostics diags;
+        PreprocessorOptions options;
+        options.keywordMapping.push_back({std::string(pattern), KeywordVersion::v1364_2001});
+
+        Preprocessor preprocessor(sourceManager, alloc, diags, options);
+        preprocessor.pushSource(sourceManager.assignText(name, "logic"));
+        return preprocessor.next().kind == TokenKind::Identifier;
+    };
+
+    CHECK(isKeyword("ip.va", ".../*.va"));
+    CHECK(isKeyword("lib/ip.va", ".../*.va"));
+    CHECK(!isKeyword("lib/ip.va/sub.sv", ".../*.va"));
+    CHECK(isKeyword("lib/ip.va/sub.sv", ".../*.va/"));
+    CHECK(isKeyword("lib/ip.va/sub.sv", ".../*.va/..."));
+
+    // A pattern that names a folder maps the files in it, with or without a separator.
+    CHECK(isKeyword("lib/ams/m.v", ".../ams"));
+    CHECK(isKeyword("lib/ams/m.v", ".../ams/"));
+    CHECK(isKeyword("lib/ams_ip/m.v", ".../ams_*"));
+}
+
 TEST_CASE("Comments before endifs should be elided") {
     auto& text = R"(
 module my_mod #(

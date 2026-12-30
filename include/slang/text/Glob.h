@@ -69,4 +69,11 @@ SLANG_EXPORT GlobRank svGlob(const std::filesystem::path& basePath, std::string_
 SLANG_EXPORT bool svGlobMatches(const std::filesystem::path& path,
                                 const std::filesystem::path& pattern);
 
+/// Checks whether the given path of a file matches the supplied pattern. As svGlobMatches, which
+/// lets a file name follow any pattern, except that a pattern whose last segment is a wildcard
+/// followed by an extension names files only: `*.va` does not match every file in a directory
+/// named `ip.va`. For those files the pattern is `*.va/` or `*.va/...`.
+SLANG_EXPORT bool svGlobMatchesFile(const std::filesystem::path& path,
+                                    const std::filesystem::path& pattern);
+
 } // namespace slang

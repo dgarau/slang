@@ -37,6 +37,37 @@ file = "**/waivers/y.sv"
     CHECK(contains(captured, "z.sv:3"));  // still reported
 }
 
+TEST_CASE("SVMake: a folder named without a slash covers the files in it") {
+    TempFile waiver(R"(
+[[waivers]]
+file = "**/waivers"
+)");
+
+    auto run = [](std::string option) {
+        auto guard = OS::captureOutput();
+
+        Driver driver;
+        driver.addStandardArgs();
+        auto args = fmt::format(
+            R"(testfoo "{0}waivers/y.sv" "{0}waivers/z.sv" -Weverything {1} --color-diagnostics=false)",
+            findTestDir(), option);
+
+        CHECK(driver.parseCommandLine(args));
+        CHECK(driver.processOptions());
+        CHECK(driver.parseAllSources());
+        CHECK(driver.runFullCompilation());
+        return OS::capturedStderr;
+    };
+
+    auto isReported = [](const std::string& text) {
+        return contains(text, "y.sv:3") || contains(text, "z.sv:3");
+    };
+    CHECK(isReported(run("")));
+    CHECK(!isReported(run(fmt::format("--waiver-file=\"{}\"", waiver.path.string()))));
+    CHECK(!isReported(run("--suppress-warnings .../waivers")));
+    CHECK(!isReported(run(fmt::format("--suppress-warnings \"{}waivers\"", findTestDir()))));
+}
+
 TEST_CASE("Waiver scopes to diagnostic in file") {
     TempFile waiver(R"(
 [[waivers]]
