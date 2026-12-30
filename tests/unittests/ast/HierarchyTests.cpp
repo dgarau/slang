@@ -4096,6 +4096,53 @@ endmodule
     CHECK(!root.lookupName("top.n"));
 }
 
+TEST_CASE("SVMake K-5127: a nested definition that a bind instantiates is not implicitly instantiated") {
+    // Lists the instances of n.
+    auto run = [](std::string_view text) {
+        Compilation compilation;
+        compilation.addSyntaxTree(SyntaxTree::fromText(text));
+        std::vector<std::string> found;
+        compilation.getRoot().visit(makeVisitor([&](auto& visitor, const InstanceSymbol& inst) {
+            if (inst.getDefinition().name == "n")
+                found.push_back(inst.getHierarchicalPath());
+            visitor.visitDefault(inst);
+        }));
+        std::ranges::sort(found);
+        for (auto& diag : compilation.getAllDiagnostics().filter(DefaultIgnoreWarnings))
+            found.push_back(std::string(toString(diag.code)));
+
+        std::string result;
+        for (auto& str : found)
+            result += (result.empty() ? "" : " ") + str;
+        return result;
+    };
+
+    const std::string w = "module w; endmodule\n";
+    const std::string n = "module n; endmodule ";
+
+    // The target can come before or after the definition, and in another module.
+    CHECK(run(w + "module top; w a(); " + n + "bind w n b(); endmodule") == "top.a.b");
+    CHECK(run(w + "module top; " + n + "bind w n b(); w a(); endmodule") == "top.a.b");
+    CHECK(run(w + "module o; w a(); endmodule module top; o i(); " + n + "bind w n b(); endmodule") ==
+          "top.i.a.b");
+
+    // In a generate block or region. A block that isn't taken binds nothing.
+    CHECK(run(w + "module top; w a(); " + n + "if (1) begin : g bind w n b(); end endmodule") ==
+          "top.a.b");
+    CHECK(run(w + "module top; w a(); " + n + "if (1) bind w n b(); endmodule") == "top.a.b");
+    CHECK(run(w + "module top; w a(); " + n + "generate bind w n b(); endgenerate endmodule") ==
+          "top.a.b");
+    CHECK(run(w + "module top; w a(); " + n +
+              "for (genvar i = 0; i < 1; i++) begin : g bind w n b(); end endmodule") == "top.a.b");
+    CHECK(run(w + "module top; w a(); " + n + "if (0) begin : g bind w n b(); end endmodule") ==
+          "top.n");
+
+    // A bind elsewhere is about another definition of the name [23.11].
+    CHECK(run(w + n + "module top; w a(); " + n + "endmodule bind w n b();") == "top.a.b top.n");
+    CHECK(run(w + n + "module o; bind w n b(); endmodule module top; w a(); o i(); " + n +
+              "endmodule") == "top.a.b top.n");
+}
+
 TEST_CASE("Duplicate packages and configs use the last definition") {
     auto tree = SyntaxTree::fromText(R"(
 package p; localparam V = 1; endpackage
