@@ -2396,7 +2396,10 @@ bool Lookup::takeLaterClassMember(const Scope& scope, const Symbol& member, std:
     if (!method || isTypeName(unwrapMember(member)) || !isPossibleTarget(scope, member, flags))
         return false;
 
-    const bool anyOrder = flags.has(LookupFlags::AllowDeclaredAfter);
+    // While a constant is evaluated its name means what is above, so AllowDeclaredAfter is gone
+    // by then. PreferDeclaredBefore still tells that the user allows any order.
+    const bool anyOrder = flags.has(LookupFlags::AllowDeclaredAfter |
+                                    LookupFlags::PreferDeclaredBefore);
     flags = declaredBefore(flags);
 
     // See what would be found without the member. Only look, since this must not import a
@@ -2693,7 +2696,7 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
 
                     if (hidesSomething) {
                         locationGood = false;
-                        flags = declaredBefore(flags);
+                        flags &= ~LookupFlags::AllowDeclaredAfter;
                     }
                 }
             }
@@ -2718,7 +2721,7 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
                 else if (anyOrder && flags.has(LookupFlags::ScopePrefix) &&
                          scope.getCompilation().getPackage(name)) {
                     // A package is in no scope, so it's found when the search has ended.
-                    flags = before;
+                    flags &= ~LookupFlags::AllowDeclaredAfter;
                 }
                 else if (anyOrder && !inherited) {
                     LookupLocation parent = LookupLocation::after(scope.asSymbol());
@@ -2728,7 +2731,7 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
                                         before | LookupFlags::Peek, {}, outer, originalScope,
                                         originalSyntax);
                         if (isUsableBefore(outer.found, flags))
-                            flags = before;
+                            flags &= ~LookupFlags::AllowDeclaredAfter;
                     }
                 }
             }

@@ -5393,3 +5393,68 @@ TEST_CASE("SVMake K-5944: an enumeration constant with nothing usable outside") 
                             "module t; localparam int p = r::X; endmodule") ==
           "ConstEvalParamCycle");
 }
+
+// Returns the value of t.p and the warnings about later class members, or the errors. What
+// --allow-use-before-declare gives follows after a slash if that is something else.
+static std::string ext67Value(const std::string& text) {
+    std::string results[2];
+    auto tree = SyntaxTree::fromText(text);
+    for (bool anyOrder : {false, true}) {
+        CompilationOptions options;
+        if (anyOrder)
+            options.flags |= CompilationFlags::AllowUseBeforeDeclare;
+
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+
+        std::string errors, warnings;
+        for (auto& diag : compilation.getAllDiagnostics()) {
+            if (diag.isError())
+                errors += (errors.empty() ? "" : " ") + std::string(toString(diag.code));
+            else if (diag.code == diag::LaterClassMember)
+                warnings += " warned";
+        }
+
+        auto& result = results[anyOrder];
+        if (!errors.empty()) {
+            result = errors;
+        }
+        else {
+            auto& param = compilation.getRoot().lookupName<ParameterSymbol>("t.p");
+            result = param.getValue().toString() + warnings;
+        }
+    }
+    return results[0] == results[1] ? results[0] : results[0] + " / " + results[1];
+}
+
+TEST_CASE("SVMake K-5817: whoever allows any order isn't warned about a later class member") {
+    // The function is bound for the first time while the constant that it reads is evaluated.
+    const std::string g = "localparam int N = 9;\nclass g #(int P = 1); static function int f(int a);"
+                          " if (a == 0) return P; return N; endfunction"
+                          " localparam int N = f(0) + 1; endclass\n";
+    CHECK(ext67Value(g + "module t; localparam int p = g#(2)::N; endmodule") == "3 warned / 3");
+    CHECK(ext67Value(g + "module t; localparam int q = g#(2)::f(0), p = g#(2)::N; endmodule") ==
+          "3 warned / 3");
+
+    auto method = [](const std::string& body) {
+        return ext67Value("localparam int X = 9;\nclass c; static function int f(); " + body +
+                          " endfunction localparam int X = 3; endclass\n"
+                          "module t; localparam int p = c::f(); endmodule\n");
+    };
+    CHECK(method("return X;") == "3 warned / 3");
+    // The search goes on from an enumeration in the method.
+    CHECK(method("typedef enum {X = X + 1} e; return X;") == "4 warned / 4");
+    CHECK(method("typedef enum {Z = X, X = 7} e; return Z;") == "3 warned / 3");
+}
+
+TEST_CASE("SVMake K-5817: the search goes on from a class within a method's class") {
+    // A later member of the outer class is never meant in a method of the inner one.
+    CHECK(ext67Value("localparam int X = 9;\nclass o; class i; static function int f(); return X;"
+                     " endfunction typedef bit [1:0] X; endclass localparam int X = 3; endclass\n"
+                     "module t; localparam int p = o::i::f(); endmodule") == "9");
+
+    // Nor is it in a constant of the inner class. The warning is about the method.
+    CHECK(ext67Value("localparam int X = 9;\nclass o; static function int f(); return X; endfunction\n"
+                     "class c; typedef enum {Z = X, X = 7} e; endclass\nlocalparam int X = 3; endclass\n"
+                     "module t; localparam int p = o::c::Z; endmodule") == "9 warned / 9");
+}
