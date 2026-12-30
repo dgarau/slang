@@ -744,6 +744,9 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
     hasConfiguredTop = std::ranges::any_of(topDefs, [](auto& entry) {
         return entry.first.configRoot != nullptr;
     });
+    doTopsShareConfig = std::ranges::all_of(topDefs, [&](auto& entry) {
+        return entry.first.configRoot == topDefs[0].first.configRoot;
+    });
 
     // SVMake FIELD-d2: a virtual interface type's body is bound under the design's
     // configuration, so its nested instances bind as the configuration binds them by
@@ -2625,7 +2628,16 @@ void Compilation::elaborate() {
     // resolved prior to full elaboration but their diagnostics were not
     // issued so we need to check again.
     flat_hash_set<BindCopyKey> seenBinds;
+    auto belowOneTop = updateEnclosingBinds();
     for (auto [directive, scope] : bindDirectives) {
+        // The bind would reach the instance around it alone, though nothing holds another copy: it
+        // was seen with the instances that it brings in when it reaches all.
+        if (auto it = enclosingBinds.find(directive); it != enclosingBinds.end() &&
+                                                      it->second.wasTakenBack &&
+                                                      belowOneTop.erase(directive)) {
+            scope->addDiag(diag::DuplicateBind, directive->sourceRange());
+        }
+
         ResolvedBind resolvedBind;
         resolveBindTargets(*directive, *scope, resolvedBind);
         if (resolvedBind.isInVirtualIface)
@@ -3452,6 +3464,54 @@ static bool isInsideVirtualIface(const Scope& scope) {
     return false;
 }
 
+flat_hash_set<const BindDirectiveSyntax*> Compilation::updateEnclosingBinds() {
+    flat_hash_set<const BindDirectiveSyntax*> belowOneTop;
+    if (numTopDefs < 2 || !doTopsShareConfig)
+        return belowOneTop;
+
+    // Finds the top that the scope is below, if an instance around it is of the named module.
+    auto findTop = [](const Scope& scope, std::string_view name) {
+        const InstanceSymbol* top = nullptr;
+        bool isEnclosed = false;
+        auto body = scope.getContainingInstance();
+        while (body && body->parentInstance) {
+            if (body->flags.has(InstanceFlags::Virtual))
+                return (const InstanceSymbol*)nullptr;
+
+            isEnclosed |= body->getDefinition().name == name;
+            top = body->parentInstance;
+            auto parent = top->getParentScope();
+            body = parent ? parent->getContainingInstance() : nullptr;
+        }
+        return isEnclosed ? top : nullptr;
+    };
+
+    flat_hash_map<const BindDirectiveSyntax*, const InstanceSymbol*> holders;
+    for (auto [syntax, scope] : bindDirectives) {
+        if (syntax->targetInstances || syntax->target->kind != SyntaxKind::IdentifierName)
+            continue;
+
+        auto name = syntax->target->as<IdentifierNameSyntax>().identifier.valueText();
+        if (auto top = findTop(*scope, name)) {
+            auto [it, inserted] = holders.emplace(syntax, top);
+            if (!inserted && it->second != top)
+                it->second = nullptr;
+        }
+    }
+
+    for (auto [syntax, top] : holders) {
+        if (top) {
+            belowOneTop.emplace(syntax);
+            auto& reach = enclosingBinds[syntax];
+            reach.isWide = !reach.wasTakenBack;
+        }
+        else if (auto it = enclosingBinds.find(syntax); it != enclosingBinds.end()) {
+            it->second = {.isWide = false, .wasTakenBack = true};
+        }
+    }
+    return belowOneTop;
+}
+
 static bool isInCompilationUnit(const DefinitionSymbol& definition) {
     auto parent = definition.getParentScope();
     return parent && parent->asSymbol().kind == SymbolKind::CompilationUnit;
@@ -3556,10 +3616,15 @@ void Compilation::resolveBindTargets(const BindDirectiveSyntax& syntax, const Sc
 
         // The upward lookup asks each scope for the names declared in it and then for the name
         // of its module [23.8]. If a simple name was found in the latter way it names the module
-        // and not one instance, so the bind reaches all of them [23.11]. If there are several
-        // tops only the instance found is bound, as what applies below each can differ.
-        if (numTopDefs < 2 && result.found && syntax.target->kind == SyntaxKind::IdentifierName &&
-            result.found->kind == SymbolKind::Instance) {
+        // and not one instance, so the bind reaches all of them [23.11]. If several tops hold the
+        // directive, or have configs of their own, only the instance found is bound, as what
+        // applies below each can differ.
+        auto isWide = [&] {
+            auto it = enclosingBinds.find(&syntax);
+            return numTopDefs < 2 || (it != enclosingBinds.end() && it->second.isWide);
+        };
+        if (result.found && syntax.target->kind == SyntaxKind::IdentifierName &&
+            result.found->kind == SymbolKind::Instance && isWide()) {
             auto name = syntax.target->as<IdentifierNameSyntax>().identifier.valueText();
             auto& inst = result.found->as<InstanceSymbol>();
             auto& enclosingDef = inst.getDefinition();
