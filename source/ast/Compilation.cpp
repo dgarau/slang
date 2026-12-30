@@ -327,6 +327,7 @@ void Compilation::addSyntaxTree(std::shared_ptr<SyntaxTree> tree) {
 
         result.cellDefine = meta.cellDefine;
         result.vamsSource = meta.vamsSource;
+        result.defaultTransition = meta.defaultTransition;
 
         syntaxMetadata[n] = result;
     }
@@ -1380,6 +1381,7 @@ void Compilation::createDefinition(const Scope& scope, LookupLocation location,
                    .get();
 
     def->isVams = metadata.vamsSource;
+    def->defaultTransition = metadata.defaultTransition;
     if (def->isVams)
         anyVamsDefinition = true; // SVMake VAMS-OWED (C6F-L3): gates the A2D walk
     insertDefinition(*def, scope);

@@ -14,11 +14,17 @@
 #include "slang/ast/EvalContext.h"
 #include "slang/ast/SystemSubroutine.h"
 #include "slang/ast/expressions/LiteralExpressions.h"
+#include "slang/ast/expressions/MiscExpressions.h"
+#include "slang/ast/symbols/SubroutineSymbols.h"
+#include "slang/ast/symbols/VariableSymbols.h"
+#include "slang/ast/types/AllTypes.h"
 #include "slang/ast/types/Type.h"
 #include "slang/diagnostics/VamsDiags.h"
+#include "slang/syntax/AllSyntax.h"
 
 namespace slang::ast::builtins {
 
+using namespace syntax;
 using parsing::TokenKind;
 
 // The analog operators (VAMS-2023 4.5) are legal only in an analog block, not in
@@ -66,6 +72,22 @@ protected:
             }
         }
         return true;
+    }
+};
+
+// A built-in whose value exists only during a simulation: never a constant expression.
+class AnalogRuntimeBuiltin : public AnalogBuiltin {
+protected:
+    using AnalogBuiltin::AnalogBuiltin;
+
+    ConstantValue eval(EvalContext& context, const Args&, SourceRange range,
+                       const CallExpression::SystemCallInfo&) const final {
+        notConst(context, range);
+        return nullptr;
+    }
+
+    static bool isString(const Expression& arg) {
+        return arg.kind == ExpressionKind::StringLiteral || arg.type->isString();
     }
 };
 
@@ -190,11 +212,11 @@ static double pow2(double a, double b) {
 
 // ddt, idt, transition, limexp (VAMS-2023 4.5.5, 4.5.6, 4.5.8, 4.5.13): real-valued analog
 // operators with state; analog block only; never constant.
-class AnalogOperatorFunction : public AnalogBuiltin {
+class AnalogOperatorFunction : public AnalogRuntimeBuiltin {
 public:
     AnalogOperatorFunction(std::string_view name, AnalogBuiltinKind kind, size_t minArgs,
                            size_t maxArgs) :
-        AnalogBuiltin(name, kind), minArgs(minArgs), maxArgs(maxArgs) {}
+        AnalogRuntimeBuiltin(name, kind), minArgs(minArgs), maxArgs(maxArgs) {}
 
     bool allowEmptyArgument(size_t index) const final { return index > 0; }
 
@@ -208,21 +230,15 @@ public:
         return comp.getRealType();
     }
 
-    ConstantValue eval(EvalContext& context, const Args&, SourceRange range,
-                       const CallExpression::SystemCallInfo&) const final {
-        notConst(context, range);
-        return nullptr;
-    }
-
 private:
     size_t minArgs;
     size_t maxArgs;
 };
 
 // analysis("name" {, "name"}) (VAMS-2023 4.6.1): integer, string literal arguments.
-class AnalysisFunction : public AnalogBuiltin {
+class AnalysisFunction : public AnalogRuntimeBuiltin {
 public:
-    AnalysisFunction() : AnalogBuiltin("analysis", AnalogBuiltinKind::Analysis) {}
+    AnalysisFunction() : AnalogRuntimeBuiltin("analysis", AnalogBuiltinKind::Analysis) {}
 
     const Type& checkArguments(const ASTContext& context, const Args& args, SourceRange range,
                                const Expression*) const final {
@@ -238,18 +254,12 @@ public:
         }
         return comp.getIntegerType();
     }
-
-    ConstantValue eval(EvalContext& context, const Args&, SourceRange range,
-                       const CallExpression::SystemCallInfo&) const final {
-        notConst(context, range);
-        return nullptr;
-    }
 };
 
 // $abstime (VAMS-2023 9.10): absolute simulation time in seconds, a real.
-class AbstimeFunction : public AnalogBuiltin {
+class AbstimeFunction : public AnalogRuntimeBuiltin {
 public:
-    AbstimeFunction() : AnalogBuiltin("$abstime", AnalogBuiltinKind::AbsTime) {}
+    AbstimeFunction() : AnalogRuntimeBuiltin("$abstime", AnalogBuiltinKind::AbsTime) {}
 
     const Type& checkArguments(const ASTContext& context, const Args& args, SourceRange range,
                                const Expression*) const final {
@@ -258,20 +268,14 @@ public:
             return comp.getErrorType();
         return comp.getRealType();
     }
-
-    ConstantValue eval(EvalContext& context, const Args&, SourceRange range,
-                       const CallExpression::SystemCallInfo&) const final {
-        notConst(context, range);
-        return nullptr;
-    }
 };
 
 // $bound_step (VAMS-2023 9.17.2, Table 9-14): an analog kernel control task. It bounds the
 // next time step by its argument; it returns no value and is legal only in analog context.
-class BoundStepTask : public AnalogBuiltin {
+class BoundStepTask : public AnalogRuntimeBuiltin {
 public:
     BoundStepTask() :
-        AnalogBuiltin("$bound_step", AnalogBuiltinKind::BoundStep, SubroutineKind::Task) {}
+        AnalogRuntimeBuiltin("$bound_step", AnalogBuiltinKind::BoundStep, SubroutineKind::Task) {}
 
     const Type& checkArguments(const ASTContext& context, const Args& args, SourceRange range,
                                const Expression*) const final {
@@ -284,24 +288,22 @@ public:
             return comp.getErrorType();
         return comp.getVoidType();
     }
-
-    ConstantValue eval(EvalContext& context, const Args&, SourceRange range,
-                       const CallExpression::SystemCallInfo&) const final {
-        notConst(context, range);
-        return nullptr;
-    }
 };
 
-// initial_step, final_step, cross (VAMS-2023 5.10): legal only as an event control, where
-// SignalEventControl turns the call into an AnalogEventControl.
-class AnalogEventFunction : public AnalogBuiltin {
+// initial_step, final_step, cross, above, timer, absdelta (VAMS-2023 5.10): legal only as an
+// event control, where SignalEventControl turns the call into an AnalogEventControl.
+class AnalogEventFunction : public AnalogRuntimeBuiltin {
 public:
+    // The events that name analyses.
     AnalogEventFunction(std::string_view name, AnalogBuiltinKind kind) :
-        AnalogBuiltin(name, kind) {}
+        AnalogRuntimeBuiltin(name, kind) {}
 
-    bool allowEmptyArgument(size_t index) const final {
-        return analogKind == AnalogBuiltinKind::Cross && index > 0;
-    }
+    // The monitored events; the arguments after the first @a minArgs can be left empty.
+    AnalogEventFunction(std::string_view name, AnalogBuiltinKind kind, size_t minArgs,
+                        size_t maxArgs) :
+        AnalogRuntimeBuiltin(name, kind), minArgs(minArgs), maxArgs(maxArgs) {}
+
+    bool allowEmptyArgument(size_t index) const final { return minArgs && index >= minArgs; }
 
     const Type& checkArguments(const ASTContext& context, const Args& args, SourceRange range,
                                const Expression*) const final {
@@ -311,8 +313,8 @@ public:
             return comp.getErrorType();
         }
 
-        if (analogKind == AnalogBuiltinKind::Cross) {
-            if (!checkArgCount(context, false, args, range, 1, 5) ||
+        if (minArgs) {
+            if (!checkArgCount(context, false, args, range, minArgs, maxArgs) ||
                 !checkNumericArgs(context, args)) {
                 return comp.getErrorType();
             }
@@ -328,30 +330,251 @@ public:
         return comp.getBitType();
     }
 
-    ConstantValue eval(EvalContext& context, const Args&, SourceRange range,
-                       const CallExpression::SystemCallInfo&) const final {
-        notConst(context, range);
-        return nullptr;
+private:
+    size_t minArgs = 0;
+    size_t maxArgs = 0;
+};
+
+// The other analog operators (VAMS-2023 4.5) and the small-signal functions (4.6.4). The shape
+// has one letter per argument:
+//   n  an expression
+//   c  a constant expression
+//   v  a constant vector: an array parameter or an assignment pattern; can be left empty
+//   f  a constant vector or the name of a file
+//   s  a string
+// The arguments from the first optional one on can be left empty.
+class AnalogShapeFunction : public AnalogRuntimeBuiltin {
+public:
+    AnalogShapeFunction(std::string_view name, AnalogBuiltinKind kind, std::string_view shape,
+                        size_t minArgs) :
+        AnalogRuntimeBuiltin(name, kind), shape(shape), minArgs(minArgs) {}
+
+    bool allowEmptyArgument(size_t index) const final {
+        return index < shape.size() && (index >= minArgs || shape[index] == 'v');
+    }
+
+    const Expression& bindArgument(size_t argIndex, const ASTContext& context,
+                                   const ExpressionSyntax& syntax,
+                                   const Args& previousArgs) const final {
+        // The number of values gives the pattern its type.
+        if (argIndex < shape.size() && (shape[argIndex] == 'v' || shape[argIndex] == 'f') &&
+            syntax.kind == SyntaxKind::AssignmentPatternExpression) {
+            auto& ape = syntax.as<AssignmentPatternExpressionSyntax>();
+            size_t count = 0;
+            if (ape.pattern->kind == SyntaxKind::SimpleAssignmentPattern) {
+                count = ape.pattern->as<SimpleAssignmentPatternSyntax>().items.size();
+            }
+            else if (ape.pattern->kind == SyntaxKind::ReplicatedAssignmentPattern) {
+                auto& rep = ape.pattern->as<ReplicatedAssignmentPatternSyntax>();
+                if (auto times = context.evalInteger(*rep.countExpr); times && *times > 0)
+                    count = size_t(*times) * rep.items.size();
+            }
+            if (!ape.type && count > 0 && count <= MaxVector) {
+                auto& comp = context.getCompilation();
+                auto& type = FixedSizeUnpackedArrayType::fromDim(
+                    comp, context, comp.getRealType(), ConstantRange(0, int32_t(count) - 1),
+                    syntax);
+                return Expression::bindArgument(type, ArgumentDirection::In, {}, syntax, context);
+            }
+        }
+        return AnalogRuntimeBuiltin::bindArgument(argIndex, context, syntax, previousArgs);
+    }
+
+    const Type& checkArguments(const ASTContext& context, const Args& args, SourceRange range,
+                               const Expression*) const final {
+        auto& comp = context.getCompilation();
+        if (!checkArgCount(context, false, args, range, minArgs, shape.size()))
+            return comp.getErrorType();
+
+        for (size_t i = 0; i < args.size(); i++) {
+            if (args[i]->kind != ExpressionKind::EmptyArgument &&
+                !checkArg(context, *args[i], i, shape[i])) {
+                return comp.getErrorType();
+            }
+        }
+
+        if (!requireAnalogBlock(context, name, range))
+            return comp.getErrorType();
+        return comp.getRealType();
+    }
+
+private:
+    static constexpr size_t MaxVector = 1 << 20;
+
+    bool checkArg(const ASTContext& context, const Expression& arg, size_t index,
+                  char what) const {
+        if (what == 's' || (what == 'f' && isString(arg))) {
+            if (isString(arg))
+                return true;
+            context.addDiag(diag::AnalogArgNotString, arg.sourceRange) << index + 1 << name;
+            return false;
+        }
+
+        if (what == 'v' || what == 'f') {
+            auto& type = *arg.type;
+            if (!type.isUnpackedArray() || !type.hasFixedRange() ||
+                !type.getArrayElementType()->isNumeric()) {
+                context.addDiag(diag::AnalogArgNotVector, arg.sourceRange) << index + 1 << name;
+                return false;
+            }
+            return bool(context.eval(arg));
+        }
+
+        if (!arg.type->isNumeric()) {
+            badArg(context, arg);
+            return false;
+        }
+
+        if (analogKind == AnalogBuiltinKind::Ddx && index == 1) {
+            // 4.5.14: the derivative is taken with respect to the potential of a net or port, or
+            // the flow through a branch.
+            auto access = arg.as_if<BranchAccessExpression>();
+            if (!access || (access->access == BranchAccessExpression::Access::Potential &&
+                            (access->branch || access->negative))) {
+                context.addDiag(diag::DdxProbe, arg.sourceRange);
+                return false;
+            }
+        }
+        return what != 'c' || bool(context.eval(arg));
+    }
+
+    std::string_view shape;
+    size_t minArgs;
+};
+
+// $temperature, $vt, $simparam, $simparam$str (VAMS-2023 9.15): what the simulator knows about
+// the environment. Legal in analog and in digital code.
+class EnvironmentFunction : public AnalogRuntimeBuiltin {
+public:
+    EnvironmentFunction(std::string_view name, AnalogBuiltinKind kind, size_t minArgs,
+                        size_t maxArgs) :
+        AnalogRuntimeBuiltin(name, kind), minArgs(minArgs), maxArgs(maxArgs) {}
+
+    const Type& checkArguments(const ASTContext& context, const Args& args, SourceRange range,
+                               const Expression*) const final {
+        auto& comp = context.getCompilation();
+        if (!checkArgCount(context, false, args, range, minArgs, maxArgs))
+            return comp.getErrorType();
+
+        const bool byName = analogKind == AnalogBuiltinKind::SimParam ||
+                            analogKind == AnalogBuiltinKind::SimParamStr;
+        for (size_t i = 0; i < args.size(); i++) {
+            if (byName && i == 0) {
+                if (!isString(*args[i])) {
+                    context.addDiag(diag::AnalogArgNotString, args[i]->sourceRange) << 1 << name;
+                    return comp.getErrorType();
+                }
+            }
+            else if (isString(*args[i]) || !args[i]->type->isNumeric()) {
+                return badArg(context, *args[i]);
+            }
+        }
+        return analogKind == AnalogBuiltinKind::SimParamStr ? comp.getStringType()
+                                                            : comp.getRealType();
+    }
+
+private:
+    size_t minArgs;
+    size_t maxArgs;
+};
+
+// $limit(access [, string or analog function [, arguments]]) (VAMS-2023 9.17.3).
+class LimitFunction : public AnalogRuntimeBuiltin {
+public:
+    LimitFunction() : AnalogRuntimeBuiltin("$limit", AnalogBuiltinKind::Limit) {}
+
+    const Expression& bindArgument(size_t argIndex, const ASTContext& context,
+                                   const ExpressionSyntax& syntax,
+                                   const Args& previousArgs) const final {
+        if (argIndex == 1 && NameSyntax::isKind(syntax.kind)) {
+            LookupResult result;
+            Lookup::name(syntax.as<NameSyntax>(), context, LookupFlags::AllowDeclaredAfter, result);
+            if (result.found && result.found->kind == SymbolKind::Subroutine) {
+                return ArbitrarySymbolExpression::fromSyntax(context.getCompilation(),
+                                                             syntax.as<NameSyntax>(), context,
+                                                             LookupFlags::AllowDeclaredAfter);
+            }
+        }
+        return AnalogRuntimeBuiltin::bindArgument(argIndex, context, syntax, previousArgs);
+    }
+
+    const Type& checkArguments(const ASTContext& context, const Args& args, SourceRange range,
+                               const Expression*) const final {
+        auto& comp = context.getCompilation();
+        if (!checkArgCount(context, false, args, range, 1, INT32_MAX))
+            return comp.getErrorType();
+
+        if (args[0]->kind != ExpressionKind::BranchAccess) {
+            context.addDiag(diag::LimitProbe, args[0]->sourceRange);
+            return comp.getErrorType();
+        }
+
+        if (args.size() > 1) {
+            auto& how = *args[1];
+            if (how.kind == ExpressionKind::ArbitrarySymbol) {
+                auto& sub = how.as<ArbitrarySymbolExpression>().symbol->as<SubroutineSymbol>();
+                if (!sub.isAnalog) {
+                    context.addDiag(diag::LimitFunction, how.sourceRange);
+                    return comp.getErrorType();
+                }
+
+                // The function gets the value now and the value returned before, then the
+                // further arguments, and changes none of them.
+                auto formals = sub.getArguments();
+                if (formals.size() != args.size() || !std::ranges::all_of(formals, [](auto f) {
+                        return f->direction == ArgumentDirection::In;
+                    })) {
+                    context.addDiag(diag::LimitFunctionFormals, how.sourceRange)
+                        << sub.name << args.size();
+                    return comp.getErrorType();
+                }
+            }
+            else if (!isString(how)) {
+                context.addDiag(diag::LimitFunction, how.sourceRange);
+                return comp.getErrorType();
+            }
+            if (!checkNumericArgs(context, args.subspan(2)))
+                return comp.getErrorType();
+        }
+
+        if (!requireAnalogBlock(context, name, range))
+            return comp.getErrorType();
+        return comp.getRealType();
     }
 };
 
-// A reserved Verilog-AMS function whose semantics are P1.
-class UnsupportedAnalogFunction : public AnalogBuiltin {
+// $discontinuity [(degree)] (VAMS-2023 9.17.1): legal in analog blocks and in the analog
+// functions they call ($limit's functions announce a limited value with degree -1).
+class DiscontinuityTask : public AnalogRuntimeBuiltin {
 public:
-    explicit UnsupportedAnalogFunction(std::string_view name) :
-        AnalogBuiltin(name, AnalogBuiltinKind::Unsupported) {}
+    DiscontinuityTask() :
+        AnalogRuntimeBuiltin("$discontinuity", AnalogBuiltinKind::Discontinuity,
+                             SubroutineKind::Task) {}
 
-    bool allowEmptyArgument(size_t) const final { return true; }
-
-    const Type& checkArguments(const ASTContext& context, const Args&, SourceRange range,
+    const Type& checkArguments(const ASTContext& context, const Args& args, SourceRange range,
                                const Expression*) const final {
-        context.addDiag(diag::VamsNotSupported, range) << fmt::format("'{}'", name);
-        return context.getCompilation().getErrorType();
-    }
+        auto& comp = context.getCompilation();
+        if (!context.flags.has(ASTFlags::AnalogBlock) &&
+            !context.flags.has(ASTFlags::AnalogFunction)) {
+            context.addDiag(diag::AnalogTaskInDigital, range) << name;
+            return comp.getErrorType();
+        }
+        if (!checkArgCount(context, false, args, range, 0, 1))
+            return comp.getErrorType();
 
-    ConstantValue eval(EvalContext&, const Args&, SourceRange,
-                       const CallExpression::SystemCallInfo&) const final {
-        return nullptr;
+        if (!args.empty()) {
+            if (!args[0]->type->isNumeric())
+                return badArg(context, *args[0]);
+            auto value = context.eval(*args[0]);
+            if (!value)
+                return comp.getErrorType();
+            const double degree = value.convertToReal().real();
+            if (!(degree >= -1) || std::trunc(degree) != degree) {
+                context.addDiag(diag::DiscontinuityDegree, args[0]->sourceRange);
+                return comp.getErrorType();
+            }
+        }
+        return comp.getVoidType();
     }
 };
 
@@ -406,34 +629,51 @@ void Builtins::registerAnalogFuncs() {
         std::make_shared<AnalogEventFunction>("initial_step", AK::InitialStep));
     add(TokenKind::FinalStepKeyword,
         std::make_shared<AnalogEventFunction>("final_step", AK::FinalStep));
-    add(TokenKind::CrossKeyword, std::make_shared<AnalogEventFunction>("cross", AK::Cross));
+    auto monitored = [&](TokenKind kind, std::string_view name, AK builtin, size_t min,
+                         size_t max) {
+        add(kind, std::make_shared<AnalogEventFunction>(name, builtin, min, max));
+    };
+    monitored(TokenKind::CrossKeyword, "cross", AK::Cross, 1, 5);
+    monitored(TokenKind::AboveKeyword, "above", AK::Above, 1, 4);
+    monitored(TokenKind::TimerKeyword, "timer", AK::Timer, 1, 4);
+    monitored(TokenKind::AbsDeltaKeyword, "absdelta", AK::AbsDelta, 2, 5);
 
-    for (auto [kind, name] : {std::pair{TokenKind::DdxKeyword, "ddx"},
-                              {TokenKind::IdtModKeyword, "idtmod"},
-                              {TokenKind::AbsDelayKeyword, "absdelay"},
-                              {TokenKind::SlewKeyword, "slew"},
-                              {TokenKind::LastCrossingKeyword, "last_crossing"},
-                              {TokenKind::LaplaceNdKeyword, "laplace_nd"},
-                              {TokenKind::LaplaceNpKeyword, "laplace_np"},
-                              {TokenKind::LaplaceZdKeyword, "laplace_zd"},
-                              {TokenKind::LaplaceZpKeyword, "laplace_zp"},
-                              {TokenKind::ZiNdKeyword, "zi_nd"},
-                              {TokenKind::ZiNpKeyword, "zi_np"},
-                              {TokenKind::ZiZdKeyword, "zi_zd"},
-                              {TokenKind::ZiZpKeyword, "zi_zp"},
-                              {TokenKind::AcStimKeyword, "ac_stim"},
-                              {TokenKind::WhiteNoiseKeyword, "white_noise"},
-                              {TokenKind::FlickerNoiseKeyword, "flicker_noise"},
-                              {TokenKind::NoiseTableKeyword, "noise_table"},
-                              {TokenKind::NoiseTableLogKeyword, "noise_table_log"},
-                              {TokenKind::AboveKeyword, "above"},
-                              {TokenKind::TimerKeyword, "timer"},
-                              {TokenKind::AbsDeltaKeyword, "absdelta"}}) {
-        add(kind, std::make_shared<UnsupportedAnalogFunction>(name));
-    }
+    auto shaped = [&](TokenKind kind, std::string_view name, AK builtin, std::string_view shape,
+                      size_t min) {
+        add(kind, std::make_shared<AnalogShapeFunction>(name, builtin, shape, min));
+    };
+    shaped(TokenKind::DdxKeyword, "ddx", AK::Ddx, "nn", 2);
+    shaped(TokenKind::IdtModKeyword, "idtmod", AK::IdtMod, "nnnnn", 1);
+    shaped(TokenKind::AbsDelayKeyword, "absdelay", AK::AbsDelay, "nnc", 2);
+    shaped(TokenKind::SlewKeyword, "slew", AK::Slew, "nnn", 1);
+    shaped(TokenKind::LastCrossingKeyword, "last_crossing", AK::LastCrossing, "nn", 1);
+    shaped(TokenKind::LaplaceNdKeyword, "laplace_nd", AK::LaplaceNd, "nvvc", 3);
+    shaped(TokenKind::LaplaceNpKeyword, "laplace_np", AK::LaplaceNp, "nvvc", 3);
+    shaped(TokenKind::LaplaceZdKeyword, "laplace_zd", AK::LaplaceZd, "nvvc", 3);
+    shaped(TokenKind::LaplaceZpKeyword, "laplace_zp", AK::LaplaceZp, "nvvc", 3);
+    shaped(TokenKind::ZiNdKeyword, "zi_nd", AK::ZiNd, "nvvcnc", 4);
+    shaped(TokenKind::ZiNpKeyword, "zi_np", AK::ZiNp, "nvvcnc", 4);
+    shaped(TokenKind::ZiZdKeyword, "zi_zd", AK::ZiZd, "nvvcnc", 4);
+    shaped(TokenKind::ZiZpKeyword, "zi_zp", AK::ZiZp, "nvvcnc", 4);
+    shaped(TokenKind::AcStimKeyword, "ac_stim", AK::AcStim, "snn", 0);
+    shaped(TokenKind::WhiteNoiseKeyword, "white_noise", AK::WhiteNoise, "ns", 1);
+    shaped(TokenKind::FlickerNoiseKeyword, "flicker_noise", AK::FlickerNoise, "nns", 2);
+    shaped(TokenKind::NoiseTableKeyword, "noise_table", AK::NoiseTable, "fs", 1);
+    shaped(TokenKind::NoiseTableLogKeyword, "noise_table_log", AK::NoiseTableLog, "fs", 1);
 
     vamsSystemFunctions.emplace("$abstime", std::make_shared<AbstimeFunction>());
     vamsSystemFunctions.emplace("$bound_step", std::make_shared<BoundStepTask>());
+    vamsSystemFunctions.emplace("$limit", std::make_shared<LimitFunction>());
+    vamsSystemFunctions.emplace("$discontinuity", std::make_shared<DiscontinuityTask>());
+
+    auto environment = [&](std::string_view name, AK builtin, size_t min, size_t max) {
+        vamsSystemFunctions.emplace(
+            name, std::make_shared<EnvironmentFunction>(name, builtin, min, max));
+    };
+    environment("$temperature", AK::Temperature, 0, 0);
+    environment("$vt", AK::ThermalVoltage, 0, 1);
+    environment("$simparam", AK::SimParam, 1, 2);
+    environment("$simparam$str", AK::SimParamStr, 1, 1);
 }
 
 } // namespace slang::ast::builtins

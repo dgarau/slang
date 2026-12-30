@@ -430,8 +430,8 @@ ProceduralBlockSymbol& ProceduralBlockSymbol::createProceduralBlock(
     return *result;
 }
 
-// SVMake VAMS P0.4 C6: one hidden A2D event variable per `cross(...)` call in a digital
-// procedural block (VAMS-2023 7.3.5, 8.4). The binder turns a digital `@(cross(...))` into a
+// SVMake VAMS P0.4 C6: one hidden A2D event variable per `cross(...)`, `above(...)`,
+// `timer(...)` or `absdelta(...)` call in a digital procedural block (VAMS-2023 7.3.5, 8.4). The binder turns a digital `@(cross(...))` into a
 // SignalEventControl on it (SignalEventControl::analogEvent). Made here, at scope construction,
 // so every scope that holds the block (each instance body, each generate block) gets its own,
 // numbered in source order whether or not its body is ever bound. `cross` lexes as a keyword
@@ -453,10 +453,14 @@ static void addVamsA2DVariables(Scope& scope, const StatementSyntax& stmtSyntax)
         Scope& scope;
         explicit Visitor(Scope& scope) : scope(scope) {}
 
+        static bool isMonitoredEvent(TokenKind kind) {
+            return kind == TokenKind::CrossKeyword || kind == TokenKind::AboveKeyword ||
+                   kind == TokenKind::TimerKeyword || kind == TokenKind::AbsDeltaKeyword;
+        }
+
         void handle(const InvocationExpressionSyntax& inv) {
             if (inv.left->kind == SyntaxKind::SystemName &&
-                inv.left->as<SystemNameSyntax>().systemIdentifier.kind ==
-                    TokenKind::CrossKeyword) {
+                isMonitoredEvent(inv.left->as<SystemNameSyntax>().systemIdentifier.kind)) {
                 auto& comp = scope.getCompilation();
                 auto n = comp.getVamsA2DVariables(scope).size();
                 auto str = std::string("__vams_a2d_") + std::to_string(n);

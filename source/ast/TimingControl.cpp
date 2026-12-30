@@ -438,7 +438,8 @@ static TimingControl& cloneClockingEvent(Compilation& comp, const TimingControl&
     }
 }
 
-// SVMake VAMS P0.4 C6: the hidden A2D event variable made for this digital-context cross() call
+// SVMake VAMS P0.4 C6: the hidden A2D event variable made for this digital-context cross(),
+// above(), timer() or absdelta() call
 // (addVamsA2DVariables in BlockSymbols.cpp), in the scope holding the procedural block; null when
 // there is none (a cross() in a task or function body, for one), which keeps today's
 // AnalogEventControl binding.
@@ -487,11 +488,13 @@ TimingControl& SignalEventControl::fromExpr(Compilation& compilation, EdgeKind e
         switch (sub->analogKind) {
             case AnalogBuiltinKind::InitialStep:
             case AnalogBuiltinKind::FinalStep:
-            case AnalogBuiltinKind::Cross: {
+            case AnalogBuiltinKind::Cross:
+            case AnalogBuiltinKind::Above:
+            case AnalogBuiltinKind::Timer:
+            case AnalogBuiltinKind::AbsDelta: {
                 auto& analog = AnalogEventControl::fromCall(compilation, call, edge, iffCondition,
                                                             context, sourceRange);
-                if (sub->analogKind == AnalogBuiltinKind::Cross && !analog.bad() &&
-                    !context.flags.has(ASTFlags::AnalogBlock)) {
+                if (!analog.bad() && !context.flags.has(ASTFlags::AnalogBlock)) {
                     if (auto var = findVamsA2DVariable(*context.scope, call)) {
                         auto& ref = *compilation.emplace<NamedValueExpression>(*var,
                                                                                call.sourceRange);
@@ -888,6 +891,8 @@ TimingControl& AnalogEventControl::fromCall(Compilation& compilation, const Call
                                             const ASTContext& context, SourceRange sourceRange) {
     auto sub = std::get<CallExpression::SystemCallInfo>(call.subroutine).subroutine;
     auto kind = sub->analogKind;
+    const bool isStep = kind == AnalogBuiltinKind::InitialStep ||
+                        kind == AnalogBuiltinKind::FinalStep;
 
     SmallVector<const Expression*> args;
     SmallVector<std::string_view> analyses;
@@ -897,7 +902,7 @@ TimingControl& AnalogEventControl::fromCall(Compilation& compilation, const Call
             continue;
         }
         args.push_back(arg);
-        if (kind != AnalogBuiltinKind::Cross)
+        if (isStep)
             analyses.push_back(arg->as<StringLiteral>().getValue());
     }
 
@@ -910,11 +915,45 @@ TimingControl& AnalogEventControl::fromCall(Compilation& compilation, const Call
         return badCtrl(compilation, result);
     }
 
-    // initial_step and final_step exist only in the analog context (5.10.2); cross() is
-    // also an A2D event in digital procedural code (7.3.4).
-    if (kind != AnalogBuiltinKind::Cross && !context.flags.has(ASTFlags::AnalogBlock)) {
+    // initial_step and final_step exist only in the analog context (5.10.2); the monitored
+    // events are also A2D events in digital procedural code (7.3.4), and absdelta() is nothing
+    // else (5.10.3.4).
+    const bool inAnalog = context.flags.has(ASTFlags::AnalogBlock);
+    if (isStep && !inAnalog) {
         context.addDiag(diag::AnalogEventInDigital, call.sourceRange) << call.getSubroutineName();
         return badCtrl(compilation, result);
+    }
+    if (kind == AnalogBuiltinKind::AbsDelta && inAnalog) {
+        context.addDiag(diag::AnalogEventInAnalog, call.sourceRange) << call.getSubroutineName();
+        return badCtrl(compilation, result);
+    }
+
+    // The tolerances (and the change that absdelta() reports) "shall be non-negative"; a value
+    // that is known only during the simulation is the engine's to check.
+    size_t firstTolerance = SIZE_MAX, lastTolerance = 0;
+    switch (kind) {
+        case AnalogBuiltinKind::Above:
+            firstTolerance = 1;
+            lastTolerance = 2;
+            break;
+        case AnalogBuiltinKind::Timer:
+            firstTolerance = lastTolerance = 2;
+            break;
+        case AnalogBuiltinKind::AbsDelta:
+            firstTolerance = 1;
+            lastTolerance = 3;
+            break;
+        default:
+            break;
+    }
+    for (size_t i = firstTolerance; i <= lastTolerance && i < args.size(); i++) {
+        if (!args[i])
+            continue;
+        if (auto cv = context.tryEval(*args[i]); cv && cv.convertToReal().real() < 0) {
+            context.addDiag(diag::AnalogEventTolerance, args[i]->sourceRange)
+                << i + 1 << call.getSubroutineName();
+            return badCtrl(compilation, result);
+        }
     }
 
     // 5.10.3.1: dir "shall evaluate to integers"; -1, 0 and +1 select the crossings, and "for any other values of
@@ -955,6 +994,15 @@ void AnalogEventControl::serializeTo(ASTSerializer& serializer) const {
             break;
         case AnalogBuiltinKind::FinalStep:
             serializer.write("event", "final_step"sv);
+            break;
+        case AnalogBuiltinKind::Above:
+            serializer.write("event", "above"sv);
+            break;
+        case AnalogBuiltinKind::Timer:
+            serializer.write("event", "timer"sv);
+            break;
+        case AnalogBuiltinKind::AbsDelta:
+            serializer.write("event", "absdelta"sv);
             break;
         default:
             serializer.write("event", "cross"sv);

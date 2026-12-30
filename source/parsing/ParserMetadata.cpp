@@ -123,6 +123,7 @@ public:
         // might update our preproc state.
         meta.nodeMeta.emplace_back(&syntax, ParserMetadata::Node{defaultNetType, unconnectedDrive,
                                                                  cellDefine, timeScale});
+        meta.nodeMeta.back().second.defaultTransition = defaultTransition;
     }
 
     void visitToken(Token token) {
@@ -164,7 +165,18 @@ public:
                         }
                         break;
                     }
+                    case SyntaxKind::DefaultTransitionDirective: {
+                        // A missing value marks an erroneous directive, which changes nothing.
+                        auto value = s->as<DefaultTransitionDirectiveSyntax>().value;
+                        if (!value.isMissing()) {
+                            defaultTransition = value.kind == TokenKind::RealLiteral
+                                                    ? value.realValue()
+                                                    : value.intValue().toDouble();
+                        }
+                        break;
+                    }
                     case SyntaxKind::ResetAllDirective:
+                        defaultTransition = {};
                         defaultNetType = TokenKind::WireKeyword;
                         unconnectedDrive = TokenKind::Unknown;
                         cellDefine = false;
@@ -183,6 +195,7 @@ private:
     TokenKind unconnectedDrive = TokenKind::Unknown;
     bool cellDefine = false;
     std::optional<TimeScale> timeScale;
+    std::optional<double> defaultTransition;
 };
 
 } // namespace

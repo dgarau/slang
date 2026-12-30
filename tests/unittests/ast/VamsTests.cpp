@@ -634,7 +634,7 @@ endmodule
     CHECK(count(diag::AnalogOperatorOutsideAnalog) == 2);
     CHECK(count(diag::NotAllowedInAnalogInitial) == 1);
     CHECK(count(diag::AnalysisArgNotString) == 1);
-    CHECK(count(diag::VamsNotSupported) == 1);
+    CHECK(count(diag::AnalogArgNotVector) == 1);
 }
 
 TEST_CASE("VAMS $abstime and analysis()") {
@@ -818,14 +818,15 @@ module m;
         @(posedge clk) x = V(a);
         V(a) <+ x;
     end
-    analog @(above(V(a))) x = 1;
+    analog @(above(V(a))) V(a) <+ 1.0;
 endmodule
 )");
     Compilation compilation;
     compilation.addSyntaxTree(tree);
     auto c = codes(compilation);
     CHECK(c == std::vector<DiagCode>{diag::ContributionInEventStatement,
-                                     diag::ContributionInEventStatement, diag::VamsNotSupported});
+                                     diag::ContributionInEventStatement,
+                                     diag::ContributionInEventStatement});
 }
 
 TEST_CASE("VAMS digital events in analog blocks are legal") {
@@ -2184,4 +2185,266 @@ module top; electrical x, y, z; c #(2) u(x); c #(2) v(y); c #(3) t(z); endmodule
                  ": nb real x; x = nosuch; end endmodule\n"
                  "module top; electrical x, y; c u(x); c v(y); endmodule") ==
           std::vector<DiagCode>{diag::UndeclaredIdentifier});
+}
+
+TEST_CASE("VAMS FRONT-1: above, timer and absdelta as events") {
+    auto tree = vamsTree(R"(
+`include "disciplines.vams"
+module m;
+    electrical a;
+    real x, period;
+    integer on;
+    analog begin
+        @(above(V(a) - 2.5)) x = 1;
+        @(above(V(a), 1n, , on)) x = 2;
+        @(timer(0, period)) x = 3;
+        @(timer(1n, , 1p, on) or cross(V(a))) x = 4;
+        V(a) <+ x;
+    end
+    always @(above(V(a))) x = 5;
+    always @(timer(1n, 2n)) x = 6;
+    always @(absdelta(V(a), 0.1, , 1u)) x = V(a);
+    initial begin
+        @(absdelta(V(a), 0.1) or timer(5n)) x = 7;
+        x = @(above(V(a))) 8;
+    end
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    std::vector<AnalogBuiltinKind> analog, digital;
+    compilation.getRoot().visit(makeVisitor(
+        [&](auto&, const AnalogEventControl& ev) { analog.push_back(ev.eventKind); },
+        [&](auto&, const SignalEventControl& ev) {
+            REQUIRE(ev.analogEvent);
+            CHECK(ev.getVamsA2DVariable());
+            digital.push_back(ev.analogEvent->eventKind);
+        }));
+    using AK = AnalogBuiltinKind;
+    CHECK(analog == std::vector{AK::Above, AK::Above, AK::Timer, AK::Timer, AK::Cross});
+    CHECK(digital == std::vector{AK::Above, AK::Timer, AK::AbsDelta, AK::AbsDelta, AK::Timer,
+                                 AK::Above});
+}
+
+TEST_CASE("VAMS FRONT-1: event function errors") {
+    auto tree = vamsTree(R"(
+`include "disciplines.vams"
+module m;
+    electrical a;
+    real x;
+    analog begin
+        @(above(V(a), -1n)) x = 1;
+        @(timer(1n, -1n)) x = 1;
+        @(timer(1n, 1n, -1p)) x = 1;
+        @(absdelta(V(a), 0.1)) x = 1;
+        @(above()) x = 1;
+        @(timer(1, 2, 3, 4, 5)) x = 1;
+        V(a) <+ above(V(a));
+    end
+    always @(absdelta(V(a))) x = 5;
+    always @(absdelta(V(a), )) x = 5;
+    always @(absdelta(V(a), -0.1)) x = 5;
+    always @(posedge above(V(a))) x = 5;
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    CHECK(codes(compilation) ==
+          std::vector<DiagCode>{diag::AnalogEventTolerance, diag::AnalogEventTolerance,
+                                diag::AnalogEventInAnalog, diag::TooFewArguments,
+                                diag::TooManyArguments, diag::AnalogEventNotInEventControl,
+                                diag::TooFewArguments, diag::EmptyArgNotAllowed,
+                                diag::AnalogEventTolerance, diag::AnalogEventNotInEventControl});
+}
+
+TEST_CASE("VAMS FRONT-1: analog operators and small-signal functions bind") {
+    auto tree = vamsTree(R"(
+`include "disciplines.vams"
+module m;
+    electrical a, b;
+    branch (a, b) br;
+    parameter real num[0:1] = '{1.0, 2.0};
+    parameter integer n = 2;
+    real x;
+    analog begin
+        x = ddx(V(a) * 2, V(a)) + ddx(x, I(br)) + ddx(x, I(a, b));
+        x = idtmod(V(a)) + idtmod(V(a), 0, 1, , 1u);
+        x = absdelay(V(a), 1n) + absdelay(V(a), x, 2n);
+        x = slew(V(a)) + slew(V(a), 1e6, -1e6);
+        x = last_crossing(V(a)) + last_crossing(V(a), +1);
+        x = laplace_nd(V(a), '{1.0}, '{1, 1n}) + laplace_zp(V(a), , '{-1.0, 0.0}, 1u);
+        x = laplace_np(V(a), num, '{n{1.0}}) + laplace_zd(V(a), '{0, 0}, num);
+        x = zi_nd(V(a), '{1.0}, '{1.0, 0.5}, 1n) + zi_zp(V(a), , '{0.5, 0.0}, 1n, x, 0);
+        x = zi_np(V(a), num, , 1n, 1n) + zi_zd(V(a), '{0.5, 0}, num, 1n);
+        I(a) <+ ac_stim() + ac_stim("ac", 1, 0) + white_noise(x) + white_noise(x, "w");
+        I(a) <+ flicker_noise(x, 1) + flicker_noise(x, 1, "f") + noise_table('{1, 2, 3, 4});
+        I(a) <+ noise_table_log("file.txt", "t");
+        x = $limit(V(a)) + $limit(V(a, b), "pnjlim", $vt, 0.6) + $limit(V(a), lim, 0.5);
+    end
+    analog function real lim;
+        input v, old, step;
+        real v, old, step;
+        begin
+            lim = v;
+            $discontinuity(-1);
+        end
+    endfunction
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+}
+
+TEST_CASE("VAMS FRONT-1: analog operator argument errors") {
+    auto check = [](std::string_view expr, DiagCode code, const char* prefix = "x = ") {
+        auto tree = vamsTree(std::string("`include \"disciplines.vams\"\nmodule m;\n"
+                                         "electrical a, b; branch (a, b) br; real x; real v[0:1];\n"
+                                         "reg [3:0] r;\n"
+                                         "analog ") +
+                             prefix + std::string(expr) + ";\n" + R"(
+analog function real two; input a, b; real a, b; two = a; endfunction
+analog function real out; input a; output b; real a, b; begin b = 1; out = a; end endfunction
+function real dig(input real a, input real b); return a; endfunction
+endmodule
+)");
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+        INFO(expr);
+        CHECK(codes(compilation) == std::vector<DiagCode>{code});
+    };
+    check("ddx(x, x)", diag::DdxProbe);
+    check("ddx(x, V(a, b))", diag::DdxProbe);
+    check("ddx(x, V(br))", diag::DdxProbe);
+    check("ddx(x)", diag::TooFewArguments);
+    check("absdelay(x, 1n, x)", diag::ConstEvalNonConstVariable);
+    check("slew(x, 1, 2, 3)", diag::TooManyArguments);
+    check("slew()", diag::TooFewArguments);
+    check("laplace_nd(x, {1'b1, 1'b0}, '{1})", diag::AnalogArgNotVector);
+    check("laplace_nd(x, '{1}, 1)", diag::AnalogArgNotVector);
+    check("laplace_nd(x, '{1})", diag::TooFewArguments);
+    check("laplace_nd(x, v, '{1})", diag::ConstEvalNonConstVariable);
+    check("laplace_nd(x, '{1}, '{x})", diag::ConstEvalNonConstVariable);
+    check("zi_nd(x, '{1}, '{1})", diag::TooFewArguments);
+    check("zi_nd(x, '{1}, '{1}, x)", diag::ConstEvalNonConstVariable);
+    check("white_noise(x, 1)", diag::AnalogArgNotString);
+    check("ac_stim(1)", diag::AnalogArgNotString);
+    check("noise_table(1)", diag::AnalogArgNotVector);
+    check("$limit(x)", diag::LimitProbe);
+    check("$limit(V(a), 1)", diag::LimitFunction);
+    check("$limit(V(a), dig)", diag::LimitFunction);
+    check("$limit(V(a), two, 1)", diag::LimitFunctionFormals);
+    check("$limit(V(a), out)", diag::LimitFunctionFormals);
+    check("$simparam(1)", diag::AnalogArgNotString);
+    check("$simparam()", diag::TooFewArguments);
+    check("$temperature(1)", diag::TooManyArguments);
+    check("$vt(300, 1)", diag::TooManyArguments);
+    check("$discontinuity(-2)", diag::DiscontinuityDegree, "");
+    check("$discontinuity(0.5)", diag::DiscontinuityDegree, "");
+    check("$discontinuity(x)", diag::ConstEvalNonConstVariable, "");
+    check("while (x < 1) x = slew(x)", diag::NotAllowedInAnalogLoop, "");
+    check("while (x < 1) x = $limit(V(a))", diag::NotAllowedInAnalogLoop, "");
+}
+
+TEST_CASE("VAMS FRONT-1: environment functions") {
+    auto tree = vamsTree(R"(
+`include "disciplines.vams"
+module m;
+    electrical a;
+    real x, y;
+    string s;
+    analog begin
+        x = $temperature + $vt + $vt(300) + $vt($temperature + 10);
+        x = x + $simparam("gmin") + $simparam("tnom", 27);
+        s = $simparam$str("analysis_name");
+        $discontinuity;
+        @(cross(V(a))) $discontinuity(1);
+        V(a) <+ x;
+    end
+    initial y = $temperature + $vt + $simparam("gmin", 1);
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto bad = vamsTree(R"(
+module n;
+    parameter real t = $temperature;
+    real x;
+    initial x = slew(1.0);
+    initial $discontinuity(0);
+    initial x = $simparam("gmin", "x");
+endmodule
+)");
+    Compilation c2;
+    c2.addSyntaxTree(bad);
+    CHECK(codes(c2) == std::vector<DiagCode>{diag::SysFuncNotConst,
+                                             diag::AnalogOperatorOutsideAnalog,
+                                             diag::AnalogTaskInDigital, diag::BadSystemSubroutineArg});
+}
+
+TEST_CASE("VAMS FRONT-1: `default_transition") {
+    auto tree = vamsTree(R"(
+module first; endmodule
+`default_transition 10n
+module a; endmodule
+`define TR 5
+`default_transition `TR // comment
+module b; endmodule module b2; endmodule
+`default_transition 1.5e-9 module c; endmodule
+`define SET `default_transition 2n
+`SET
+module d; endmodule
+`resetall
+module e; endmodule
+)");
+    CHECK(tree->diagnostics().empty());
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+    auto value = [&](std::string_view name) {
+        return compilation.getRoot()
+            .lookupName<InstanceSymbol>(name)
+            .getDefinition()
+            .defaultTransition;
+    };
+    CHECK(!value("first"));
+    CHECK(value("a") == 10e-9);
+    CHECK(value("b") == 5.0);
+    CHECK(value("b2") == 5.0);
+    CHECK(value("c") == 1.5e-9);
+    CHECK(value("d") == 2e-9);
+    CHECK(!value("e"));
+
+    // The metadata made from the syntax alone has the same values.
+    auto meta = parsing::ParserMetadata::fromSyntax(tree->root());
+    REQUIRE(meta.nodeMeta.size() == 7);
+    CHECK(meta.nodeMeta[1].second.defaultTransition == 10e-9);
+    CHECK(!meta.nodeMeta[6].second.defaultTransition);
+
+    auto check = [](std::string_view text, DiagCode code) {
+        auto tree = vamsTree(std::string(text));
+        INFO(text);
+        REQUIRE(tree->diagnostics().size() == 1);
+        CHECK(tree->diagnostics()[0].code == code);
+        // The module after the directive is still there.
+        CHECK(tree->getMetadata().nodeMeta.size() == 1);
+    };
+    check("`default_transition\nmodule m; endmodule\n", diag::DefaultTransitionValue);
+    check("`default_transition module m; endmodule\n", diag::DefaultTransitionValue);
+    check("`default_transition -1n\nmodule m; endmodule\n", diag::DefaultTransitionNegative);
+    check("`default_transition 1n + 1n\nmodule m; endmodule\n", diag::VamsNotSupported);
+    check("`default_transition (1n)\nmodule m; endmodule\n", diag::VamsNotSupported);
+    check("module m;\n`default_transition 1n\nendmodule\n", diag::DefaultTransitionInside);
+
+    // A macro of the user keeps its meaning; SystemVerilog has no such directive.
+    auto macro = vamsTree("`define default_transition 1.5\n"
+                          "module m; real x = `default_transition; endmodule\n");
+    CHECK(macro->diagnostics().empty());
+    auto sv = SyntaxTree::fromText("`default_transition 1n\nmodule m; endmodule\n");
+    REQUIRE(!sv->diagnostics().empty());
+    CHECK(sv->diagnostics()[0].code == diag::UnknownDirective);
 }

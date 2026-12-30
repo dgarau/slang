@@ -9,6 +9,7 @@
 
 #include "slang/diagnostics/LexerDiags.h"
 #include "slang/diagnostics/PreprocessorDiags.h"
+#include "slang/diagnostics/VamsDiags.h"
 #include "slang/parsing/TokenKind.h"
 #include "slang/syntax/AllSyntax.h"
 #include "slang/text/Glob.h"
@@ -367,6 +368,7 @@ void Preprocessor::resetAllDirectives() {
     defaultNetType = TokenKind::WireKeyword;
     unconnectedDrive = TokenKind::Unknown;
     cellDefine = false;
+    defaultTransition = std::nullopt;
     resetProtectState();
 }
 
@@ -528,7 +530,15 @@ Token Preprocessor::handleDirectives(Token token) {
                         trivia.push_back(handleDefineDirective(token));
                         break;
                     case SyntaxKind::MacroUsage: {
-                        auto [directive, extra] = handleMacroUsage(token);
+                        // SVMake VAMS FRONT-1: a directive in Verilog-AMS source only, unless the
+                        // source defines a macro of that name.
+                        const bool isTransition = currentVamsSource &&
+                                                  LF::getDirectiveName(token.valueText()) ==
+                                                      "default_transition"sv &&
+                                                  !findMacro(token).valid();
+                        auto [directive, extra] = isTransition
+                                                      ? handleDefaultTransitionDirective(token)
+                                                      : handleMacroUsage(token);
                         trivia.push_back(directive);
                         if (extra)
                             trivia.push_back(extra);
@@ -1522,6 +1532,79 @@ Trivia Preprocessor::handleDefaultDecayTimeDirective(Token directive) {
 
     auto result = alloc.emplace<DefaultDecayTimeDirectiveSyntax>(directive, time);
     return Trivia(TriviaKind::Directive, result);
+}
+
+std::pair<Trivia, Trivia> Preprocessor::handleDefaultTransitionDirective(Token directive) {
+    if (designElementDepth)
+        addDiag(diag::DefaultTransitionInside, directive.range());
+
+    // The value has to be on the line of the directive; anything after it belongs to the source.
+    auto nextOnLine = [&] {
+        if (!peekSameLine())
+            return Token();
+        auto next = peek();
+        return peekSameLine() && next.kind != TokenKind::EndOfFile ? next : Token();
+    };
+    auto isNumber = [](Token token) {
+        return token.kind == TokenKind::RealLiteral || token.kind == TokenKind::IntegerLiteral;
+    };
+    auto continuesExpression = [](Token token) {
+        return token.kind == TokenKind::Question ||
+               SyntaxFacts::getBinaryExpression(token.kind) != SyntaxKind::Unknown;
+    };
+
+    SmallVector<Token, 4> skipped;
+    auto skipLine = [&] {
+        while (nextOnLine())
+            skipped.push_back(consume());
+    };
+
+    Token value;
+    auto next = nextOnLine();
+    if (isNumber(next)) {
+        value = consume();
+        if (auto after = nextOnLine(); after && continuesExpression(after)) {
+            addDiag(diag::VamsNotSupported, after.range())
+                << "expression as the value of `default_transition"sv;
+            skipLine();
+        }
+        else if (!designElementDepth) {
+            defaultTransition = value.kind == TokenKind::RealLiteral ? value.realValue()
+                                                                     : value.intValue().toDouble();
+        }
+    }
+    else {
+        const auto location = next ? next.location()
+                                   : directive.location() + directive.rawText().length();
+        value = Token::createMissing(alloc, TokenKind::RealLiteral, location);
+        if (next && next.kind == TokenKind::Minus) {
+            skipped.push_back(consume());
+            const bool number = isNumber(nextOnLine());
+            if (number)
+                addDiag(diag::DefaultTransitionNegative, next.range());
+            else
+                addDiag(diag::VamsNotSupported, next.range())
+                    << "expression as the value of `default_transition"sv;
+            skipLine();
+        }
+        else if (next && (next.kind == TokenKind::Plus || next.kind == TokenKind::IntegerBase ||
+                          next.kind == TokenKind::OpenParenthesis ||
+                          next.kind == TokenKind::Identifier)) {
+            addDiag(diag::VamsNotSupported, next.range())
+                << "expression as the value of `default_transition"sv;
+            skipLine();
+        }
+        else {
+            addDiag(diag::DefaultTransitionValue, location);
+        }
+    }
+
+    Trivia skippedTrivia;
+    if (!skipped.empty())
+        skippedTrivia = Trivia(TriviaKind::SkippedTokens, skipped.copy(alloc));
+
+    auto result = alloc.emplace<DefaultTransitionDirectiveSyntax>(directive, value);
+    return {Trivia(TriviaKind::Directive, result), skippedTrivia};
 }
 
 Trivia Preprocessor::handleDefaultTriregStrengthDirective(Token directive) {

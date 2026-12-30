@@ -165,6 +165,10 @@ public:
     /// the user. If none is set, this returns false.
     bool getCellDefine() const { return cellDefine; }
 
+    /// SVMake VAMS FRONT-1: gets the rise and fall time of the transition filters that name none, in
+    /// seconds, from the last `default_transition directive (VAMS-2023 10.3).
+    std::optional<double> getDefaultTransition() const { return defaultTransition; }
+
     /// Gets the currently active keyword version in use by the preprocessor.
     KeywordVersion getCurrentKeywordVersion() const { return keywordVersionStack.back().version; }
 
@@ -237,6 +241,7 @@ private:
     Trivia handleCellDefineDirective(Token directive);
     Trivia handleEndCellDefineDirective(Token directive);
     Trivia handleDefaultDecayTimeDirective(Token directive);
+    std::pair<Trivia, Trivia> handleDefaultTransitionDirective(Token directive);
     Trivia handleDefaultTriregStrengthDirective(Token directive);
     Trivia createSimpleDirective(Token directive);
     std::pair<Trivia, Trivia> handlePragmaDirective(Token directive);
@@ -599,6 +604,7 @@ private:
     bool currentVamsSource = false;
     uint64_t vamsTokenCount = 0;
     MacroDef vamsEnableMacro;
+    std::optional<double> defaultTransition;
 
     /// Various state set by preprocessor directives.
     std::vector<KeywordVersionState> keywordVersionStack;

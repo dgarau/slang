@@ -234,7 +234,30 @@ enum class SLANG_EXPORT AnalogBuiltinKind : uint8_t {
     Timer,
     AbsDelta,
     BoundStep,
-    Unsupported
+    Ddx,
+    IdtMod,
+    AbsDelay,
+    Slew,
+    LastCrossing,
+    LaplaceNd,
+    LaplaceNp,
+    LaplaceZd,
+    LaplaceZp,
+    ZiNd,
+    ZiNp,
+    ZiZd,
+    ZiZp,
+    AcStim,
+    WhiteNoise,
+    FlickerNoise,
+    NoiseTable,
+    NoiseTableLog,
+    Temperature,
+    ThermalVoltage,
+    SimParam,
+    SimParamStr,
+    Limit,
+    Discontinuity
 };
 
 } // namespace slang::ast

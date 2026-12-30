@@ -1449,6 +1449,7 @@ static constexpr auto IgnoredSyntaxKinds = {
     SyntaxKind::UnconnectedDriveDirective,
     SyntaxKind::DefaultDecayTimeDirective,
     SyntaxKind::DefaultTriregStrengthDirective,
+    SyntaxKind::DefaultTransitionDirective,
     SyntaxKind::LineDirective,
     SyntaxKind::UndefDirective,
     SyntaxKind::BeginKeywordsDirective,

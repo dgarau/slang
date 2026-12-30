@@ -1448,6 +1448,7 @@ private:
         UnconnectedDrive unconnectedDrive = UnconnectedDrive::None;
         bool cellDefine = false;
         bool vamsSource = false; // SVMake VAMS P0.1
+        std::optional<double> defaultTransition; // SVMake VAMS FRONT-1
     };
 
     // Map from syntax nodes to parse-time metadata about them.

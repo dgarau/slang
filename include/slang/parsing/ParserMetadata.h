@@ -29,6 +29,9 @@ struct SLANG_EXPORT ParserMetadata {
         /// SVMake VAMS P0.1: the declaration began in Verilog-AMS source text (captured by the
         /// parser after the module header; a tree rebuilt from syntax alone loses it).
         bool vamsSource = false;
+
+        /// SVMake VAMS FRONT-1: the value of the `default_transition directive in force, in seconds.
+        std::optional<double> defaultTransition;
     };
 
     /// Specific metadata that was in effect when certain syntax nodes were parsed

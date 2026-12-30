@@ -223,6 +223,11 @@ public:
     /// SVMake VAMS P0.1: the definition was parsed as Verilog-AMS source text.
     bool isVams = false;
 
+    /// SVMake VAMS FRONT-1: the rise and fall time, in seconds, of the transition filters of the
+    /// definition that name none: the value of the `default_transition directive in force
+    /// (VAMS-2023 10.3).
+    std::optional<double> defaultTransition;
+
     /// SVMake VAMS FRONT-1: other names of the parameters (VAMS-2023 3.4.7).
     struct ParameterAlias {
         std::string_view name;

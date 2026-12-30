@@ -2291,6 +2291,9 @@ token time
 DefaultTriregStrengthDirective base=Directive
 token strength
 
+DefaultTransitionDirective base=Directive
+token value
+
 LineDirective base=Directive
 token lineNumber
 token fileName
