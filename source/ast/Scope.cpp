@@ -1596,6 +1596,60 @@ struct NestedInstantiationFinder : public SyntaxVisitor<NestedInstantiationFinde
     void handle(const StatementSyntax&) {}
 };
 
+// Finds a bind directive in the scope, or in a generate block below it that is taken, that
+// instantiates the given nested definition. The instance goes elsewhere, where nothing may have
+// been elaborated yet. The name is looked up where the directive stands [23.11], so it has to
+// come to this very definition.
+bool isBoundFrom(const Scope& scope, const SyntaxNode& syntax, const DefinitionSymbol& def) {
+    if (syntax.kind == SyntaxKind::BindDirective) {
+        Token type;
+        auto& instantiation = *syntax.as<BindDirectiveSyntax>().instantiation;
+        if (instantiation.kind == SyntaxKind::HierarchyInstantiation)
+            type = instantiation.as<HierarchyInstantiationSyntax>().type;
+        else if (instantiation.kind == SyntaxKind::PrimitiveInstantiation)
+            type = instantiation.as<PrimitiveInstantiationSyntax>().type;
+
+        return type.kind == TokenKind::Identifier && type.valueText() == def.name &&
+               scope.getCompilation().tryGetDefinition(def.name, scope).definition == &def;
+    }
+
+    auto anyOf = [&](auto& members) {
+        return std::ranges::any_of(members, [&](const MemberSyntax* member) {
+            // Blocks inside are found as members of the scope, if they are taken.
+            return (member->kind == SyntaxKind::BindDirective ||
+                    member->kind == SyntaxKind::GenerateRegion) &&
+                   isBoundFrom(scope, *member, def);
+        });
+    };
+    switch (syntax.kind) {
+        case SyntaxKind::GenerateBlock:
+            return anyOf(syntax.as<GenerateBlockSyntax>().members);
+        case SyntaxKind::GenerateRegion:
+            return anyOf(syntax.as<GenerateRegionSyntax>().members);
+        case SyntaxKind::ModuleDeclaration:
+        case SyntaxKind::InterfaceDeclaration:
+        case SyntaxKind::ProgramDeclaration:
+            return anyOf(syntax.as<ModuleDeclarationSyntax>().members);
+        default:
+            return false;
+    }
+}
+
+bool isBoundFromTakenBlock(const Scope& scope, const DefinitionSymbol& def) {
+    for (auto& member : scope.members()) {
+        if (auto block = member.as_if<GenerateBlockSymbol>(); block && !block->isUninstantiated) {
+            auto syntax = block->getSyntax();
+            if ((syntax && isBoundFrom(*block, *syntax, def)) || isBoundFromTakenBlock(*block, def))
+                return true;
+        }
+        else if (auto array = member.as_if<GenerateBlockArraySymbol>()) {
+            if (isBoundFromTakenBlock(*array, def))
+                return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 void Scope::handleNestedDefinition(const ModuleDeclarationSyntax& syntax) const {
@@ -1633,6 +1687,12 @@ void Scope::handleNestedDefinition(const ModuleDeclarationSyntax& syntax) const 
     elaborateTakenBlocks(*this);
     if (def->getInstanceCount() > 0)
         return;
+
+    // A bind directive instantiates it explicitly too, wherever its target is (SVMake K-5127).
+    if (auto bodySyntax = thisSym->getSyntax();
+        (bodySyntax && isBoundFrom(*this, *bodySyntax, *def)) || isBoundFromTakenBlock(*this, *def)) {
+        return;
+    }
 
     // For a sibling nested module look through the syntax of the enclosing module.
     for (auto parent = syntax.parent; parent; parent = parent->parent) {
