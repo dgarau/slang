@@ -1191,6 +1191,110 @@ Compilation::DefinitionLookupResult Compilation::getDefinition(std::string_view 
     return result.first;
 }
 
+// Follows the rest of a path down from the given scope to the body of an instance.
+static const InstanceBodySymbol* findBodyByPath(const Scope& scope,
+                                                std::span<const OpaqueInstancePath::Entry> path) {
+    using Entry = OpaqueInstancePath::Entry;
+    auto startsWith = [&](const Entry& entry) { return !path.empty() && path[0] == entry; };
+
+    auto visit = [&](const Symbol& member) -> const InstanceBodySymbol* {
+        switch (member.kind) {
+            case SymbolKind::Instance: {
+                auto& inst = member.as<InstanceSymbol>();
+                if (inst.body.flags.has(InstanceFlags::Uninstantiated))
+                    return nullptr;
+
+                size_t used = 1;
+                if (!inst.arrayPath.empty()) {
+                    used = inst.arrayPath.size();
+                    if (path.size() < used ||
+                        !std::ranges::equal(inst.arrayPath, path.first(used),
+                                            [](uint32_t a, const Entry& b) { return Entry(a) == b; })) {
+                        return nullptr;
+                    }
+                }
+                else {
+                    auto syntax = inst.getSyntax() ? inst.getSyntax() : inst.body.getSyntax();
+                    if (!syntax || !startsWith(*syntax))
+                        return nullptr;
+                }
+
+                if (path.size() == used)
+                    return &inst.body;
+                return findBodyByPath(inst.body, path.subspan(used));
+            }
+            case SymbolKind::InstanceArray: {
+                // The elements have the indices of all dimensions.
+                auto& array = member.as<InstanceArraySymbol>();
+                if (scope.asSymbol().kind == SymbolKind::InstanceArray)
+                    return findBodyByPath(array, path);
+                if (!array.getSyntax() || !startsWith(*array.getSyntax()))
+                    return nullptr;
+                return findBodyByPath(array, path.subspan(1));
+            }
+            case SymbolKind::GenerateBlockArray:
+                if (!member.getSyntax() || !startsWith(*member.getSyntax()))
+                    return nullptr;
+                return findBodyByPath(member.as<GenerateBlockArraySymbol>(), path.subspan(1));
+            case SymbolKind::GenerateBlock: {
+                auto& block = member.as<GenerateBlockSymbol>();
+                const bool isElement = scope.asSymbol().kind == SymbolKind::GenerateBlockArray;
+                if (block.isUninstantiated || (!isElement && !block.getSyntax()) ||
+                    !startsWith(isElement ? Entry(block.constructIndex)
+                                          : Entry(*block.getSyntax()))) {
+                    return nullptr;
+                }
+                return findBodyByPath(block, path.subspan(1));
+            }
+            default:
+                return nullptr;
+        }
+    };
+
+    if (scope.asSymbol().kind == SymbolKind::InstanceArray) {
+        for (auto element : scope.asSymbol().as<InstanceArraySymbol>().elements) {
+            if (auto body = visit(*element))
+                return body;
+        }
+        return nullptr;
+    }
+
+    for (auto& member : scope.members()) {
+        if (auto body = visit(member))
+            return body;
+    }
+    return nullptr;
+}
+
+const InstanceBodySymbol* Compilation::findDefinitionHolder(
+    const Scope& scope, const std::shared_ptr<const OpaqueInstancePath>& path) const {
+
+    if (auto it = definitionHolders.find(path.get()); it != definitionHolders.end())
+        return it->second;
+
+    const InstanceBodySymbol* result = nullptr;
+    std::span<const OpaqueInstancePath::Entry> entries = path->entries;
+    auto body = scope.getContainingInstance();
+    while (body && body->parentInstance && !result) {
+        OpaqueInstancePath current(*body->parentInstance);
+        const size_t length = current.entries.size();
+        if (length <= entries.size() &&
+            std::ranges::equal(current.entries, entries.first(length))) {
+            result = length == entries.size() ? body
+                                              : findBodyByPath(*body, entries.subspan(length));
+        }
+
+        auto parent = body->parentInstance->getParentScope();
+        body = parent ? parent->getContainingInstance() : nullptr;
+    }
+
+    if (!result)
+        result = findBodyByPath(*root, entries);
+    if (result)
+        definitionHolders.emplace(path.get(), result);
+    return result;
+}
+
 Compilation::DefinitionLookupResult Compilation::getDefinition(
     std::string_view name, const Scope& scope, SourceRange sourceRange,
     const BindDirectiveInfo& bindInfo) const {
@@ -1202,7 +1306,14 @@ Compilation::DefinitionLookupResult Compilation::getDefinition(
             case SyntaxKind::InterfaceDeclaration:
             case SyntaxKind::ProgramDeclaration: {
                 auto& mds = bindInfo.instantiationDefSyntax->as<ModuleDeclarationSyntax>();
-                result.definition = getDefinition(scope, mds);
+                if (!bindInfo.definitionHolder) {
+                    result.definition = getDefinition(scope, mds);
+                }
+                else if (auto holder = findDefinitionHolder(scope, bindInfo.definitionHolder)) {
+                    // The parameters and names of that instance apply, whatever is declared around
+                    // the target [23.9, 23.11].
+                    result.definition = getDefinition(*holder, mds);
+                }
                 if (!result.definition)
                     errorMissingDef(name, scope, sourceRange, diag::UnknownModule);
                 break;
@@ -3628,7 +3739,7 @@ static bool isInsideInstance(const Scope& scope, const InstanceSymbol& inst) {
     return false;
 }
 
-static bool isInsideVirtualIface(const Scope& scope) {
+bool isInsideVirtualIface(const Scope& scope) {
     auto body = scope.getContainingInstance();
     while (body && body->parentInstance) {
         if (body->flags.has(InstanceFlags::Virtual))

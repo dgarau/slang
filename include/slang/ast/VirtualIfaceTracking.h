@@ -121,6 +121,9 @@ private:
     flat_hash_map<const DefinitionSymbol*, std::vector<const InstanceSymbol*>> kinds;
 };
 
+/// Returns true if the scope lies in the body of a virtual interface type.
+bool isInsideVirtualIface(const Scope& scope);
+
 /// Walks the bodies of a real interface and of a virtual one, of the same type, and returns the
 /// first member of the real one that is not bound alike, or null.
 const Symbol* findBindingMismatch(const Scope& real, const Scope& virt,

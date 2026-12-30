@@ -751,6 +751,14 @@ std::shared_ptr<const Compilation::OverrideState> Compilation::resolveDefParamsA
                                                              : nullptr;
                 info.isNewConfigRoot = def.configRoot != nullptr;
 
+                // A nested definition is there once for each instance that declares it. In the
+                // body of a virtual interface type there is no path to it.
+                auto holder = def.definition ? def.definition->getParentScope() : nullptr;
+                if (holder && holder->getContainingInstance() && !isInsideVirtualIface(*holder)) {
+                    info.definitionHolder = std::make_shared<OpaqueInstancePath>(
+                        holder->asSymbol());
+                }
+
                 if (auto rule = def.configRule) {
                     // One clause can be found again by its syntax, in the config of the
                     // bind directive or in the nested one. The memory for anything else is

@@ -4143,6 +4143,71 @@ TEST_CASE("SVMake K-5127: a nested definition that a bind instantiates is not im
               "endmodule") == "top.a.b top.n");
 }
 
+TEST_CASE("SVMake K-4778: a bind of a nested module takes the one of the instance it stands in") {
+    // Lists the instances of m, each with its parameter K, and the errors.
+    auto run = [](std::string_view text, std::initializer_list<std::string_view> tops = {"tb"}) {
+        CompilationOptions options;
+        for (auto top : tops)
+            options.topModules.emplace(top);
+        Compilation compilation(options);
+        compilation.addSyntaxTree(SyntaxTree::fromText(text));
+        std::vector<std::string> found;
+        compilation.getRoot().visit(makeVisitor([&](auto& visitor, const InstanceSymbol& inst) {
+            if (inst.getDefinition().name == "m" &&
+                !inst.body.flags.has(InstanceFlags::Uninstantiated)) {
+                auto k = inst.body.find("L");
+                REQUIRE(k);
+                found.push_back(inst.getHierarchicalPath() + "=" +
+                                k->as<ParameterSymbol>().getValue().toString());
+            }
+            visitor.visitDefault(inst);
+        }));
+        std::ranges::sort(found);
+        for (auto& diag : compilation.getAllDiagnostics().filter(DefaultIgnoreWarnings))
+            found.push_back(std::string(toString(diag.code)));
+
+        std::string result;
+        for (auto& str : found)
+            result += (result.empty() ? "" : " ") + str;
+        return result;
+    };
+
+    const std::string mid = "module mid; endmodule module deep; mid d(); endmodule\n";
+    const std::string m = "module m; localparam int L = K; endmodule ";
+
+    // The target is declared outside, directly below or further down; a module m of the
+    // compilation unit is not meant.
+    const std::string tb = "module tb; localparam int K = 3; " + m + "mid a(); deep e(); " +
+                           "bind mid m b(); endmodule\n";
+    CHECK(run(mid + tb) == "tb.a.b=3 tb.e.d.b=3");
+    CHECK(run("localparam int K = 9; " + m + mid + tb) == "tb.a.b=3 tb.e.d.b=3");
+
+    // The target is below another top, which is elaborated first.
+    CHECK(run(mid + "module aa; mid i(); endmodule " + tb, {"aa", "tb"}) ==
+          "aa.i.b=3 tb.a.b=3 tb.e.d.b=3");
+
+    // Each instance has a definition of its own, in arrays and generate blocks as well.
+    auto bindIn = [&](std::string_view target) {
+        return "module h #(int K = 0); " + m + "if (K == 1) bind " + std::string(target) +
+               " m b(); endmodule\n";
+    };
+    CHECK(run(mid + bindIn("mid") + "module tb; h #(1) h1(); h #(2) h2(); mid a(); endmodule") ==
+          "tb.a.b=1 tb.h2.m=2");
+    CHECK(run(mid + bindIn("tb.a") +
+              "module tb; for (genvar i = 0; i < 2; i++) begin : g h #(i) x(); end mid a(); "
+              "endmodule") == "tb.a.b=1 tb.g[0].x.m=0");
+    CHECK(run(mid + bindIn("tb.a") +
+              "module tb; h x[2][2](); defparam x[1][0].K = 1; mid a(); endmodule") ==
+          "tb.a.b=1 tb.x[0][0].m=0 tb.x[0][1].m=0 tb.x[1][1].m=0");
+
+    // The target lies in an instance that has an m of its own [23.9].
+    CHECK(run(mid + "module h #(int K = 0); " + m + "mid a(); if (K == 1) bind tb.h2.a m b(); " +
+              "endmodule module tb; h #(1) h1(); h #(2) h2(); endmodule") ==
+          "tb.h2.a.b=1 tb.h2.m=2");
+    CHECK(run("module h #(int K = 0); " + m + "if (K == 1) bind tb.h2 m b(); endmodule " +
+              "module tb; h #(1) h1(); h #(2) h2(); endmodule") == "tb.h2.b=1 tb.h2.m=2");
+}
+
 TEST_CASE("Duplicate packages and configs use the last definition") {
     auto tree = SyntaxTree::fromText(R"(
 package p; localparam V = 1; endpackage
