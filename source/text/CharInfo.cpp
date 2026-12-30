@@ -38,6 +38,10 @@ struct UnicodeCharSet {
 };
 
 bool isPrintableUnicode(uint32_t c) {
+    // Nearly everything that is asked about is ASCII, so don't search the table for it.
+    if (c >= 0x20 && c <= 0x7E)
+        return true;
+
     // https://unicode.org/Public/14.0.0/ucdxml/
     static const UnicodeCharRange PrintableRanges[] = {
         {0x0020, 0x007E},   {0x00A0, 0x00AC},   {0x00AE, 0x0377},   {0x037A, 0x037F},
@@ -225,6 +229,10 @@ bool isPrintableUnicode(uint32_t c) {
 
 int charWidthUnicode(uint32_t c) {
     SLANG_ASSERT(isPrintableUnicode(c));
+
+    // No combining or wide character is ASCII.
+    if (c >= 0x20 && c <= 0x7E)
+        return 1;
 
     // Sorted list of non-spacing and enclosing combining mark intervals as
     // defined in "3.6 Combination" of
