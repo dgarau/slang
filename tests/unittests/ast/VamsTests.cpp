@@ -2583,6 +2583,46 @@ using Codes = std::vector<DiagCode>;
 
 } // namespace
 
+TEST_CASE("VAMS: no net of an analog discipline is undriven (VD-85)") {
+    Compilation compilation;
+    compilation.addSyntaxTree(vamsTree(Annex + R"(
+module r(p, n, o, d, w);
+    inout p, n; output o, d, w;
+    electrical p, n, o, mid;
+    ddiscrete d;
+    electrical idle;
+    wire u;
+    real x;
+    analog begin
+        I(p, mid) <+ V(p, mid);
+        I(mid, n) <+ V(mid, n);
+        V(o) <+ u ? 1.0 : 0.0;
+    end
+endmodule
+)"s));
+    CHECK(codes(compilation) == Codes{});
+
+    compilation.freeze();
+    analysis::AnalysisOptions options;
+    options.flags = analysis::AnalysisFlags::CheckUnused |
+                    analysis::AnalysisFlags::CheckInstanceDrivers;
+    analysis::AnalysisManager manager(options);
+    manager.analyze(compilation);
+
+    std::vector<std::pair<DiagCode, std::string>> found;
+    for (auto& d : manager.getDiagnostics())
+        found.emplace_back(d.code, std::get<std::string>(d.args[0]));
+    std::ranges::sort(found, [](auto& a, auto& b) { return a.second < b.second; });
+
+    // The digital nets keep their warnings, and an analog net that nothing uses is still unused.
+    CHECK(found == std::vector<std::pair<DiagCode, std::string>>{
+                       {diag::UndrivenPort, "d"},
+                       {diag::UnusedNet, "idle"},
+                       {diag::UndrivenNet, "u"},
+                       {diag::UndrivenPort, "w"},
+                       {diag::UnusedVariable, "x"}});
+}
+
 TEST_CASE("VAMS FRONT-2: a discipline line attaches to a net or reg (3.6.3, 6.5.2.2)") {
     // The lines in every order, for a reg and for a wire.
     std::vector<std::string> lines{"output o;", "reg o;", "ddiscrete o;"};

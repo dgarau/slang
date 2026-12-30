@@ -9,6 +9,7 @@
 
 #include "slang/analysis/AnalysisManager.h"
 #include "slang/analysis/ValueDriver.h"
+#include "slang/ast/symbols/AnalogSymbols.h"
 #include "slang/ast/ASTVisitor.h"
 #include "slang/ast/EvalContext.h"
 #include "slang/diagnostics/AnalysisDiags.h"
@@ -32,6 +33,14 @@ static bool hasUnusedAttrib(const Compilation& compilation, const Symbol& symbol
             return attr->getValue().isTrue();
     }
     return false;
+}
+
+// SVMake VAMS (VD-85): a net with a continuous discipline (VAMS-2023 3.6.2.2).
+inline bool isAnalogNet(const ValueSymbol& symbol) {
+    if (symbol.kind != SymbolKind::Net)
+        return false;
+    auto discipline = symbol.as<NetSymbol>().discipline;
+    return discipline && discipline->isContinuous();
 }
 
 // Determines whether the given port is a candidate for checking
@@ -65,6 +74,10 @@ static bool canCheckDrivers(const PortSymbol& port) {
         if (!lvalue)
             return false;
     }
+
+    // SVMake VAMS (VD-85): the bits of an analog net have no drivers.
+    if (isAnalogNet(symbol))
+        return false;
 
     // Nets with an implicit pull or supply are always driven.
     if (symbol.kind == SymbolKind::Net) {
@@ -522,7 +535,10 @@ private:
 
         // A declaration initializer (e.g. a net declaration assignment)
         // counts as driving the symbol.
-        const bool hasInitializer = symbol.getDeclaredType()->getInitializerSyntax() != nullptr;
+        // So does an analog net (SVMake VAMS, VD-85): a contribution in any module that is
+        // connected to it decides its value, and none of them assigns to it.
+        const bool hasInitializer = symbol.getDeclaredType()->getInitializerSyntax() != nullptr ||
+                                    isAnalogNet(symbol);
 
         auto portRef = symbol.getFirstPortBackref();
         if (portRef) {
