@@ -4615,3 +4615,111 @@ endmodule
     CHECK(count == 5);
     CHECK(diags.size() == 5);
 }
+
+// Returns the value of t.p, or the names of the errors.
+static std::string ext56Bits(const std::string& text) {
+    Compilation compilation;
+    compilation.addSyntaxTree(SyntaxTree::fromText(text));
+    std::string errors;
+    for (auto& diag : compilation.getAllDiagnostics()) {
+        if (diag.isError())
+            errors += (errors.empty() ? "" : " ") + std::string(toString(diag.code));
+    }
+    if (!errors.empty())
+        return errors;
+    return compilation.getRoot().lookupName<ParameterSymbol>("t.p").getValue().toString();
+}
+
+TEST_CASE("SVMake K-5945: a member type with the name of the declaration being made") {
+    const std::string T = "typedef bit [6:0] T;\n";
+    auto module = [&](const std::string& items, const std::string& before) {
+        return ext56Bits(before + "module t;\n" + items + "\nendmodule\n");
+    };
+    const std::string p = " localparam int p = $bits(T);";
+    const std::string early = "UsedBeforeDeclared";
+
+    CHECK(module("typedef struct packed {T a; bit b;} T;" + p, T) == "8");
+    CHECK(module("typedef struct {T a; bit b;} T;" + p, T) == "8");
+    CHECK(module("typedef union packed {T a; bit [6:0] b;} T;" + p, T) == "7");
+    CHECK(module("typedef union {T a; bit b;} T; T v; localparam int p = $bits(v.a);", T) == "7");
+    CHECK(module("struct packed {T a; bit b;} T;" + p, T) == "8");
+    CHECK(module("typedef struct packed {struct packed {T a; bit b;} c; bit d;} T;" + p, T) == "9");
+    CHECK(ext56Bits(T + "class C; typedef struct packed {T a; bit b;} T; endclass\n"
+                        "module t; localparam int p = $bits(C::T); endmodule") == "8");
+    CHECK(ext56Bits(T + "module t(input struct packed {T a; bit b;} T);"
+                        " localparam int p = $bits(T); endmodule") == "8");
+
+    CHECK(module("typedef struct packed {T a; bit b;} T;" + p, "").starts_with(early));
+    // A forward typedef makes it the type itself.
+    CHECK(module("typedef T; typedef struct packed {T a; bit b;} T;" + p, T)
+              .starts_with("RecursiveDefinition"));
+}
+
+TEST_CASE("SVMake K-5945: a nested struct or union doesn't see the members around it") {
+    const std::string T = "typedef bit [3:0] T;\n";
+    auto bits = [](const std::string& before, const std::string& type) {
+        return ext56Bits(before + "module t; typedef " + type +
+                         " S; localparam int p = $bits(S); endmodule");
+    };
+    CHECK(bits(T, "struct packed {T T; struct packed {T x;} y;}") == "8");
+    CHECK(bits(T, "struct packed {T T; union packed {T x; bit [3:0] z;} y;}") == "8");
+    CHECK(bits(T, "struct packed {T T; struct packed {struct packed {T x;} z;} y;}") == "8");
+    CHECK(bits(T, "union packed {T T; struct packed {T x;} y;}") == "4");
+    CHECK(bits(T, "struct {T T; struct {T x;} y;}") == "8");
+    CHECK(ext56Bits(T + "module t; union {T T; union {T x; bit [2:0] z;} y;} u;"
+                        " localparam int p = $bits(u.y.x); endmodule") == "4");
+    // Silently 16 with the member.
+    CHECK(bits("bit [2:0] a;\n",
+               "struct packed {bit [7:0] a; struct packed {bit [$bits(a)-1:0] b;} y;}") == "11");
+    CHECK(ext56Bits("package q; typedef bit [3:0] len; typedef struct packed {len [1:0] len;"
+                    " struct packed {len hi; len lo;} s;"
+                    " union packed {len a; bit [3:0] b;} u;} hdr; endpackage"
+                    " module t; localparam int p = $bits(q::hdr); endmodule") == "20");
+    // A direct use is accepted, also from an enumeration.
+    CHECK(bits("", "struct packed {bit [7:0] a; bit [$bits(a)-1:0] b;}") == "16");
+    CHECK(bits("", "struct packed {bit [7:0] a; enum bit [3:0] {A = $bits(a)} b;"
+                   " bit [A-1:0] c;}") == "20");
+
+    // The constants of an enumeration are declared in the struct.
+    const std::string e = "struct packed {enum bit [1:0] {A, B} e;"
+                          " struct packed {bit [B:0] x;} y;}";
+    CHECK(bits("", e) == "4");
+    CHECK(bits("localparam B = 9;\n", e) == "4");
+}
+
+TEST_CASE("SVMake K-5945: a struct or union in a statement or an enumeration") {
+    auto func = [](const std::string& body, const std::string& arg) {
+        return ext56Bits("module t; localparam W = 3; function automatic int f(" + arg + "); " +
+                         body + " endfunction localparam int p = f(" + (arg.empty() ? "" : "9") +
+                         "); endmodule");
+    };
+    const std::string used = "return $bits(struct packed {bit [W:0] x;});";
+    // What the block declares before it, no matter the kind of type.
+    CHECK(func("localparam W = 7; " + used, "") == "8");
+    CHECK(func("localparam W = 7; return $bits(struct {bit [W:0] x;});", "") == "8");
+    CHECK(func("localparam W = 7; return $bits(union packed {bit [W:0] x;});", "") == "8");
+    CHECK(func("localparam W = 7; union {bit [W:0] x;} u; return $bits(u.x);", "") == "8");
+    CHECK(func("localparam W = 7; return type(struct packed {bit [W:0] x;})'(8'hff);", "") ==
+          "255");
+    CHECK(func(used, "") == "4");
+    // A block that comes later isn't meant, but a formal argument is.
+    CHECK(func("begin " + used + " begin : W end end", "") == "4");
+    CHECK(func(used, "int W") != "4");
+    CHECK(func(used, "int W") != "10");
+
+    for (const std::string s : {"struct packed", "struct"}) {
+        const std::string type = "$bits(" + s + " {bit [L-1:0] x;})";
+        auto en = [&](const std::string& items) {
+            return ext56Bits("localparam L = 3; module t; " + items + " endmodule");
+        };
+        CHECK(en("typedef enum bit [" + type + "-1:0] {A} e; localparam L = 5;"
+                 " localparam int p = $bits(e);") == "3");
+        CHECK(en("typedef enum int {A = " + type + "} e; localparam L = 5;"
+                 " localparam int p = A;") == "3");
+        CHECK(en("localparam L = 5; typedef enum int {A = " + type + "} e;"
+                 " localparam int p = A;") == "5");
+    }
+    CHECK(ext56Bits("typedef bit [6:0] T; module t; typedef enum int"
+                    " {T = $bits(struct packed {T a; bit b;})} e;"
+                    " localparam int p = T; endmodule") == "8");
+}

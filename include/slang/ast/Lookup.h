@@ -121,10 +121,14 @@ enum class SLANG_EXPORT LookupFlags {
     /// the answer only if there would be none without that flag.
     PreferDeclaredBefore = 1 << 23,
 
+    /// Goes with Peek: the constants of the enumeration declarator that the reference is
+    /// written in are passed over. Used internally to find out what they hide.
+    PassOwnEnumValues = 1 << 24,
+
     /// Treat this lookup as hierarchical even if it's a simple name.
     ForceHierarchical = AllowDeclaredAfter | NoUndeclaredErrorIfUninstantiated
 };
-SLANG_BITMASK(LookupFlags, PreferDeclaredBefore)
+SLANG_BITMASK(LookupFlags, PassOwnEnumValues)
 
 /// Flags that indicate additional details about the result of a lookup operation.
 enum class SLANG_EXPORT LookupResultFlags : uint8_t {
@@ -317,6 +321,13 @@ public:
     static const Symbol* unqualifiedAt(const Scope& scope, std::string_view name,
                                        LookupLocation location, SourceRange sourceRange,
                                        bitmask<LookupFlags> flags = LookupFlags::None);
+
+    /// Performs an unqualified lookup like @a unqualifiedAt, but only looks: nothing is
+    /// imported or noted as referenced, and no error is reported. In a package the compilation
+    /// unit isn't searched [26.2].
+    static const Symbol* peekAt(const Scope& scope, std::string_view name, LookupLocation location,
+                                SourceRange sourceRange,
+                                bitmask<LookupFlags> flags = LookupFlags::None);
 
     /// Applies the given @a selectors to the @a symbol and returns the selected child.
     /// If any errors occur, diagnostics are issued to @a result and nullptr is returned.

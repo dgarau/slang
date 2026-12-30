@@ -407,6 +407,25 @@ SubroutineSymbol& SubroutineSymbol::createOutOfBlock(Compilation& compilation,
     if ((result->flags & MethodFlags::Static) == 0)
         result->addThisVar(parent.asSymbol().as<ClassType>());
 
+    // The return type is written before the name of the class, so a simple name means what it
+    // means at the place of the definition [8.24]. If that isn't the type of the prototype the
+    // name is looked up in the class, for the sake of the checks and errors that follow.
+    auto& retSyntax = *syntax.prototype->returnType;
+    if (auto retName = SyntaxFacts::getSimpleTypeName(retSyntax); !retName.empty()) {
+        // Only look at first, since this must not import a name that isn't meant.
+        const LookupLocation location(&definitionScope, uint32_t(outOfBlockIndex));
+        auto found = Lookup::peekAt(definitionScope, retName, location, retSyntax.sourceRange(),
+                                    LookupFlags::Type);
+        const Type* type = nullptr;
+        if (found && found->kind == SymbolKind::TypeParameter)
+            type = &found->as<TypeParameterSymbol>().targetType.getType();
+        else if (found && found->isType())
+            type = &found->as<Type>();
+
+        if (type && !type->isError() && type->isMatching(prototype.getReturnType()))
+            result->declaredReturnType.forceResolveAt(ASTContext(definitionScope, location));
+    }
+
     if (!prototype.checkMethodMatch(parent, *result))
         return *result;
 

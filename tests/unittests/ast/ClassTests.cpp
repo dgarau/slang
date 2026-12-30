@@ -8260,3 +8260,84 @@ endinterface
     CHECK(k5203Errors(decls + "module t; virtual vi #(1) h; endmodule") ==
           std::vector<DiagCode>{diag::ValueMustBePositive});
 }
+
+// Returns the value of t.p, or the names of the errors.
+static std::string ext56Method(const std::string& text) {
+    Compilation compilation;
+    compilation.addSyntaxTree(SyntaxTree::fromText(text));
+    std::string errors;
+    for (auto& diag : compilation.getAllDiagnostics()) {
+        if (diag.isError())
+            errors += (errors.empty() ? "" : " ") + std::string(toString(diag.code));
+    }
+    if (!errors.empty())
+        return errors;
+    return compilation.getRoot().lookupName<ParameterSymbol>("t.p").getValue().toString();
+}
+
+TEST_CASE("SVMake K-5946: the return type of a method defined outside of its class") {
+    // p is the width of the body's `f`, which has the return type.
+    auto method = [](const std::string& before, const std::string& proto, const std::string& head,
+                     const std::string& inside, const std::string& extends = "",
+                     const std::string& after = "") {
+        return ext56Method(before + "\nclass C " + extends + "; " + inside +
+                           "\nextern static function " + proto + " f(); endclass\nfunction " +
+                           head + " C::f(); return '1; endfunction\n" + after +
+                           "\nmodule t; localparam int p = $bits(C::f()); endmodule");
+    };
+    const std::string T = "typedef bit [6:0] T;";
+    const std::string inner = "typedef bit [2:0] T;";
+    const std::string base = T + " class B; " + inner + " endclass";
+
+    CHECK(method(T, "bit [6:0]", "T", inner) == "7");
+    CHECK(method(T, "T", "C::T", inner) == "3");
+    CHECK(method(T, "bit [6:0]", "T", "int T;") == "7");
+    CHECK(method(T, "bit [6:0]", "T", "localparam T = 3;") == "7");
+    CHECK(method(base, "bit [6:0]", "T", "", "extends B") == "7");
+    CHECK(method("package q; " + T + " endpackage import q::*;", "bit [6:0]", "T", inner) == "7");
+    CHECK(method("package q; " + T + " endpackage import q::T;", "bit [6:0]", "T", inner) == "7");
+    CHECK(ext56Method("module t; if (1) begin : g " + T + " class C; " + inner +
+                      " extern static function bit [6:0] f(); endclass"
+                      " function T C::f(); return '1; endfunction end"
+                      " localparam int p = 1; endmodule") == "1");
+    // A type parameter of the scope that has the definition.
+    CHECK(ext56Method("module m #(type T = bit [6:0]); class C; " + inner +
+                      " extern static function bit [6:0] f(); endclass"
+                      " function T C::f(); return '1; endfunction endmodule"
+                      " module t; m i(); localparam int p = 1; endmodule") == "1");
+
+    CHECK(method(T, "T", "T", inner) == "MethodReturnTypeScoped");
+    CHECK(method(T, "bit [6:0]", "C::T", inner) == "MethodReturnMismatch");
+    CHECK(method("", "bit [6:0]", "T", inner, "", T) == "MethodReturnMismatch");
+    // Accepted as before.
+    CHECK(method(base, "T", "T", "", "extends B") == "3");
+    CHECK(method(T, "T", "T", T) == "7");
+    // The compilation unit is not visible in a package [26.2], so this is the T of the class.
+    CHECK(ext56Method("typedef bit [2:0] T; package q; class B; typedef bit [2:0] T; endclass"
+                      " class C extends B; extern static function T f(); endclass"
+                      " function T C::f(); return '1; endfunction endpackage"
+                      " module t; localparam int p = $bits(q::C::f()); endmodule") == "3");
+}
+
+TEST_CASE("SVMake K-5946: looking for a return type imports nothing") {
+    CHECK(ext56Method(R"(
+package q; typedef bit [2:0] V; endpackage
+import q::*;
+class B; typedef bit [6:0] V; endclass
+class C extends B; extern static function V f(); endclass
+function V C::f(); return '1; endfunction
+typedef bit [4:0] V;
+module t; localparam int p = $bits(C::f()) * 10 + $bits(V); endmodule
+)") == "75");
+    CHECK(ext56Method(R"(
+package q; typedef bit [2:0] V; endpackage
+package r; typedef bit [4:0] V; endpackage
+import q::*;
+class B; typedef bit [6:0] V; endclass
+class C extends B; extern static function V f(); endclass
+function V C::f(); return '1; endfunction
+import r::*;
+typedef struct packed {V a;} s;
+module t; localparam int p = $bits(C::f()) * 10 + $bits(s); endmodule
+)") == "AmbiguousWildcardImport");
+}
