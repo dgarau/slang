@@ -5520,3 +5520,53 @@ TEST_CASE("SVMake K-5818: a call in an enumeration doesn't mean a later constant
     CHECK(ext67Value("function automatic bit [$bits(enum {Z = X(1), X = 3}):0] X(int a); return 1; "
                      "endfunction module t; localparam int p = X(1); endmodule") != "1");
 }
+
+TEST_CASE("SVMake K-5128: a member of what a function returns needs parentheses") {
+    const std::string h = "class b; int w; endclass class h extends b; int v = 5; int q[$];"
+                          " function int g(); return 8; endfunction endclass\n"
+                          "typedef struct { int v; } s; typedef enum { A } e;\n";
+    auto method = [&](const std::string& type, const std::string& expr) {
+        return ext67Value(h + "class c; static function automatic " + type +
+                          " mk(); static int own = 40; begin : blk static int v = 41; end"
+                          " return mk; endfunction\nstatic function int f(); return " +
+                          expr + "; endfunction endclass\nmodule t; localparam int p = 1; endmodule\n");
+    };
+    const std::string parens = "ChainedMethodParens", path = "CouldNotResolveHierarchicalPath";
+    for (std::string expr : {"mk.v", "mk.w", "mk.g()", "mk.q.size()", "c::mk.v"})
+        CHECK(method("h", expr) == parens);
+    CHECK(method("s", "mk.v") == parens);
+    CHECK(method("string", "mk.len()") == parens);
+    CHECK(method("e", "mk.num()") == parens);
+
+    // What is declared in the function is found.
+    CHECK(method("h", "mk().v") == "1");
+    CHECK(method("h", "mk.own") == "1");
+    CHECK(method("h", "mk.blk.v") == "1");
+
+    // Parentheses don't help here.
+    CHECK(method("h", "mk.owm") == path);
+    CHECK(method("h", "mk.blk.w") == path);
+    CHECK(method("s", "mk.len()") == path);
+    CHECK(method("int", "mk.v") == path);
+    CHECK(method("void", "mk.v") == "VoidAssignment " + path);
+
+    // The member is looked for while the return type is.
+    CHECK(ext67Value("module t; function automatic logic [$bits(mk.v):0] mk(); return 1; endfunction"
+                     " localparam int p = mk(); endmodule") != "1");
+}
+
+TEST_CASE("SVMake K-5128: the path error stays in a module that is in no design") {
+    const std::string text = "class h; int v; endclass module t; localparam int p = 1; endmodule\n"
+                             "module m; function automatic h mk(); return null; endfunction"
+                             " initial $display(mk.v); endmodule\n"
+                             "module n; if (0) begin m u(); end endmodule\n";
+    CompilationOptions options;
+    options.topModules.emplace("t"sv);
+    options.flags |= CompilationFlags::ElaborateUninstantiated;
+    Compilation compilation(options);
+    compilation.addSyntaxTree(SyntaxTree::fromText(text));
+
+    auto& diags = compilation.getAllDiagnostics();
+    CHECK(std::ranges::count(diags, diag::CouldNotResolveHierarchicalPath, &Diagnostic::code) > 0);
+    CHECK(std::ranges::count(diags, diag::ChainedMethodParens, &Diagnostic::code) == 0);
+}
