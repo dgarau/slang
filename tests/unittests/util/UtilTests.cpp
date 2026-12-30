@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "slang/text/CharInfo.h"
 #include "slang/util/Bag.h"
 #include "slang/util/OS.h"
 #include "slang/util/Random.h"
@@ -123,4 +124,20 @@ TEST_CASE("isValidUTF8") {
     CHECK_FALSE(isValidUTF8("\xc0\xaf"));         // overlong
     CHECK_FALSE(isValidUTF8("\xed\xa0\x80"));     // surrogate half
     CHECK_FALSE(isValidUTF8("\xf4\x90\x80\x80")); // past U+10FFFF
+}
+
+TEST_CASE("SVMake K-5819: ASCII and its neighbors in the character tables") {
+    for (uint32_t c = 0; c < 0xA0; c++) {
+        INFO(c);
+        const bool printable = c >= 0x20 && c <= 0x7E;
+        CHECK(isPrintableUnicode(c) == printable);
+        if (printable)
+            CHECK(charWidthUnicode(c) == 1);
+    }
+
+    CHECK(isPrintableUnicode(0xA0));
+    CHECK(isPrintableUnicode(0xAD));
+    CHECK(charWidthUnicode(0xAD) == 1);
+    CHECK(charWidthUnicode(0x300) == 0);
+    CHECK(charWidthUnicode(0x3042) == 2);
 }
