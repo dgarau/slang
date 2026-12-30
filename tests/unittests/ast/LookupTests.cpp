@@ -5297,3 +5297,99 @@ endmodule
     CHECK(report(compilation.getAllDiagnostics()) == "");
     CHECK(compilation.getRoot().lookupName<ParameterSymbol>("top.A").getValue().integer() == 5);
 }
+
+// Returns the value of t.p, or the names of the errors.
+static std::string ext56Value(const std::string& text) {
+    Compilation compilation;
+    compilation.addSyntaxTree(SyntaxTree::fromText(text));
+    std::string errors;
+    for (auto& diag : compilation.getAllDiagnostics()) {
+        if (diag.isError())
+            errors += (errors.empty() ? "" : " ") + std::string(toString(diag.code));
+    }
+    if (!errors.empty())
+        return errors;
+    return compilation.getRoot().lookupName<ParameterSymbol>("t.p").getValue().toString();
+}
+
+TEST_CASE("SVMake K-5944: an enumeration constant isn't visible in its own initializer") {
+    auto module = [](const std::string& before, const std::string& items) {
+        return ext56Value(before + "\nmodule t;\n" + items + "\nendmodule\n");
+    };
+    const std::string X = "localparam int X = 7;";
+    const std::string p = " localparam int p = X;";
+
+    CHECK(module(X, "typedef enum int {B, X = X + 1} e;" + p) == "8");
+    CHECK(module(X + " class C; typedef enum int {B, X = X + 1} e; endclass",
+                 "localparam int p = C::X;") == "8");
+    CHECK(module(X, "function automatic int f(); typedef enum int {B, X = X + 1} e; return X;"
+                    " endfunction localparam int p = f();") == "8");
+    CHECK(module(X, "typedef struct packed {enum int {B, X = X + 1} e;} s;"
+                    " localparam s v = 1; localparam int p = v.e.last();") ==
+          "8");
+    CHECK(module("`define INC(n) n = n + 1\n" + X, "typedef enum int {B, `INC(X)} e;" + p) == "8");
+    CHECK(module("function automatic int X(); return 7; endfunction",
+                 "typedef enum int {X = X() + 1} e;" + p) == "8");
+    CHECK(module("class X; localparam V = 5; endclass", "typedef enum int {X = X::V} e;" + p) ==
+          "5");
+    CHECK(module("localparam struct packed {int V;} X = 5;",
+                 "typedef enum int {X = X.V + 1} e;" + p) == "6");
+    // The constants after it see the constant.
+    CHECK(module(X, "typedef enum int {X = X + 1, Z = X + 2} e; localparam int p = Z;") == "10");
+    // An enumeration in the initializer of another one: both are passed over.
+    CHECK(module("localparam int X = 4;",
+                 "typedef enum int {X = $bits(enum bit [3:0] {Y = X}) + 1} e;"
+                 " localparam int p = X * 10 + Y;") == "54");
+
+    // What $bits means has changed with it.
+    CHECK(module("localparam bit [6:0] X = 1;", "typedef enum int {X = $bits(X)} e;" + p) == "7");
+    CHECK(module("typedef bit [6:0] X;", "typedef enum int {X = $bits(X) + 1} e;" + p) == "8");
+
+    // All of the constants of a declarator are declared at its end.
+    CHECK(module("localparam int X1 = 7;",
+                 "typedef enum int {X[2] = X1 + 1} e; localparam int p = X0 * 10 + X1;") == "89");
+    CHECK(module("localparam int X0 = 7;",
+                 "typedef enum int {X[2] = X0 + 1} e; localparam int p = X0 * 10 + X1;") == "89");
+}
+
+TEST_CASE("SVMake K-5944: an enumeration constant and what is inherited") {
+    const std::string B = "class B; typedef enum int {X = 7} e0; endclass\n";
+    const std::string M = "class M #(type P = B) extends P;"
+                          " typedef enum int {X = X + 1} e; endclass\n";
+    CHECK(ext56Value("localparam int X = 70;\n" + B +
+                     "class C extends B; typedef enum int {X = X + 1} e; endclass\n"
+                     "module t; localparam int p = C::X; endmodule") == "8");
+    // The same syntax at each level, but not the same enumeration.
+    CHECK(ext56Value(B + M + "module t; localparam int p = M#(M#(M#(B)))::X; endmodule") == "10");
+    CHECK(ext56Value(B + M + "module t; localparam int p = M#(M#(B))::X * 10 + M#(B)::X;"
+                             " endmodule") == "98");
+}
+
+TEST_CASE("SVMake K-5944: an enumeration constant with nothing usable outside") {
+    auto module = [](const std::string& before, const std::string& items) {
+        return ext56Value(before + "\nmodule t;\n" + items + "\nendmodule\n");
+    };
+    const std::string p = " localparam int p = X;";
+    const std::string pkg = "package q; localparam bit [6:0] X = 1; endpackage\n";
+
+    CHECK(module("", "typedef enum int {X = X + 1} e;" + p) == "ConstEvalParamCycle");
+    CHECK(module("", "typedef enum int {X = $bits(X)} e;" + p) == "32");
+    CHECK(module("localparam int X = 7; class C; typedef enum int {X = C::X + 1} e; endclass",
+                 "localparam int p = C::X;") == "ConstEvalParamCycle");
+    CHECK(ext56Value("module t; typedef enum int {X = $bits(X)} e;" + p +
+                     " endmodule localparam bit [6:0] X = 1;") == "32");
+
+    // A name from a wildcard import that is used can't be declared as well [26.3].
+    CHECK(module(pkg, "import q::*; typedef enum int {X = X + 1} e;" + p) == "ImportNameCollision");
+    CHECK(module(pkg, "import q::*; typedef enum int {X = $bits(X)} e;" + p) ==
+          "ImportNameCollision");
+    CHECK(module(pkg + "import q::*;", "typedef enum int {X = X + 1} e;" + p) == "2");
+
+    // The compilation unit is not visible in a package [26.2].
+    const std::string unit = "localparam bit [6:0] X = 1;\n";
+    CHECK(ext56Value(unit + "package r; typedef enum int {X = $bits(X)} e; endpackage\n"
+                            "module t; localparam int p = r::X; endmodule") == "32");
+    CHECK(ext56Value(unit + "package r; typedef enum int {X = X + 1} e; endpackage\n"
+                            "module t; localparam int p = r::X; endmodule") ==
+          "ConstEvalParamCycle");
+}

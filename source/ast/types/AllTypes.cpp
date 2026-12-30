@@ -269,6 +269,20 @@ EnumType::EnumType(Compilation& compilation, SourceLocation loc, const Type& bas
     setParent(*context.scope, index);
 }
 
+// Gets the index in the enclosing scope for a struct or union type that is written there. A
+// lookup from one of its members continues just after that index, and it must see what a lookup
+// at the place of the type itself would see: not the declaration that the type belongs to.
+static SymbolIndex getStructUnionIndex(const ASTContext& context) {
+    // The locations that see all of a scope have no index that comes after them. They are used
+    // where a type is written in a statement or in another struct or union, so what comes
+    // before the type is a matter of the source order.
+    auto index = std::min(uint32_t(context.lookupIndex),
+                          uint32_t(LookupLocation::sourceOrdered.getIndex()));
+
+    // Index zero wraps around, and the index after that is zero again.
+    return SymbolIndex(index - 1);
+}
+
 // Enum ranges must be integer literals, which is what allows
 // declaring enum values without having to do any lookups.
 static bool isLiteralRange(const VariableDimensionSyntax& syntax) {
@@ -961,7 +975,7 @@ PackedStructType::PackedStructType(Compilation& compilation, bool isSigned, Sour
     // Struct types don't live as members of the parent scope (they're "owned" by
     // the declaration containing them) but we hook up the parent pointer so that
     // it can participate in name lookups.
-    setParent(*context.scope, context.lookupIndex);
+    setParent(*context.scope, getStructUnionIndex(context));
 }
 
 const Type& PackedStructType::fromSyntax(Compilation& comp, const StructUnionTypeSyntax& syntax,
@@ -1048,7 +1062,7 @@ UnpackedStructType::UnpackedStructType(Compilation& compilation, SourceLocation 
     // Struct types don't live as members of the parent scope (they're "owned" by
     // the declaration containing them) but we hook up the parent pointer so that
     // it can participate in name lookups.
-    setParent(*context.scope, context.lookupIndex);
+    setParent(*context.scope, getStructUnionIndex(context));
 }
 
 ConstantValue UnpackedStructType::getDefaultValueImpl() const {
@@ -1167,7 +1181,7 @@ PackedUnionType::PackedUnionType(Compilation& compilation, bool isSigned, bool i
     // Union types don't live as members of the parent scope (they're "owned" by
     // the declaration containing them) but we hook up the parent pointer so that
     // it can participate in name lookups.
-    setParent(*context.scope, context.lookupIndex);
+    setParent(*context.scope, getStructUnionIndex(context));
 }
 
 const Type& PackedUnionType::fromSyntax(Compilation& comp, const StructUnionTypeSyntax& syntax,
@@ -1265,7 +1279,7 @@ UnpackedUnionType::UnpackedUnionType(Compilation& compilation, bool isTagged, So
     // Union types don't live as members of the parent scope (they're "owned" by
     // the declaration containing them) but we hook up the parent pointer so that
     // it can participate in name lookups.
-    setParent(*context.scope, context.lookupIndex);
+    setParent(*context.scope, getStructUnionIndex(context));
 }
 
 ConstantValue UnpackedUnionType::getDefaultValueImpl() const {

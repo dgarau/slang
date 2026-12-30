@@ -1551,6 +1551,23 @@ const Symbol* Lookup::unqualifiedAt(const Scope& scope, std::string_view name,
     return result.found;
 }
 
+const Symbol* Lookup::peekAt(const Scope& scope, std::string_view name, LookupLocation location,
+                             SourceRange sourceRange, bitmask<LookupFlags> flags) {
+    if (name.empty())
+        return nullptr;
+
+    // Nothing outside of a package can be referenced in it [26.2].
+    flags |= LookupFlags::Peek;
+    if (getContainingPackage(scope.asSymbol()))
+        flags |= LookupFlags::DisallowUnitReferences;
+
+    LookupResult result;
+    result.nameRange = sourceRange;
+    unqualifiedImpl(scope, name, location, sourceRange, flags, {}, result,
+                    scope, nullptr);
+    return result.hasError() ? nullptr : result.found;
+}
+
 static const Symbol* selectSingleChild(const Symbol& symbol, const BitSelectSyntax& syntax,
                                        const ASTContext& context, LookupResult& result) {
     auto index = context.evalInteger(*syntax.expr);
@@ -2423,6 +2440,32 @@ bool Lookup::takeLaterClassMember(const Scope& scope, const Symbol& member, std:
     return true;
 }
 
+// Checks whether a reference is written in the declarator of the given enumeration constant, as
+// in `X = X + 1`, where the constant is one of the given scope. The constants of `X[2] = ...` have
+// one declarator. A mixin class has the same syntax at several levels of its inheritance, so the
+// syntax alone doesn't say that it's the same enumeration.
+static bool isInOwnDeclarator(const Scope& scope, const EnumValueSymbol& value,
+                              const SyntaxNode& originalSyntax) {
+    if (!value.declaration || &value.declaration->scope != &scope)
+        return false;
+
+    auto declarator = value.getSyntax();
+    for (auto node = &originalSyntax; node; node = node->parent) {
+        if (node == declarator)
+            return true;
+    }
+    return false;
+}
+
+// Checks whether a lookup that has come to the given scope began in a scope within it. An
+// enumeration doesn't count, since its constants are declared in the scope around it.
+static bool isFromNestedScope(const Scope& scope, const Scope& originalScope) {
+    auto from = &originalScope;
+    while (from != &scope && from->asSymbol().kind == SymbolKind::EnumType)
+        from = from->asSymbol().getParentScope();
+    return from != &scope;
+}
+
 void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLocation location,
                              std::optional<SourceRange> sourceRange, bitmask<LookupFlags> flags,
                              SymbolIndex outOfBlockIndex, LookupResult& result,
@@ -2444,7 +2487,16 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
     // Try a simple name lookup to see if we find anything.
     auto& nameMap = scope.getNameMap();
     const Symbol* symbol = nullptr;
-    if (auto it = nameMap.find(name); it != nameMap.end()) {
+    auto it = nameMap.find(name);
+
+    // The members of a struct or union are no declarations of a scope [23.9], so a struct or
+    // union that is nested in it can't mean them.
+    if (it != nameMap.end() && it->second->kind == SymbolKind::Field &&
+        isFromNestedScope(scope, originalScope)) {
+        it = nameMap.end();
+    }
+
+    if (it != nameMap.end()) {
         // If the lookup is for a local name, check that we can access the symbol (it must be
         // declared before use). Callables and block names can be referenced anywhere in the
         // scope, so the location doesn't matter for them.
@@ -2518,8 +2570,13 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
                         flags &= ~LookupFlags::AllowDeclaredAfter;
                     break;
                 case SymbolKind::EnumValue:
-                    if (symbol->as<EnumValueSymbol>().isEvaluating())
+                    // Its initializer can also be bound without evaluating the constant.
+                    if (auto& value = symbol->as<EnumValueSymbol>();
+                        value.isEvaluating() ||
+                        (originalSyntax && value.declaration &&
+                         isInOwnDeclarator(value.declaration->scope, value, *originalSyntax))) {
                         flags &= ~LookupFlags::AllowDeclaredAfter;
+                    }
                     break;
                 case SymbolKind::LetDecl:
                     // A let must be declared before it's used, even when it's
@@ -2582,11 +2639,44 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
                     }
                 }
 
+                // The first part of a qualified name is found by its scope's order alone.
+                auto parent = originalSyntax->parent;
+                if (parent && parent->kind == SyntaxKind::ScopedName &&
+                    parent->as<ScopedNameSyntax>().left == originalSyntax) {
+                    skipLocationCheck = true;
+                }
+
                 if (auto sm = scope.getCompilation().getSourceManager(); sm && !skipLocationCheck) {
                     auto loc = originalSyntax->getFirstToken().location();
                     locationGood =
                         wrapped.location == loc ||
                         sm->isBeforeInCompilationUnit(wrapped.location, loc).value_or(true);
+                }
+
+                // A constant is declared at the end of its declarator, so in its own
+                // initializer the name means what it means outside of the enumeration
+                // (EXT-D79). If that's nothing the constant stays the answer, which gives
+                // the better error, and `X = $bits(X)` has a value.
+                if (locationGood &&
+                    isInOwnDeclarator(scope, wrapped.as<EnumValueSymbol>(), *originalSyntax)) {
+                    bool hidesSomething = flags.has(LookupFlags::PassOwnEnumValues);
+                    if (!hidesSomething) {
+                        // Nothing outside of a package can be referenced in it [26.2].
+                        auto outerFlags = declaredBefore(flags) | LookupFlags::Peek |
+                                          LookupFlags::PassOwnEnumValues;
+                        if (getContainingPackage(scope.asSymbol()))
+                            outerFlags |= LookupFlags::DisallowUnitReferences;
+
+                        LookupResult outer;
+                        unqualifiedImpl(scope, name, location, sourceRange, outerFlags,
+                                        outOfBlockIndex, outer, originalScope, originalSyntax);
+                        hidesSomething = outer.found || outer.hasError();
+                    }
+
+                    if (hidesSomething) {
+                        locationGood = false;
+                        flags = declaredBefore(flags);
+                    }
                 }
             }
         }
@@ -2966,7 +3056,7 @@ void Lookup::qualified(const ScopedNameSyntax& syntax, const ASTContext& context
             unqualifiedImpl(scope, name, context.getLocation(), first.range,
                             firstKind == SyntaxKind::ClassName ? flags | LookupFlags::GenericClass
                                                                : flags,
-                            {}, result, scope, nullptr);
+                            {}, result, scope, leftMost);
             flags &= ~LookupFlags::ScopePrefix;
             break;
         case SyntaxKind::UnitScope: {
