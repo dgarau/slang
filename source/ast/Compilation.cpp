@@ -215,6 +215,8 @@ Compilation::Compilation(const Bag& options, const SourceLibrary* defaultLib) :
     MAKE_NETTYPE(Supply1);
     MAKE_NETTYPE(UWire);
     MAKE_NETTYPE(Interconnect);
+    knownNetTypes[TokenKind::WRealKeyword] = std::make_unique<NetType>(NetType::WReal, "wreal",
+                                                                       *realType);
 
     knownNetTypes[TokenKind::Unknown] = std::make_unique<NetType>(NetType::Unknown, "<error>",
                                                                   *logicType);

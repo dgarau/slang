@@ -24,6 +24,7 @@
 #include "slang/diagnostics/ParserDiags.h"
 #include "slang/diagnostics/StatementsDiags.h"
 #include "slang/diagnostics/TypesDiags.h"
+#include "slang/diagnostics/VamsDiags.h"
 #include "slang/syntax/AllSyntax.h"
 #include "slang/util/ScopeGuard.h"
 
@@ -160,6 +161,23 @@ void DeclaredType::resolveType(const ASTContext& typeContext,
         }
 
         // Return early to skip additional checks for net types.
+        return;
+    }
+    else if (parent.kind == SymbolKind::Net &&
+             parent.as<NetSymbol>().netType.netKind == NetType::WReal) {
+        // SVMake VAMS FRONT-2: the type of a wreal net is always real (VAMS-2023 3.7).
+        type = &comp.getRealType();
+        auto its = syntax->as_if<ImplicitTypeSyntax>();
+        if (!its || its->signing) {
+            typeContext.addDiag(diag::WRealType, parent.location) << parent.name;
+        }
+        else if (!its->dimensions.empty()) {
+            typeContext.addDiag(diag::VamsNotSupported, parent.location)
+                << "vector of wreal nets"sv;
+        }
+
+        if (dimensions)
+            type = &comp.getType(*type, *dimensions, typeContext);
         return;
     }
     else {

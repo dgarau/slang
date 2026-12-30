@@ -1994,6 +1994,45 @@ static std::pair<ArgumentDirection, const Type*> getDirAndType(const Symbol& por
     }
 }
 
+enum class WRealJoin { None, Join, Error };
+
+static WRealJoin getWRealJoin(const Symbol& port, const Scope& scope, const Symbol* connectedSymbol,
+                              const ExpressionSyntax* exprSyntax) {
+    if (port.kind != SymbolKind::Port)
+        return WRealJoin::None;
+
+    auto& ps = port.as<PortSymbol>();
+    auto internal = ps.internalSymbol ? ps.internalSymbol->as_if<NetSymbol>() : nullptr;
+    if (!internal || ps.getInternalExpr())
+        return WRealJoin::None;
+
+    // Only a net named by itself is looked at. `wreal` nets exist only in Verilog-AMS.
+    if (!connectedSymbol) {
+        while (exprSyntax && exprSyntax->kind == SyntaxKind::ParenthesizedExpression)
+            exprSyntax = exprSyntax->as<ParenthesizedExpressionSyntax>().expression;
+        if (exprSyntax && exprSyntax->kind == SyntaxKind::IdentifierName &&
+            (isVamsScope(scope) || internal->netType.netKind == NetType::WReal)) {
+            connectedSymbol = Lookup::unqualified(
+                scope, exprSyntax->as<IdentifierNameSyntax>().identifier.valueText());
+        }
+    }
+
+    auto external = connectedSymbol ? connectedSymbol->as_if<NetSymbol>() : nullptr;
+    if (!external)
+        return WRealJoin::None;
+
+    const bool isWReal = internal->netType.netKind == NetType::WReal;
+    if (isWReal == (external->netType.netKind == NetType::WReal))
+        return WRealJoin::None;
+
+    auto& wire = isWReal ? *external : *internal;
+    if (!NetType::isJoinedToWReal(internal->netType, external->netType) ||
+        !wire.getType().isIntegral() || wire.getType().getBitWidth() != 1) {
+        return WRealJoin::Error;
+    }
+    return WRealJoin::Join;
+}
+
 const Expression* PortConnection::getExpression() const {
     if (expr || port.kind == SymbolKind::InterfacePort)
         return expr;
@@ -2025,6 +2064,26 @@ const Expression* PortConnection::getExpression() const {
 
         ASTContext context(*scope, ll, flags);
         context.setPort(port);
+
+        // SVMake VAMS FRONT-2: a port that joins a wire to a wreal net makes them one wreal net
+        // (VAMS-2023 3.7), so it converts no value: each side keeps its own type here.
+        auto join = getWRealJoin(port, *scope, connectedSymbol, exprSyntax);
+        if (join != WRealJoin::None) {
+            auto e = connectedSymbol
+                         ? &ValueExpressionBase::fromSymbol(context, *connectedSymbol, nullptr,
+                                                            implicitNameRange)
+                         : const_cast<Expression*>(&Expression::bind(*exprSyntax, context));
+            if (join == WRealJoin::Error && !e->bad()) {
+                context.addDiag(diag::WRealConnection, e->sourceRange) << port.name;
+                expr = context.getCompilation().emplace<InvalidExpression>(e, ErrorType::Instance);
+            }
+            else {
+                expr = e->bad() ? e
+                                : &bindExplicitConnection(*e, direction, *e->type, context,
+                                                          e->sourceRange);
+            }
+            return expr;
+        }
 
         if (!connectedSymbol) {
             if (port.kind == SymbolKind::MultiPort)

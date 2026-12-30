@@ -82,9 +82,12 @@ enum class SLANG_EXPORT DriverFlags : uint16_t {
 
     /// The write is in code the data flow analysis treats as unreachable (SVMake K-3000):
     /// still a driver for 9.2.2.2 / 6.5, which are syntactic; see ValueDriver::unreachableCause.
-    Unreachable = 1 << 8
+    Unreachable = 1 << 8,
+
+    /// The driver is an inout port of a `wreal` net (SVMake VAMS FRONT-2).
+    InOutPort = 1 << 9
 };
-SLANG_BITMASK(DriverFlags, Unreachable)
+SLANG_BITMASK(DriverFlags, InOutPort)
 
 /// Represents an expression that drives a value by assigning
 /// to some range of its type.

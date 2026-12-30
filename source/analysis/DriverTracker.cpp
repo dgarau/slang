@@ -15,6 +15,7 @@
 #include "slang/ast/ValuePath.h"
 #include "slang/ast/symbols/MemberSymbols.h"
 #include "slang/diagnostics/AnalysisDiags.h"
+#include "slang/diagnostics/VamsDiags.h"
 #include "slang/text/SourceManager.h"
 #include "slang/util/FlatMap.h"
 #include "slang/util/Hash.h"
@@ -22,6 +23,11 @@
 namespace slang::analysis {
 
 using namespace ast;
+
+static bool isWReal(const Symbol* symbol) {
+    return symbol && symbol->kind == SymbolKind::Net &&
+           symbol->as<NetSymbol>().netType.netKind == NetType::WReal;
+}
 
 void DriverTracker::add(AnalysisContext& context, DriverAlloc& driverAlloc,
                         const AnalyzedProcedure& procedure) {
@@ -55,6 +61,9 @@ void DriverTracker::add(AnalysisContext& context, DriverAlloc& driverAlloc,
     if (expr->kind == ExpressionKind::Assignment)
         expr = &expr->as<AssignmentExpression>().left();
 
+    if (direction == ArgumentDirection::InOut && isWReal(expr->getSymbolReference()))
+        flags = DriverFlags::InOutPort;
+
     addDrivers(context, driverAlloc, *expr, DriverKind::Continuous, flags, containingSymbol);
 }
 
@@ -70,6 +79,9 @@ void DriverTracker::add(AnalysisContext& context, DriverAlloc& driverAlloc,
 
     if (dir == ArgumentDirection::In) {
         flags = DriverFlags::InputPort;
+    }
+    else if (dir == ArgumentDirection::InOut && isWReal(symbol.internalSymbol)) {
+        flags = DriverFlags::InOutPort;
     }
     else if (dir == ArgumentDirection::Out) {
         if (!symbol.getInitializer())
@@ -375,6 +387,8 @@ static void handleOverlap(AnalysisContext& context, const ValueSymbol& symbol,
     DiagCode code;
     if (bothProcedural)
         code = diag::MultipleAlwaysAssigns;
+    else if (isWReal(&symbol))
+        code = diag::MultipleWRealDrivers;
     else if (isUWire)
         code = diag::MultipleUWireDrivers;
     else if (isSingleDriverUDNT)
@@ -446,7 +460,7 @@ bool DriverTracker::checkOverlaps(AnalysisContext& context, const ValueSymbol& s
 
     if (isNet) {
         netType = &symbol.as<NetSymbol>().netType;
-        isUWire = netType->netKind == NetType::UWire;
+        isUWire = netType->netKind == NetType::UWire || netType->netKind == NetType::WReal;
         isSingleDriverUDNT = netType->netKind == NetType::UserDefined &&
                              netType->getResolutionFunction() == nullptr;
     }
@@ -494,6 +508,11 @@ bool DriverTracker::checkOverlaps(AnalysisContext& context, const ValueSymbol& s
         //      - Report if multiple continuous assignments
         bool isProblem = false;
         auto curr = *it;
+
+        // SVMake VAMS FRONT-2: an inout port of a wreal net joins two nets. Whether both of them
+        // have a driver is not known here.
+        if (curr->flags.has(DriverFlags::InOutPort) || driver.flags.has(DriverFlags::InOutPort))
+            continue;
 
         if (curr->isUnidirectionalPort() != driver.isUnidirectionalPort()) {
             isProblem = true;
@@ -927,6 +946,17 @@ void DriverTracker::checkNetCollapsing(AnalysisContext& context, const PortConne
     if (internal.size() == 1 && internal[0].netType->netKind == NetType::Interconnect) {
         if (auto sym = findAnyVars(*expr)) {
             context.addDiag(port, diag::InterconnectPortVar, expr->sourceRange) << sym->name;
+            return;
+        }
+    }
+
+    // SVMake VAMS FRONT-2: a wreal net joins a net of type wire, tri or wreal only (3.7).
+    if (internal.size() == 1 && external.size() == 1) {
+        auto& in = *internal[0].netType;
+        auto& ex = *external[0].netType;
+        if ((in.netKind == NetType::WReal || ex.netKind == NetType::WReal) &&
+            in.netKind != ex.netKind && !NetType::isJoinedToWReal(in, ex)) {
+            context.addDiag(port, diag::WRealConnection, expr->sourceRange) << port.name;
             return;
         }
     }

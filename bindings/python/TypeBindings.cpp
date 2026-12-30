@@ -118,6 +118,7 @@ void registerTypes(nb::module_& m) {
         .value("UWire", NetType::UWire)
         .value("Interconnect", NetType::Interconnect)
         .value("UserDefined", NetType::UserDefined)
+        .value("WReal", NetType::WReal)
         .export_values();
 
     nb::class_<TypePrintingOptions> typePrintingOptions(m, "TypePrintingOptions");

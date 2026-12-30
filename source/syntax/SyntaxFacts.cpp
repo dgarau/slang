@@ -570,6 +570,7 @@ bool SyntaxFacts::isNetType(TokenKind kind) {
         case TokenKind::WAndKeyword:
         case TokenKind::WOrKeyword:
         case TokenKind::InterconnectKeyword:
+        case TokenKind::WRealKeyword: // SVMake VAMS FRONT-2: only lexed in VAMS source
             return true;
         default:
             return false;

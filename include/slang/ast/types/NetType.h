@@ -72,7 +72,10 @@ public:
         Interconnect,
 
         /// A user-defined nettype.
-        UserDefined
+        UserDefined,
+
+        /// SVMake VAMS FRONT-2: a single-driver net of a real value (VAMS-2023 3.7).
+        WReal
     } netKind;
 
     NetType(NetKind netKind, std::string_view name, const Type& dataType);
@@ -103,6 +106,10 @@ public:
     static NetType& fromSyntax(const Scope& scope, const syntax::NetTypeDeclarationSyntax& syntax);
 
     static bool isKind(SymbolKind kind) { return kind == SymbolKind::NetType; }
+
+    /// Whether nets of the two types make one `wreal` net when a port connects them: one is
+    /// `wreal` and the other `wire` or `tri` (VAMS-2023 3.7).
+    static bool isJoinedToWReal(const NetType& a, const NetType& b);
 
     static const NetType& getSimulatedNetType(const NetType& internal, const NetType& external,
                                               bool& shouldWarn);

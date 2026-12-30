@@ -188,12 +188,18 @@ NetType& NetType::fromSyntax(const Scope& scope, const NetTypeDeclarationSyntax&
     return *result;
 }
 
+bool NetType::isJoinedToWReal(const NetType& a, const NetType& b) {
+    auto isWire = [](const NetType& type) { return type.netKind == Wire || type.netKind == Tri; };
+    return (a.netKind == WReal && isWire(b)) || (b.netKind == WReal && isWire(a));
+}
+
 const NetType& NetType::getSimulatedNetType(const NetType& internal, const NetType& external,
                                             bool& shouldWarn) {
     shouldWarn = false;
     switch (internal.netKind) {
         case Unknown:
         case UserDefined:
+        case WReal:
             return internal;
         case Wire:
         case Tri:

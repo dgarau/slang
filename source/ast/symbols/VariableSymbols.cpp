@@ -467,6 +467,21 @@ void NetSymbol::fromSyntax(const Scope& scope, const NetDeclarationSyntax& synta
             break;
     }
 
+    // SVMake VAMS FRONT-2: Syntax 3-8 has only a discipline and a range after `wreal`.
+    if (netType.netKind == NetType::WReal) {
+        auto check = [&](bool given, SourceRange range, std::string_view what) {
+            if (given)
+                scope.addDiag(diag::WRealModifier, range) << what;
+        };
+        if (syntax.strength)
+            check(true, syntax.strength->sourceRange(), "strength"sv);
+        if (syntax.delay)
+            check(true, syntax.delay->sourceRange(), "delay"sv);
+        check(expansionHint != ExpansionHint::None, syntax.expansionHint.range(),
+              syntax.expansionHint.rawText());
+        expansionHint = ExpansionHint::None;
+    }
+
     // SVMake VAMS FRONT-2: `wire electrical a;`, a net type with a discipline (VAMS-2023 3.6.3).
     const DataTypeSyntax* typeSyntax = syntax.type;
     auto split = DisciplineType::split(scope, *typeSyntax);

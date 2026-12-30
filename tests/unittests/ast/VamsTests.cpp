@@ -2764,6 +2764,118 @@ TEST_CASE("VAMS FRONT-2: malformed connect rules are errors and end") {
     CHECK(!vamsTree("module top; connectrules cr; endconnectrules endmodule\n")->diagnostics().empty());
 }
 
+TEST_CASE("VAMS FRONT-2: wreal nets (3.7)") {
+    auto check = [](const std::string& text, std::string_view path, bool isArray = false) {
+        INFO(text);
+        Compilation compilation;
+        compilation.addSyntaxTree(vamsTree(Annex + text));
+        CHECK(codes(compilation) == Codes{});
+        auto& n = net(compilation, path);
+        CHECK(n.netType.netKind == NetType::WReal);
+        auto type = &n.getType();
+        if (isArray)
+            type = type->getArrayElementType();
+        REQUIRE(type);
+        CHECK(type->isMatching(compilation.getRealType()));
+        CHECK(front2(text) == Codes{});
+    };
+
+    check("module m; wreal w; assign w = 1.5; endmodule\n", "m.w");
+    check("module m; wreal w = 1.5; endmodule\n", "m.w");
+    check("module m; wreal v, w = 1.5; assign v = w; endmodule\n", "m.w");
+    check("module m; wreal ddiscrete w = 1.5; endmodule\n", "m.w");
+    check("module m; wreal w[0:1]; assign w[0] = 1.5; endmodule\n", "m.w", true);
+    check("module m(input wreal w); endmodule\n", "m.w");
+    check("module m(input wreal v, w); endmodule\n", "m.w");
+    check("module m(inout wreal w); endmodule\n", "m.w");
+    check("module m(w); input w; wreal w; endmodule\n", "m.w");
+    check("module m(w); wreal w; input w; endmodule\n", "m.w");
+    check("module m(w); input wreal w; endmodule\n", "m.w");
+    check("module m(w); inout w; wreal w; endmodule\n", "m.w");
+
+    // The LRM's example.
+    check(R"(
+module drv(in, out);
+    input in; output out; wreal in; electrical out;
+    analog begin V(out) <+ in; end
+endmodule
+module top();
+    real stim; electrical load; wreal wrstim;
+    assign wrstim = stim;
+    drv f1(wrstim, load);
+    always begin #1 stim = stim + 0.1; end
+endmodule
+)",
+          "top.wrstim");
+
+    CHECK(front2("module m; wreal [3:0] w; endmodule\n") == Codes{diag::VamsNotSupported});
+    CHECK(front2("module m(input wreal [3:0] w); endmodule\n") == Codes{diag::VamsNotSupported});
+    CHECK(front2("module m; wreal signed w; endmodule\n") == Codes{diag::WRealType});
+    CHECK(front2("module m; wreal real w; endmodule\n") == Codes{diag::WRealType});
+    CHECK(front2("module m; wreal (strong0, strong1) w = 1.0; endmodule\n") ==
+          Codes{diag::WRealModifier});
+    CHECK(front2("module m; wreal #3 w = 1.0; endmodule\n") == Codes{diag::WRealModifier});
+    CHECK(front2("module m; wreal vectored w = 1.0; endmodule\n").front() == diag::WRealModifier);
+    CHECK(front2("module m; wreal w; initial w = 1.0; endmodule\n") == Codes{diag::AssignToNet});
+    CHECK(!vamsTree("`default_nettype wreal\nmodule m; endmodule\n")->diagnostics().empty());
+    CHECK(SyntaxTree::fromText("module wreal; int merged; endmodule\n")->diagnostics().empty());
+
+    // One driver at most.
+    CHECK(front2("module m; wreal w; assign w = 1.0; assign w = 2.0; endmodule\n") ==
+          Codes{diag::MultipleWRealDrivers});
+    CHECK(front2("module m; wreal w = 1.0; assign w = 2.0; endmodule\n") ==
+          Codes{diag::MultipleWRealDrivers});
+    CHECK(front2("module d(output wreal o); assign o = 1.0; endmodule\n"
+                 "module m; wreal w; d u(w); d v(w); endmodule\n") ==
+          Codes{diag::MultipleWRealDrivers});
+    CHECK(front2("module m(input wreal i); assign i = 1.0; endmodule\n") ==
+          Codes{diag::MultipleWRealDrivers});
+
+    // An inout port joins two nets, and is not another driver.
+    CHECK(front2("module io(inout wreal p); endmodule\n"
+                 "module d(inout wreal p); assign p = 1.0; endmodule\n"
+                 "module m; wreal w; d a(w); io b(w), c(w); endmodule\n") == Codes{});
+    CHECK(front2("module io(inout wreal p); endmodule\nmodule d(output wreal o); assign o = 1.0; "
+                 "endmodule\nmodule m; wreal w; d a(w); io b(w); endmodule\n") == Codes{});
+}
+
+TEST_CASE("VAMS FRONT-2: a wreal net and a net of another type at a port (3.7)") {
+    for (std::string direction : {"input", "output", "inout"}) {
+        for (std::string kind : {"wire", "tri"}) {
+            for (std::string ports : {"(w)", "(.p(w))", "(.p((w)))"}) {
+                CHECK(front2("module c(p); " + direction + " p; wreal p; endmodule\nmodule m; " +
+                             kind + " w; c u" + ports + "; endmodule\n") == Codes{});
+                CHECK(front2("module c(p); " + direction + " p; " + kind +
+                             " p; endmodule\nmodule m; wreal w; c u" + ports + "; endmodule\n") ==
+                      Codes{});
+            }
+            for (std::string ports : {"(.p)", "(.*)"}) {
+                CHECK(front2("module c(p); " + direction + " p; wreal p; endmodule\nmodule m; " +
+                             kind + " p; c u" + ports + "; endmodule\n") == Codes{});
+            }
+        }
+        for (std::string kind : {"wand", "wor", "tri0", "tri1", "trireg", "uwire", "supply0"}) {
+            INFO(direction << " " << kind);
+            CHECK(front2("module c(p); " + direction + " p; wreal p; endmodule\nmodule m; " + kind +
+                         " w; c u(w); endmodule\n") == Codes{diag::WRealConnection});
+            CHECK(front2("module c(p); " + direction + " p; wreal p; endmodule\nmodule m; " + kind +
+                         " p; c u(.*); endmodule\n") == Codes{diag::WRealConnection});
+        }
+    }
+
+    // An implicit net is a wire.
+    CHECK(front2("module c(inout wreal p); endmodule\nmodule m; c u(w), v(w); endmodule\n") ==
+          Codes{diag::ImplicitNet});
+    CHECK(front2("module c(inout wreal p); endmodule\nmodule m; wire [1:0] w; c u(w); endmodule\n") ==
+          Codes{diag::WRealConnection});
+    // A real expression is no net.
+    CHECK(front2("module c(input wreal p); endmodule\nmodule m; real r; c u(r), v(r + 1.0); "
+                 "endmodule\n") == Codes{});
+    // A name that is not declared yet stays an error.
+    CHECK(front2("module c(input p); endmodule\nmodule m; c u(w); wreal w; endmodule\n") ==
+          front2("module c(input p); endmodule\nmodule m; c u(w); wire w; endmodule\n"));
+}
+
 TEST_CASE("VAMS: no net of an analog discipline is undriven (VD-85)") {
     Compilation compilation;
     compilation.addSyntaxTree(vamsTree(Annex + R"(
