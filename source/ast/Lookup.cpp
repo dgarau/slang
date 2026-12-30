@@ -571,6 +571,15 @@ bool lookupDownward(std::span<const NamePlusLoc> nameParts, NameComponents name,
                     result.addDiag(*context.scope, diag::DotIntoInstArray, it->dotLocation);
                 }
                 else {
+                    // No config has a say in a module that is in no design. If there are several
+                    // libraries the interface found here is as good as another one that has the
+                    // member, so that isn't an error of the design (SVMake K-4958).
+                    auto& comp = context.getCompilation();
+                    if (comp.isAnyTopConfigured() && context.scope->isUninstantiated() &&
+                        comp.canOtherLibraryHaveMember(scope, name.text)) {
+                        return false;
+                    }
+
                     auto& diag = result.addDiag(*context.scope,
                                                 diag::CouldNotResolveHierarchicalPath,
                                                 it->dotLocation);
