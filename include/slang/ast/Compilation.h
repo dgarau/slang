@@ -298,6 +298,10 @@ struct SLANG_EXPORT BindDirectiveInfo {
     /// if definition name resolution succeeded.
     const syntax::SyntaxNode* instantiationDefSyntax = nullptr;
 
+    /// The path of the instance that declares the resolved definition, if that is a nested one.
+    /// The target of the bind can be anywhere else in the design.
+    std::shared_ptr<const OpaqueInstancePath> definitionHolder;
+
     /// A liblist that applies to the newly bound instance.
     std::span<const SourceLibrary* const> liblist;
 
@@ -1260,6 +1264,11 @@ private:
     // before. Returns the directives that are held below a single top.
     flat_hash_set<const syntax::BindDirectiveSyntax*> updateEnclosingBinds();
 
+    // Finds the body of the instance with the given path, first above the given scope, whose
+    // body can be in the making, and then from the tops down. Null if there is none.
+    const InstanceBodySymbol* findDefinitionHolder(
+        const Scope& scope, const std::shared_ptr<const OpaqueInstancePath>& path) const;
+
     const ResolvedConfig* getUnitBindConfig(const Scope& scope);
 
     // Returns true if a rule of the config block can give an instance another library list
@@ -1542,6 +1551,9 @@ private:
         bool operator==(const EnclosingBindReach&) const = default;
     };
     flat_hash_map<const syntax::BindDirectiveSyntax*, EnclosingBindReach> enclosingBinds;
+
+    // The instances that declare the nested definitions that binds instantiate.
+    mutable flat_hash_map<const OpaqueInstancePath*, const InstanceBodySymbol*> definitionHolders;
 
     // The configuration that binds in compilation units are under, once it was asked for.
     std::optional<const ResolvedConfig*> unitBindConfig;
