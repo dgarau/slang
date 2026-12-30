@@ -3,6 +3,7 @@
 
 #include "Test.h"
 
+#include "slang/ast/ASTVisitor.h"
 #include "slang/ast/Expression.h"
 #include "slang/ast/ScriptSession.h"
 #include "slang/ast/Statement.h"
@@ -4057,4 +4058,87 @@ endmodule
     }
     CHECK(tooMany >= 1);
     CHECK(empty >= 2);
+}
+
+TEST_CASE("SVMake K-4508: $timeunit in all text of a let is that of the scope of the use") {
+    // The package has 1ns / 1ps, the module 1us / 1ns.
+    auto options = optionsFor(LanguageVersion::v1800_2023);
+    auto run = [&](const std::string& lets, const std::string& expr) {
+        auto tree = SyntaxTree::fromText(
+            "`timescale 1ns / 1ps\npackage q; let id(x) = x; let lu = $timeunit;"
+            " let dflt(x = $timeunit) = x; " +
+            lets + " endpackage\n`timescale 1us / 1ns\nmodule t; import q::*; localparam int p = " +
+            expr + "; endmodule\n");
+        INFO(lets + " " + expr);
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+        NO_COMPILATION_ERRORS;
+        auto& param = compilation.getRoot().lookupName<ParameterSymbol>("t.p");
+        return *param.getValue().integer().as<int32_t>();
+    };
+
+    // The body, a default, and an actual argument that is written at the use.
+    CHECK(run("", "lu") == -6);
+    CHECK(run("", "dflt()") == -6);
+    CHECK(run("let d(x = $timeprecision) = x;", "d()") == -9);
+    CHECK(run("let two(x = $timeunit, y = 0) = x + y;", "two(, 0)") == -6);
+    CHECK(run("", "id($timeunit)") == -6);
+    CHECK(run("", "dflt($timeunit)") == -6);
+
+    // A default that uses another let or another formal.
+    CHECK(run("let d(x = dflt()) = x;", "d()") == -6);
+    CHECK(run("let d(x = lu) = x;", "d()") == -6);
+    CHECK(run("let d(a, b = a) = b;", "d($timeunit)") == -6);
+    CHECK(run("let d(a = $timeunit, b = a, c = lu) = a + b + c;", "d()") == -18);
+
+    // An actual argument that is written in a let, in its body or in a default.
+    CHECK(run("let d = id($timeunit);", "d") == -6);
+    CHECK(run("let d = dflt($timeunit);", "d") == -6);
+    CHECK(run("let d(x = id($timeunit)) = x;", "d()") == -6);
+    CHECK(run("let d = id(id($timeunit));", "d") == -6);
+
+    // An argument is still what it says, and a name in a default keeps the scope of the let.
+    CHECK(run("let d(x = $timeunit($unit)) = x;", "d()") == -9);
+    CHECK(run("localparam int W = 3; let d(x = W) = x;", "d()") == 3);
+}
+
+TEST_CASE("SVMake K-4508: $timeunit in a sequence or property is that of its declaration") {
+    // Each delay is $timeunit + 10, so it is 1 for the package and 4 for the module.
+    auto options = optionsFor(LanguageVersion::v1800_2023);
+    auto run = [&](const std::string& decl, const std::string& use) {
+        auto tree = SyntaxTree::fromText(
+            "`timescale 1ns / 1ps\npackage q; let id(x) = x; let lu = $timeunit;"
+            " let dflt(x = $timeunit) = x; " +
+            decl + " endpackage\n`timescale 1us / 1ns\nmodule t; import q::*; bit c;"
+                   " cover property (@(posedge c) " +
+            use + "); endmodule\n");
+        INFO(decl + " " + use);
+        Compilation compilation(options);
+        compilation.addSyntaxTree(tree);
+        NO_COMPILATION_ERRORS;
+
+        std::vector<uint32_t> delays;
+        compilation.getRoot().visit(makeVisitor(
+            [&](auto& visitor, const SequenceConcatExpr& expr) {
+                for (auto& elem : expr.elements)
+                    delays.push_back(elem.delay.min);
+                visitor.visitDefault(expr);
+            }));
+        REQUIRE(delays.size() == 1);
+        return delays[0];
+    };
+
+    CHECK(run("sequence s; ##($timeunit + 10) 1; endsequence", "s") == 1);
+    CHECK(run("sequence s(int a = $timeunit); ##(a + 10) 1; endsequence", "s") == 1);
+    CHECK(run("sequence s(int a); ##(a + 10) 1; endsequence", "s($timeunit)") == 4);
+    CHECK(run("sequence s(int a, int b = a); ##(b + 10) 1; endsequence", "s($timeunit)") == 4);
+    CHECK(run("property s(int a, int b = a); ##(b + 10) 1; endproperty", "s($timeunit)") == 4);
+
+    // A let that is used in the text of the sequence is used in the package.
+    CHECK(run("sequence s; ##(lu + 10) 1; endsequence", "s") == 1);
+    CHECK(run("sequence s; ##(dflt() + 10) 1; endsequence", "s") == 1);
+    CHECK(run("sequence s; ##(id($timeunit) + 10) 1; endsequence", "s") == 1);
+    CHECK(run("sequence s(int a); ##(id(a) + 10) 1; endsequence", "s($timeunit)") == 4);
+    CHECK(run("let d(a, b = a) = b; sequence s(int a); ##(d(a) + 10) 1; endsequence",
+              "s($timeunit)") == 4);
 }
