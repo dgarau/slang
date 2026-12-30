@@ -795,6 +795,14 @@ bool SyntaxFacts::isPossibleExpressionOrComma(TokenKind kind) {
     return kind == TokenKind::Comma || isPossibleExpression(kind);
 }
 
+bool SyntaxFacts::isPossibleBranchTerminal(TokenKind kind) {
+    return kind == TokenKind::LessThan || isPossibleExpressionOrComma(kind);
+}
+
+bool SyntaxFacts::isPossibleArgumentOrPortBranch(TokenKind kind) {
+    return kind == TokenKind::LessThan || isPossibleArgument(kind);
+}
+
 bool SyntaxFacts::isPossibleExpressionOrCommaOrDefault(TokenKind kind) {
     return kind == TokenKind::Comma || kind == TokenKind::DefaultKeyword || isPossibleExpression(kind);
 }

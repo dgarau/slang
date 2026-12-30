@@ -149,6 +149,8 @@ public:
 
     /// @return true if the given token represents a possible expression, comma, or "default"
     /// keyword.
+    static bool isPossibleBranchTerminal(TokenKind kind);
+    static bool isPossibleArgumentOrPortBranch(TokenKind kind);
     static bool isPossibleExpressionOrCommaOrDefault(TokenKind kind);
 
     /// @return true if the given token represents a possible expression or "&&&" token.

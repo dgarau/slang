@@ -779,6 +779,10 @@ ExpressionSyntax& Parser::parsePostfixExpression(ExpressionSyntax& lhs,
             }
             case TokenKind::Dot: {
                 auto dot = consume();
+                if (peek(TokenKind::BranchKeyword)) {
+                    expr = &parseHierarchicalBranch(*expr, dot);
+                    break;
+                }
 
                 Token name;
                 switch (peek().kind) {
@@ -881,6 +885,11 @@ NameSyntax& Parser::parseName(bitmask<NameOptions> options) {
 
     auto kind = peek().kind;
     while (kind == TokenKind::Dot || kind == TokenKind::DoubleColon) {
+        // SVMake VAMS FRONT-2: `u.branch(a, b)` (5.5.5). `branch` is a keyword in VAMS source
+        // only; the postfix expression parser takes it.
+        if (kind == TokenKind::Dot && peek(1).kind == TokenKind::BranchKeyword)
+            break;
+
         auto separator = consume();
         if (kind == TokenKind::Dot)
             usedDot = true;
@@ -1135,6 +1144,15 @@ ArgumentListSyntax& Parser::parseArgumentList() {
     Token closeParen;
     SeparatedSyntaxList<ArgumentSyntax> list;
 
+    // SVMake VAMS FRONT-2: `I(<p>)`. An argument can start with `<` in VAMS source only.
+    if (getPP().isVamsSource() && peek(1).kind == TokenKind::LessThan) {
+        parseList<isPossibleArgumentOrPortBranch, isEndOfParenList>(
+            TokenKind::OpenParenthesis, TokenKind::CloseParenthesis, TokenKind::Comma, openParen,
+            list, closeParen, RequireItems::False, diag::ExpectedArgument,
+            [this] { return &parseArgument(); }, AllowEmpty::True);
+        return factory.argumentList(openParen, list, closeParen);
+    }
+
     parseList<isPossibleArgument, isEndOfParenList>(
         TokenKind::OpenParenthesis, TokenKind::CloseParenthesis, TokenKind::Comma, openParen, list,
         closeParen, RequireItems::False, diag::ExpectedArgument,
@@ -1158,6 +1176,11 @@ ArgumentSyntax& Parser::parseArgument() {
                                        [this]() { return &parsePropertyExpr(0); });
 
         return factory.namedArgument(dot, name, innerOpenParen, expr, innerCloseParen);
+    }
+
+    if (peek(TokenKind::LessThan) && getPP().isVamsSource()) {
+        auto& sequence = factory.simpleSequenceExpr(parseBranchTerminal(), nullptr);
+        return factory.orderedArgument(factory.simplePropertyExpr(sequence));
     }
 
     return factory.orderedArgument(parsePropertyExpr(0));

@@ -361,8 +361,8 @@ endmodule
     compilation.addSyntaxTree(tree);
     auto c = codes(compilation);
     std::ranges::sort(c, [](DiagCode x, DiagCode y) { return x.getCode() < y.getCode(); });
-    std::vector<DiagCode> expected{diag::VamsNotSupported,          diag::VamsNotSupported,
-                                   diag::VamsNotSupported,
+    // `branch (<a>) portb;` names a net that is no port, and `branch (m.a) hier;` is legal.
+    std::vector<DiagCode> expected{diag::VamsNotSupported,          diag::PortBranchNotPort,
                                    diag::BranchTerminalNotNet,      diag::BranchTerminalNoDiscipline,
                                    diag::BranchDisciplineMismatch, diag::BranchSameTerminal};
     std::ranges::sort(expected, [](DiagCode x, DiagCode y) { return x.getCode() < y.getCode(); });
@@ -2770,4 +2770,194 @@ module top;
 )";
     CHECK(front2(text + "endmodule\n").empty());
     CHECK(front2(text + "bad #(.W(3)) h(b); endmodule\n") == Codes{diag::DisciplineRangeMismatch});
+}
+
+namespace {
+
+const char* const Res = "module res(p, n); inout p, n; electrical p, n; parameter real r = 1k;\n"
+                        "branch (p, n) br; analog I(br) <+ V(br)/r; endmodule\n";
+
+} // namespace
+
+TEST_CASE("VAMS FRONT-2: hierarchical access (5.5.4, 5.5.5, 5.6.8)") {
+    std::string design = Annex + std::string(Res) + R"(
+module top;
+    electrical a, gnd;
+    ground gnd;
+    res u1(a, gnd), u2(a, gnd);
+    res arr[1:0](a, gnd);
+    branch (u1.p, u2.p) hb;
+    real x;
+    analog begin
+        x = V(u1.p);
+        x = V(u1.p, u2.n);
+        x = I(u2.br);
+        x = V(u2.branch(p, n));
+        x = I(u1.branch(<p>));
+        x = I(<u2.p>);
+        x = V(hb);
+        x = V(arr[1].branch(n, p));
+        x = u2.r;
+        x = V($root.top.u2.br);
+        I(u1.br) <+ 1m;
+        V(u1.branch(p)) <+ 1;
+    end
+    always @(cross(V(u1.p) - 1.0, 1)) $display("x");
+endmodule
+)";
+
+    for (bool caching : {true, false}) {
+        INFO(caching);
+        CompilationOptions options;
+        if (!caching)
+            options.flags |= CompilationFlags::DisableInstanceCaching;
+        Compilation compilation(options);
+        compilation.addSyntaxTree(vamsTree(design));
+        CHECK(codes(compilation).empty());
+
+        auto body = [&](std::string_view path) {
+            return &compilation.getRoot().lookupName<InstanceSymbol>(path).body;
+        };
+        auto u1 = body("top.u1"), u2 = body("top.u2");
+        auto netOf = [](const InstanceBodySymbol* b, std::string_view name) {
+            return &b->find(name)->as<NetSymbol>();
+        };
+
+        std::vector<const BranchAccessExpression*> all;
+        for (auto& block : body("top")->membersOfType<AnalogBlockSymbol>()) {
+            block.getBody().visit(makeVisitor(
+                [&](auto&, const BranchAccessExpression& e) { all.push_back(&e); }));
+        }
+        REQUIRE(all.size() >= 11);
+        CHECK(all[0]->positive.net == netOf(u1, "p"));
+        CHECK(!all[0]->negative);
+        CHECK(!all[0]->owner);
+        CHECK(all[1]->positive.net == netOf(u1, "p"));
+        CHECK(all[1]->negative->net == netOf(u2, "n"));
+        CHECK(all[2]->branch == u2->find("br"));
+        CHECK(all[2]->access == BranchAccessExpression::Access::Flow);
+        CHECK(all[3]->owner == u2);
+        CHECK(!all[3]->branch);
+        CHECK(all[3]->positive.net == netOf(u2, "p"));
+        CHECK(all[3]->negative->net == netOf(u2, "n"));
+        CHECK(all[4]->owner == u1);
+        CHECK(all[4]->port == u1->findPort("p"));
+        CHECK(!all[4]->positive.net);
+        CHECK(all[5]->port == u2->findPort("p"));
+        CHECK(!all[5]->owner);
+        CHECK(all[6]->branch->getPositive().net == netOf(u1, "p"));
+        CHECK(all[6]->branch->getNegative()->net == netOf(u2, "p"));
+        CHECK(all[7]->positive.net->name == "n");
+        CHECK(all[7]->owner->parentInstance->arrayPath.size() == 1);
+        CHECK(all[8]->branch == u2->find("br"));
+        CHECK(all[9]->branch == u1->find("br"));
+        CHECK(all[10]->owner == u1);
+
+        // A port, an owner and a branch are part of the identity.
+        CHECK(!all[4]->isEquivalentTo(*all[5]));
+        CHECK(!all[3]->isEquivalentTo(*all[1]));
+        CHECK(all[2]->isEquivalentTo(*all[2]));
+
+        JsonWriter writer;
+        ASTSerializer serializer(compilation, writer);
+        serializer.serialize(compilation.getRoot());
+        CHECK(writer.view().find("\"owner\"") != std::string_view::npos);
+        CHECK(writer.view().find("\"port\"") != std::string_view::npos);
+    }
+
+    // Upward names, by the name of a module and of an instance (6.7.1).
+    CHECK(front2(R"(
+module leaf; real x; analog x = V(mid.w) + V(top.a) + I(top.m.br); endmodule
+module mid; electrical w; branch (w) br; leaf l(); analog V(br) <+ 1; endmodule
+module top; electrical a; analog V(a) <+ 1; mid m(); endmodule
+)") == Codes(3, diag::UpwardHierarchicalName)); // a warning that is off by default
+}
+
+TEST_CASE("VAMS FRONT-2: an access through an upward name does not share its instance") {
+    // `n` is another net in each half of the design; a shared body would give one for both.
+    Compilation compilation;
+    compilation.addSyntaxTree(vamsTree(Annex + R"(
+module leaf; real x; analog x = I(h.br) + I(h.branch(n)) + I(<h.n>); endmodule
+module half(n); inout n; electrical n; branch (n) br; analog I(br) <+ V(br); leaf l(); endmodule
+module top; electrical a, b; half h1(a); half h2(b); half h(a); endmodule
+)"s));
+    CHECK(codes(compilation) == Codes(3, diag::UpwardHierarchicalName));
+
+    // `u` is another instance in each parent; only the one of m2 lacks what the leaf names. The
+    // error is lost if the second leaf takes its body from the first.
+    for (auto access : {"I(u.br)", "I(u.branch(n))", "I(<u.n>)"}) {
+        INFO(access);
+        Compilation other;
+        other.addSyntaxTree(vamsTree(Annex + R"(
+module good(n); inout n; electrical n; branch (n) br; analog I(br) <+ V(br); endmodule
+module poor(q); inout q; electrical q; analog I(q) <+ V(q); endmodule
+module leaf; real x; analog x = )"s +
+                                      access + R"(; endmodule
+module m1(a); inout a; electrical a; good u(a); leaf l(); endmodule
+module m2(a); inout a; electrical a; poor u(a); leaf l(); endmodule
+module top; electrical a; m1 x1(a); m2 x2(a); endmodule
+)"));
+        auto found = codes(other);
+        CHECK(std::ranges::any_of(found, [](DiagCode code) {
+            return code != diag::UpwardHierarchicalName;
+        }));
+    }
+}
+
+TEST_CASE("VAMS FRONT-2: port branches (3.12.1, 5.4.3)") {
+    auto check = [](const std::string& items) {
+        INFO(items);
+        return front2("module top(p, q, v); inout p, q; input [1:0] v; electrical p, q, w;\n"
+                      "electrical [1:0] v; real x; " +
+                      items + " endmodule\n");
+    };
+
+    CHECK(check("analog x = I(<p>);").empty());
+    CHECK(check("analog x = flow(<p>);").empty());
+    CHECK(check("branch (<p>) pb; analog x = I(pb);").empty());
+    CHECK(check("branch (<p>) pa, pb; analog x = I(pb) + I(pa);").empty());
+    CHECK(check("analog if (x < p && p > x) x = 1;").size() > 0);
+
+    CHECK(check("analog x = V(<p>);") == Codes{diag::PortBranchPotential});
+    CHECK(check("branch (<p>) pb; analog x = V(pb);") == Codes{diag::PortBranchPotential});
+    CHECK(check("analog I(<p>) <+ 1;") == Codes{diag::PortBranchContribution});
+    CHECK(check("branch (<p>) pb; analog I(pb) <+ 1;") == Codes{diag::PortBranchContribution});
+    CHECK(check("analog x = I(<w>);") == Codes{diag::PortBranchNotPort});
+    CHECK(check("branch (<w>) pb;") == Codes{diag::PortBranchNotPort});
+    CHECK(check("analog x = I(<x>);") == Codes{diag::PortBranchNotPort});
+    CHECK(check("analog x = I(<nosuch>);") == Codes{diag::UndeclaredIdentifier});
+    CHECK(check("analog x = I(<p>, q);") == Codes{diag::PortBranchTerminals});
+    CHECK(check("analog x = I(q, <p>);") == Codes{diag::PortBranchTerminals});
+    CHECK(check("branch (<p>, q) pb;") == Codes{diag::PortBranchTerminals});
+    CHECK(check("analog x = I(<v>);") == Codes{diag::VamsNotSupported});
+    CHECK(check("analog x = sin(<p>);") == Codes{diag::PortBranchMisplaced});
+    CHECK(check("analog x = Temp(<p>);") == Codes{diag::AccessFunctionMismatch});
+
+    // An explicit and an ANSI port.
+    CHECK(front2("module m(.x(p)); inout p; electrical p; real y; analog y = I(<p>); endmodule\n")
+              .empty());
+    CHECK(front2("module m(inout electrical p); real y; analog y = I(<p>); endmodule\n").empty());
+}
+
+TEST_CASE("VAMS FRONT-2: hierarchical access errors") {
+    auto check = [](const std::string& items) {
+        INFO(items);
+        return front2(std::string(Res) +
+                      "module top; electrical a; wire d; real x; res u(a, a); reg [1:0] vec; " +
+                      items + " endmodule\n");
+    };
+
+    CHECK(check("analog x = V(u.nosuch);") == Codes{diag::CouldNotResolveHierarchicalPath});
+    CHECK(check("analog x = V(u.r);") == Codes{diag::BranchTerminalNotNet});
+    CHECK(check("analog x = Temp(u.br);") == Codes{diag::AccessFunctionMismatch});
+    CHECK(check("analog x = V(u.branch(p, p));") == Codes{diag::BranchSameTerminal});
+    // Names of the reader are not found in the other instance.
+    CHECK(check("analog x = V(u.branch(p, a));") == Codes{diag::UndeclaredIdentifier});
+    CHECK(check("analog x = V(u.branch(r));") == Codes{diag::HierarchicalBranchTerminal});
+    CHECK(check("analog x = V(u.branch(p + 1));") == Codes{diag::HierarchicalBranchTerminal});
+    CHECK(check("analog x = V(u.branch(p[0]));") == Codes{diag::HierarchicalBranchTerminal});
+    CHECK(check("analog x = V(a.branch(p));") == Codes{diag::HierarchicalBranchNotInstance});
+    CHECK(check("analog x = V(nosuch.branch(p));") == Codes{diag::UndeclaredIdentifier});
+    CHECK(check("analog x = u.branch(p);") == Codes{diag::HierarchicalBranchMisplaced});
+    CHECK(check("analog x = sin(u.branch(p));") == Codes{diag::HierarchicalBranchMisplaced});
 }

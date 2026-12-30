@@ -430,7 +430,7 @@ private:
             // the flow through a branch.
             auto access = arg.as_if<BranchAccessExpression>();
             if (!access || (access->access == BranchAccessExpression::Access::Potential &&
-                            (access->branch || access->negative))) {
+                            (access->branch || access->negative || access->owner))) {
                 context.addDiag(diag::DdxProbe, arg.sourceRange);
                 return false;
             }

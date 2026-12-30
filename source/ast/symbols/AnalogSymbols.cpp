@@ -19,6 +19,7 @@
 #include "slang/ast/expressions/SelectExpressions.h"
 #include "slang/ast/symbols/CompilationUnitSymbols.h"
 #include "slang/ast/symbols/InstanceSymbols.h"
+#include "slang/ast/symbols/PortSymbols.h"
 #include "slang/ast/symbols/SubroutineSymbols.h"
 #include "slang/ast/symbols/VariableSymbols.h"
 #include "slang/ast/types/Type.h"
@@ -641,6 +642,18 @@ void DisciplineSymbol::serializeTo(ASTSerializer& serializer) const {
 
 // ----- AnalogTerminal -----
 
+// An upward name can resolve to another symbol in each instance, so its scope must not share a
+// cached body. Value expressions note this themselves.
+static const HierarchicalReference* noteUpward(const LookupResult& result, const Expression* expr,
+                                               const ASTContext& context) {
+    auto& comp = context.getCompilation();
+    auto ref = comp.emplace<HierarchicalReference>(HierarchicalReference::fromLookup(comp, result));
+    ref->expr = expr;
+    if (ref->isUpward())
+        comp.noteUpwardReference(*context.scope, *ref);
+    return ref;
+}
+
 AnalogTerminal AnalogTerminal::bind(const ExpressionSyntax& syntax, const ASTContext& context) {
     AnalogTerminal result;
     auto& expr = Expression::bind(syntax, context);
@@ -661,31 +674,181 @@ AnalogTerminal AnalogTerminal::bind(const ExpressionSyntax& syntax, const ASTCon
         index = cv.integer().as<int32_t>();
     }
 
-    if (base->kind == ExpressionKind::HierarchicalValue) {
-        context.addDiag(diag::VamsNotSupported, expr.sourceRange) << "hierarchical terminals"sv;
-        return result;
-    }
-
-    if (base->kind != ExpressionKind::NamedValue ||
-        base->as<NamedValueExpression>().symbol.kind != SymbolKind::Net) {
+    // A net of another instance is a terminal like any other (5.5.4).
+    if (!ValueExpressionBase::isKind(base->kind) ||
+        base->as<ValueExpressionBase>().symbol.kind != SymbolKind::Net) {
         context.addDiag(diag::BranchTerminalNotNet, expr.sourceRange);
         return result;
     }
 
-    auto& net = base->as<NamedValueExpression>().symbol.as<NetSymbol>();
-    if (!net.discipline || !net.discipline->isContinuous()) {
-        context.addDiag(diag::BranchTerminalNoDiscipline, expr.sourceRange) << net.name;
-        return result;
-    }
-
-    if (!index && net.getType().getBitWidth() > 1) {
-        context.addDiag(diag::VamsNotSupported, expr.sourceRange) << "vector branches"sv;
-        return result;
-    }
-
-    result.net = &net;
-    result.index = index;
+    auto& net = base->as<ValueExpressionBase>().symbol.as<NetSymbol>();
+    result.check(net, index, context);
     return result;
+}
+
+void AnalogTerminal::check(const NetSymbol& candidate, std::optional<int32_t> bit,
+                           const ASTContext& context) {
+    if (!candidate.discipline || !candidate.discipline->isContinuous()) {
+        context.addDiag(diag::BranchTerminalNoDiscipline, expr->sourceRange) << candidate.name;
+        return;
+    }
+
+    if (!bit && candidate.getType().getBitWidth() > 1) {
+        context.addDiag(diag::VamsNotSupported, expr->sourceRange) << "vector branches"sv;
+        return;
+    }
+
+    net = &candidate;
+    index = bit;
+}
+
+AnalogTerminal AnalogTerminal::bind(const ExpressionSyntax& syntax, const InstanceSymbol& instance,
+                                    const HierarchicalReference& path, const ASTContext& context) {
+    // 5.5.5: the terminals of `u.branch(a, b)` are nets of `u`, so names of the reader's scope
+    // must not be found. An index is a constant of the reader.
+    auto& comp = context.getCompilation();
+    auto range = syntax.sourceRange();
+    AnalogTerminal result;
+
+    Token name;
+    std::optional<int32_t> index;
+    if (syntax.kind == SyntaxKind::IdentifierName) {
+        name = syntax.as<IdentifierNameSyntax>().identifier;
+    }
+    else if (syntax.kind == SyntaxKind::IdentifierSelectName) {
+        auto& select = syntax.as<IdentifierSelectNameSyntax>();
+        if (select.selectors.size() == 1 && select.selectors[0]->selector &&
+            select.selectors[0]->selector->kind == SyntaxKind::BitSelect) {
+            auto& expr = Expression::bind(
+                *select.selectors[0]->selector->as<BitSelectSyntax>().expr, context);
+            if (expr.bad())
+                return result;
+            if (auto cv = context.tryEval(expr); cv.isInteger())
+                index = cv.integer().as<int32_t>();
+            if (index)
+                name = select.identifier;
+        }
+    }
+
+    if (!name) {
+        context.addDiag(diag::HierarchicalBranchTerminal, range);
+        return result;
+    }
+    if (name.isMissing())
+        return result;
+
+    auto symbol = instance.body.find(name.valueText());
+    if (!symbol) {
+        context.addDiag(diag::UndeclaredIdentifier, name.range()) << name.valueText();
+        return result;
+    }
+    if (symbol->kind != SymbolKind::Net) {
+        context.addDiag(diag::HierarchicalBranchTerminal, range);
+        return result;
+    }
+
+    auto& candidate = symbol->as<NetSymbol>();
+    if (index) {
+        auto& type = candidate.getType();
+        if (type.isError())
+            return result;
+        if (!type.isIntegral() || type.isScalar() ||
+            !type.getFixedRange().containsPoint(*index)) {
+            context.addDiag(diag::HierarchicalBranchTerminal, range);
+            return result;
+        }
+    }
+
+    // @a path ends with another net of the instance.
+    HierarchicalReference ref = path;
+    SmallVector<HierarchicalReference::Element> elements;
+    if (!path.path.empty())
+        elements.append_range(path.path.subspan(0, path.path.size() - 1));
+    elements.push_back(HierarchicalReference::Element(candidate));
+    ref.path = elements.copy(comp);
+    ref.target = &candidate;
+    result.expr = comp.emplace<HierarchicalValueExpression>(*context.scope, candidate, ref, range);
+    result.check(candidate, index, context);
+    return result;
+}
+
+// ----- PortBranch -----
+
+static PortBranch portBranchOf(const Symbol& symbol, SourceRange range, const ASTContext& context) {
+    auto notPort = [&] {
+        context.addDiag(diag::PortBranchNotPort, range) << symbol.name;
+        return PortBranch{};
+    };
+
+    auto scope = symbol.getParentScope();
+    if (!scope || scope->asSymbol().kind != SymbolKind::InstanceBody)
+        return notPort();
+
+    const PortSymbol* found = nullptr;
+    auto consider = [&](const PortSymbol& port) {
+        if (!found && port.internalSymbol == &symbol)
+            found = &port;
+    };
+    for (auto port : scope->asSymbol().as<InstanceBodySymbol>().getPortList()) {
+        if (port->kind == SymbolKind::Port) {
+            consider(port->as<PortSymbol>());
+        }
+        else if (port->kind == SymbolKind::MultiPort) {
+            for (auto part : port->as<MultiPortSymbol>().ports)
+                consider(*part);
+        }
+    }
+    if (!found)
+        return notPort();
+
+    auto net = symbol.as_if<NetSymbol>();
+    if (!net || !net->discipline || !net->discipline->isContinuous()) {
+        context.addDiag(diag::BranchTerminalNoDiscipline, range) << symbol.name;
+        return {};
+    }
+    if (net->getType().getBitWidth() > 1) {
+        context.addDiag(diag::VamsNotSupported, range) << "vector port branches"sv;
+        return {};
+    }
+    return {found, net->discipline};
+}
+
+PortBranch PortBranch::bind(const PortBranchExpressionSyntax& syntax, const ASTContext& context) {
+    auto& name = *syntax.port;
+    LookupResult result;
+    Lookup::name(name, context, LookupFlags::ForceHierarchical, result);
+    result.reportDiags(context);
+    if (!result.found)
+        return {};
+    if (!result.selectors.empty()) {
+        context.addDiag(diag::VamsNotSupported, name.sourceRange()) << "vector port branches"sv;
+        return {};
+    }
+
+    auto branch = portBranchOf(*result.found, name.sourceRange(), context);
+    if (branch.port)
+        noteUpward(result, nullptr, context);
+    return branch;
+}
+
+PortBranch PortBranch::bind(const PortBranchExpressionSyntax& syntax,
+                            const InstanceBodySymbol& body, const ASTContext& context) {
+    auto& name = *syntax.port;
+    if (name.kind != SyntaxKind::IdentifierName) {
+        context.addDiag(diag::HierarchicalBranchTerminal, name.sourceRange());
+        return {};
+    }
+
+    auto identifier = name.as<IdentifierNameSyntax>().identifier;
+    if (identifier.isMissing())
+        return {};
+
+    auto symbol = body.find(identifier.valueText());
+    if (!symbol) {
+        context.addDiag(diag::UndeclaredIdentifier, identifier.range()) << identifier.valueText();
+        return {};
+    }
+    return portBranchOf(*symbol, name.sourceRange(), context);
 }
 
 // ----- BranchSymbol -----
@@ -721,6 +884,21 @@ void BranchSymbol::resolve() const {
     // errors, so `branch (a,b) x, y;` reports them once.
     bool first = decl.declarators.empty() || decl.declarators[0]->name.location() == location;
     ASTContext context(*scope, LookupLocation::after(*this), ASTFlags::NonProcedural);
+
+    // 3.12.1: branch ( < port_identifier > )
+    for (auto terminal : decl.terminals) {
+        if (terminal->kind != SyntaxKind::PortBranchExpression)
+            continue;
+        if (decl.terminals.size() > 1) {
+            if (first)
+                context.addDiag(diag::PortBranchTerminals, terminal->sourceRange());
+            return;
+        }
+        auto branch = PortBranch::bind(terminal->as<PortBranchExpressionSyntax>(), context);
+        port = branch.port;
+        discipline = branch.discipline;
+        return;
+    }
 
     positive = AnalogTerminal::bind(*decl.terminals[0], context);
     if (decl.terminals.size() > 1)
@@ -767,6 +945,11 @@ const AnalogTerminal* BranchSymbol::getNegative() const {
     return negative ? &*negative : nullptr;
 }
 
+const PortSymbol* BranchSymbol::getPort() const {
+    resolve();
+    return port;
+}
+
 const DisciplineSymbol* BranchSymbol::getDiscipline() const {
     resolve();
     return discipline;
@@ -777,6 +960,8 @@ void BranchSymbol::serializeTo(ASTSerializer& serializer) const {
         serializer.write("positive", *p.expr);
     if (auto n = getNegative(); n && n->expr)
         serializer.write("negative", *n->expr);
+    if (auto p = getPort())
+        serializer.writeLink("port", *p);
     if (auto d = getDiscipline())
         serializer.writeLink("discipline", *d);
 }
@@ -849,6 +1034,55 @@ void AnalogBlockSymbol::serializeTo(ASTSerializer& serializer) const {
     serializer.write("body", getBody());
 }
 
+// The instance of `u.branch(a, b)`, or null after a diagnostic. An upward name depends on what comes
+// after its first part (IEEE 1800 23.8), so the lookup is the one of `u.a`.
+static const InstanceSymbol* findBranchInstance(const HierarchicalBranchExpressionSyntax& syntax,
+                                                HierarchicalReference& path,
+                                                const ASTContext& context) {
+    auto range = syntax.instance->sourceRange();
+    auto notInstance = [&] {
+        context.addDiag(diag::HierarchicalBranchNotInstance, range) << syntax.instance->toString();
+        return nullptr;
+    };
+    if (!NameSyntax::isKind(syntax.instance->kind))
+        return notInstance();
+    if (syntax.terminals.empty())
+        return nullptr;
+
+    Token terminal;
+    const ExpressionSyntax* first = syntax.terminals[0];
+    if (first->kind == SyntaxKind::PortBranchExpression)
+        first = first->as<PortBranchExpressionSyntax>().port;
+    if (first->kind == SyntaxKind::IdentifierName)
+        terminal = first->as<IdentifierNameSyntax>().identifier;
+    else if (first->kind == SyntaxKind::IdentifierSelectName)
+        terminal = first->as<IdentifierSelectNameSyntax>().identifier;
+    if (!terminal) {
+        context.addDiag(diag::HierarchicalBranchTerminal, first->sourceRange());
+        return nullptr;
+    }
+    if (terminal.isMissing())
+        return nullptr;
+
+    auto& comp = context.getCompilation();
+    auto left = deepClone(syntax.instance->as<NameSyntax>(), comp);
+    auto right = comp.emplace<IdentifierNameSyntax>(terminal);
+    auto& name = *comp.emplace<ScopedNameSyntax>(*left, syntax.dot, *right);
+
+    LookupResult result;
+    Lookup::name(name, context, LookupFlags::ForceHierarchical, result);
+    result.reportDiags(context);
+    if (!result.found)
+        return nullptr;
+
+    auto scope = result.found->getParentScope();
+    if (!scope || scope->asSymbol().kind != SymbolKind::InstanceBody || !result.selectors.empty())
+        return notInstance();
+
+    path = *noteUpward(result, nullptr, context);
+    return scope->asSymbol().as<InstanceBodySymbol>().parentInstance;
+}
+
 Expression& BranchAccessExpression::fromSyntax(Compilation& comp, std::string_view name,
                                                std::optional<Access> generic,
                                                const InvocationExpressionSyntax& invocation,
@@ -895,26 +1129,89 @@ Expression& BranchAccessExpression::fromSyntax(Compilation& comp, std::string_vi
         if (sym && sym->kind == SymbolKind::Branch)
             branch = &sym->as<BranchSymbol>();
     }
+    else if (args.size() == 1 && args[0]->kind == SyntaxKind::ScopedName) {
+        // 5.5.5: `V(u.br)`, a named branch of another instance. Anything else is a net, and is
+        // bound (and reported) as one below.
+        LookupResult result;
+        Lookup::name(args[0]->as<NameSyntax>(), context,
+                     LookupFlags::ForceHierarchical | LookupFlags::NoUndeclaredError, result);
+        if (result.found && result.found->kind == SymbolKind::Branch) {
+            result.reportDiags(context);
+            if (!result.selectors.empty()) {
+                context.addDiag(diag::VamsNotSupported, args[0]->sourceRange())
+                    << "vector branches"sv;
+                return bad();
+            }
+            branch = &result.found->as<BranchSymbol>();
+            noteUpward(result, nullptr, context);
+        }
+    }
 
     AnalogTerminal positive;
     std::optional<AnalogTerminal> negative;
     const DisciplineSymbol* discipline = nullptr;
-    if (branch) {
+    const PortSymbol* port = nullptr;
+    const InstanceSymbol* instance = nullptr;
+    HierarchicalReference instancePath;
+
+    // 5.5.5: `V(u.branch(a, b))`, an unnamed branch of another instance.
+    if (args.size() == 1 && args[0]->kind == SyntaxKind::HierarchicalBranchExpression) {
+        auto& syntax = args[0]->as<HierarchicalBranchExpressionSyntax>();
+        if (syntax.terminals.size() > 2) {
+            context.addDiag(diag::AccessFunctionArgs, syntax.sourceRange());
+            return bad();
+        }
+
+        instance = findBranchInstance(syntax, instancePath, context);
+        if (!instance)
+            return bad();
+
+        args.clear();
+        for (auto terminal : syntax.terminals)
+            args.push_back(terminal);
+    }
+
+    auto terminal = [&](const ExpressionSyntax& syntax) {
+        return instance ? AnalogTerminal::bind(syntax, *instance, instancePath, context)
+                        : AnalogTerminal::bind(syntax, context);
+    };
+
+    const ExpressionSyntax* portSyntax = nullptr;
+    for (auto arg : args) {
+        if (arg->kind == SyntaxKind::PortBranchExpression)
+            portSyntax = arg;
+    }
+
+    if (portSyntax) {
+        if (args.size() > 1) {
+            context.addDiag(diag::PortBranchTerminals, portSyntax->sourceRange());
+            return bad();
+        }
+        auto& pb = portSyntax->as<PortBranchExpressionSyntax>();
+        auto bound = instance ? PortBranch::bind(pb, instance->body, context)
+                              : PortBranch::bind(pb, context);
+        if (!bound.port)
+            return bad();
+        port = bound.port;
+        discipline = bound.discipline;
+    }
+    else if (branch) {
         discipline = branch->getDiscipline();
         if (!discipline)
             return bad();
         positive = branch->getPositive();
         if (auto n = branch->getNegative())
             negative = *n;
+        port = branch->getPort();
     }
     else {
-        positive = AnalogTerminal::bind(*args[0], context);
+        positive = terminal(*args[0]);
         if (!positive.net)
             return bad();
         discipline = positive.net->discipline;
 
         if (args.size() == 2) {
-            negative = AnalogTerminal::bind(*args[1], context);
+            negative = terminal(*args[1]);
             if (!negative->net)
                 return bad();
             if (positive.sameAs(*negative)) {
@@ -955,8 +1252,18 @@ Expression& BranchAccessExpression::fromSyntax(Compilation& comp, std::string_vi
         return bad();
     }
 
-    return *comp.emplace<BranchAccessExpression>(comp.getRealType(), access, *nature, *discipline,
-                                                 branch, positive, negative, name, range);
+    // 5.4.3: only the flow through a port can be accessed.
+    if (port && access == Access::Potential) {
+        context.addDiag(diag::PortBranchPotential, range);
+        return bad();
+    }
+
+    auto result = comp.emplace<BranchAccessExpression>(comp.getRealType(), access, *nature,
+                                                       *discipline, branch, positive, negative,
+                                                       name, range);
+    result->port = port;
+    result->owner = instance ? &instance->body : nullptr;
+    return *result;
 }
 
 ConstantValue BranchAccessExpression::evalImpl(EvalContext& context) const {
@@ -970,8 +1277,10 @@ bool BranchAccessExpression::isEquivalentImpl(const BranchAccessExpression& rhs)
     auto sameTerminal = [](const AnalogTerminal& a, const AnalogTerminal& b) {
         return a.net == b.net && a.index == b.index;
     };
-    if (access != rhs.access || nature != rhs.nature || branch != rhs.branch)
+    if (access != rhs.access || nature != rhs.nature || branch != rhs.branch ||
+        port != rhs.port || owner != rhs.owner) {
         return false;
+    }
     if (!sameTerminal(positive, rhs.positive) || negative.has_value() != rhs.negative.has_value())
         return false;
     return !negative || sameTerminal(*negative, *rhs.negative);
@@ -987,6 +1296,10 @@ void BranchAccessExpression::serializeTo(ASTSerializer& serializer) const {
         serializer.write("positive", *positive.expr);
     if (negative && negative->expr)
         serializer.write("negative", *negative->expr);
+    if (port)
+        serializer.writeLink("port", *port);
+    if (owner && owner->parentInstance)
+        serializer.writeLink("owner", *owner->parentInstance);
 }
 
 Statement& ContributionStatement::fromSyntax(Compilation& comp,
@@ -1017,6 +1330,12 @@ Statement& ContributionStatement::fromSyntax(Compilation& comp,
     // 5.6: the target is a branch access function call (branch_lvalue).
     if (lhs.kind != ExpressionKind::BranchAccess) {
         context.addDiag(diag::ContributionTargetNotBranch, lhs.sourceRange);
+        return badStmt(comp, result);
+    }
+
+    // 5.4.3: a port branch can not be contributed to.
+    if (lhs.as<BranchAccessExpression>().port) {
+        context.addDiag(diag::PortBranchContribution, lhs.sourceRange);
         return badStmt(comp, result);
     }
 

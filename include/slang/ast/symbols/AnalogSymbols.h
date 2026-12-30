@@ -19,7 +19,11 @@ namespace slang::ast {
 class ASTContext;
 class ASTSerializer;
 class Expression;
+class HierarchicalReference;
+class InstanceBodySymbol;
+class InstanceSymbol;
 class NetSymbol;
+class PortSymbol;
 class Scope;
 class Statement;
 class StatementBlockSymbol;
@@ -189,6 +193,28 @@ struct SLANG_EXPORT AnalogTerminal {
     /// Binds @a syntax as a terminal and checks it; returns an empty terminal (net == null)
     /// after issuing a diagnostic when it is not one.
     static AnalogTerminal bind(const syntax::ExpressionSyntax& syntax, const ASTContext& context);
+
+    /// Binds a terminal of `u.branch(a, b)`: a net of @a instance. The hierarchical reference
+    /// @a path leads to some net of that instance.
+    static AnalogTerminal bind(const syntax::ExpressionSyntax& syntax,
+                               const InstanceSymbol& instance, const HierarchicalReference& path,
+                               const ASTContext& context);
+
+private:
+    void check(const NetSymbol& candidate, std::optional<int32_t> bit, const ASTContext& context);
+};
+
+/// The port of a port branch, `<p>` (VAMS-2023 3.12.1, 5.4.3), or nothing after a diagnostic.
+struct SLANG_EXPORT PortBranch {
+    const PortSymbol* port = nullptr;
+    const DisciplineSymbol* discipline = nullptr;
+
+    static PortBranch bind(const syntax::PortBranchExpressionSyntax& syntax,
+                           const ASTContext& context);
+
+    /// Binds a port of another instance.
+    static PortBranch bind(const syntax::PortBranchExpressionSyntax& syntax,
+                           const InstanceBodySymbol& body, const ASTContext& context);
 };
 
 /// A named Verilog-AMS branch (VAMS-2023 3.12): `branch (a, b) name;`.
@@ -202,6 +228,10 @@ public:
 
     /// The negative terminal, or null when the branch goes to implicit ground.
     const AnalogTerminal* getNegative() const;
+
+    /// The port of a port branch, `branch (<p>) name;`, else null. A port branch has no terminals
+    /// (the positive one is empty), since its flow is not the flow of the net.
+    const PortSymbol* getPort() const;
 
     /// The branch discipline (from its terminals), or null on error.
     const DisciplineSymbol* getDiscipline() const;
@@ -219,6 +249,7 @@ private:
     mutable bool resolved = false;
     mutable AnalogTerminal positive;
     mutable std::optional<AnalogTerminal> negative;
+    mutable const PortSymbol* port = nullptr;
     mutable const DisciplineSymbol* discipline = nullptr;
 };
 

@@ -2460,6 +2460,22 @@ list<VariableDimension> dimensions
 separated_list<Declarator> declarators
 token semi
 
+// VAMS-2023 3.12.1, 5.4.3: `<port>`, only as the argument of an access function or the terminal of
+// a branch.
+PortBranchExpression base=Expression
+token lessThan
+Name port
+token greaterThan
+
+// VAMS-2023 5.5.5: `u1.branch(p, n)`, an unnamed branch of another instance.
+HierarchicalBranchExpression base=Expression
+Expression instance
+token dot
+token keyword
+token openParen
+separated_list<Expression> terminals
+token closeParen
+
 BranchDeclaration base=Member
 token keyword
 token openParen

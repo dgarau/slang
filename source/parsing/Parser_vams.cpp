@@ -164,28 +164,44 @@ BranchDeclarationSyntax& Parser::parseBranchDeclaration(AttrList attributes) {
     auto keyword = consume();
     sawVamsSyntax = true;
 
-    // port_branch_declaration ::= branch ( < port_identifier > ) ... is P1.
-    if (peek(TokenKind::OpenParenthesis) && peek(1).kind == TokenKind::LessThan) {
-        addDiag(diag::VamsNotSupported, peek(1).location()) << "port branches"sv;
-        while (!peek(TokenKind::Semicolon) && !peek(TokenKind::EndOfFile) &&
-               !peek(TokenKind::EndModuleKeyword)) {
-            skipToken({});
-        }
-        auto semi = expect(TokenKind::Semicolon);
-        return factory.branchDeclaration(attributes, keyword, Token(), {}, Token(), {}, semi);
-    }
-
     Token openParen, closeParen;
     SeparatedSyntaxList<ExpressionSyntax> terminals;
-    parseList<isPossibleExpressionOrComma, isEndOfParenList>(
+    parseList<isPossibleBranchTerminal, isEndOfParenList>(
         TokenKind::OpenParenthesis, TokenKind::CloseParenthesis, TokenKind::Comma, openParen,
         terminals, closeParen, RequireItems::True, diag::ExpectedExpression,
-        [this] { return &parseExpression(); });
+        [this] { return &parseBranchTerminal(); });
 
     Token semi;
     auto declarators = parseDeclarators(semi);
     return factory.branchDeclaration(attributes, keyword, openParen, terminals, closeParen,
                                      declarators, semi);
+}
+
+// branch_terminal ::= net_expression | < port_identifier >
+ExpressionSyntax& Parser::parseBranchTerminal() {
+    if (!peek(TokenKind::LessThan))
+        return parseExpression();
+
+    sawVamsSyntax = true;
+    auto lessThan = consume();
+    auto& port = parseName();
+    return factory.portBranchExpression(lessThan, port, expect(TokenKind::GreaterThan));
+}
+
+// hierarchical_unnamed_branch ::= hierarchical_inst_identifier . branch ( branch_terminal
+//                                 [ , branch_terminal ] )
+ExpressionSyntax& Parser::parseHierarchicalBranch(ExpressionSyntax& instance, Token dot) {
+    auto keyword = consume();
+    sawVamsSyntax = true;
+
+    Token openParen, closeParen;
+    SeparatedSyntaxList<ExpressionSyntax> terminals;
+    parseList<isPossibleBranchTerminal, isEndOfParenList>(
+        TokenKind::OpenParenthesis, TokenKind::CloseParenthesis, TokenKind::Comma, openParen,
+        terminals, closeParen, RequireItems::True, diag::ExpectedExpression,
+        [this] { return &parseBranchTerminal(); });
+    return factory.hierarchicalBranchExpression(instance, dot, keyword, openParen, terminals,
+                                                closeParen);
 }
 
 // value_range_expression ::= constant_expression | -inf | inf

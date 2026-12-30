@@ -170,6 +170,14 @@ public:
     /// The access function name used (empty for potential() / flow()).
     std::string_view accessName;
 
+    /// The port of a port branch (`I(<p>)`, or a named one), else null. The terminals of a port
+    /// branch are empty.
+    const PortSymbol* port = nullptr;
+
+    /// The instance that an unnamed branch belongs to, `u.branch(a, b)`, or null for a branch of
+    /// the module that contains the access (VAMS-2023 5.5.4, 5.5.5).
+    const InstanceBodySymbol* owner = nullptr;
+
     BranchAccessExpression(const Type& type, Access access, const NatureSymbol& nature,
                            const DisciplineSymbol& discipline, const BranchSymbol* branch,
                            const AnalogTerminal& positive,

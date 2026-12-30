@@ -16,6 +16,7 @@
 #include "slang/ast/types/Type.h"
 #include "slang/diagnostics/ExpressionsDiags.h"
 #include "slang/diagnostics/LookupDiags.h"
+#include "slang/diagnostics/VamsDiags.h"
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxVisitor.h"
 
@@ -1052,6 +1053,15 @@ Expression& Expression::create(Compilation& compilation, const ExpressionSyntax&
             result = &ValueRangeExpression::fromSyntax(compilation,
                                                        syntax.as<ValueRangeExpressionSyntax>(),
                                                        context);
+            break;
+        case SyntaxKind::PortBranchExpression:
+            // SVMake VAMS FRONT-2: access functions and branch declarations bind these themselves.
+            context.addDiag(diag::PortBranchMisplaced, syntax.sourceRange());
+            result = &badExpr(compilation, nullptr);
+            break;
+        case SyntaxKind::HierarchicalBranchExpression:
+            context.addDiag(diag::HierarchicalBranchMisplaced, syntax.sourceRange());
+            result = &badExpr(compilation, nullptr);
             break;
         case SyntaxKind::ExpressionOrDist:
             result = &DistExpression::fromSyntax(compilation, syntax.as<ExpressionOrDistSyntax>(),

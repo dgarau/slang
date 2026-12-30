@@ -425,6 +425,9 @@ private:
     syntax::DisciplineDeclarationSyntax& parseDisciplineDeclaration(AttrList attributes);
     syntax::GroundDeclarationSyntax& parseGroundDeclaration(AttrList attributes);
     syntax::BranchDeclarationSyntax& parseBranchDeclaration(AttrList attributes);
+    syntax::ExpressionSyntax& parseBranchTerminal();
+    syntax::ExpressionSyntax& parseHierarchicalBranch(syntax::ExpressionSyntax& instance,
+                                                      Token dot);
     syntax::MemberSyntax& parseAnalogFunction(AttrList attributes, syntax::SyntaxKind parentKind);
     syntax::ParameterValueRangeListSyntax* parseParameterValueRanges();
     syntax::ParameterValueRangeSyntax& parseParameterValueRange();
