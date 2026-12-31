@@ -1467,6 +1467,18 @@ private:
 
     std::vector<const InstanceSymbol*> virtualIfaceInstances;
 
+    // SVMake K-5906: those that were first named in a generate block that is not taken, in that
+    // order, and the ones of them that nothing else has named so far.
+    std::vector<const InstanceSymbol*> untakenVirtualIfaces;
+    flat_hash_set<const InstanceSymbol*> onlyUntakenVirtualIfaces;
+
+    // Those of them that something else has named since, which are part of the design.
+    flat_hash_set<const InstanceSymbol*> takenVirtualIfaces;
+    bool hasUntakenVirtualIfaces = false;
+
+    // Removes what has been reported in the bodies of the others.
+    void removeUntakenVirtualIfaceDiags();
+
     // See noteEndlessVirtualIface. The visitor takes the flag back before each step.
     flat_hash_set<const DefinitionSymbol*> endlessVirtualIfaces;
     flat_hash_set<const DefinitionSymbol*> deadEndlessVirtualIfaces;

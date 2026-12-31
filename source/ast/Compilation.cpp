@@ -2361,6 +2361,47 @@ void Compilation::noteMethodCall(const Scope& scope, const SubroutineSymbol& met
         methodCallTargets.push_back(target);
 }
 
+// Returns true if the scope is in a generate block that is not taken, of an instance that is part
+// of the design. Code in a module that nobody instantiates is something else: that is checked.
+static bool isInUntakenBlock(const Scope* scope) {
+    if (!scope || scope->getCompilation().hasFlag(CompilationFlags::LintMode))
+        return false;
+
+    bool untaken = false;
+    for (; scope; scope = scope->asSymbol().getParentScope()) {
+        auto& sym = scope->asSymbol();
+        if (sym.kind == SymbolKind::GenerateBlock)
+            untaken |= sym.as<GenerateBlockSymbol>().isUninstantiated;
+        else if (sym.kind == SymbolKind::InstanceBody)
+            return untaken &&
+                   !sym.as<InstanceBodySymbol>().flags.has(InstanceFlags::Uninstantiated);
+        else if (sym.kind == SymbolKind::CheckerInstanceBody &&
+                 sym.as<CheckerInstanceBodySymbol>().flags.has(InstanceFlags::Uninstantiated))
+            return false;
+    }
+    return false;
+}
+
+void Compilation::removeUntakenVirtualIfaceDiags() {
+    // The body of the type is made to compare it, which can report something already.
+    auto isUntaken = [&](const Diagnostic& diag) {
+        for (auto symbol = diag.symbol; symbol;) {
+            if (symbol->kind == SymbolKind::InstanceBody) {
+                auto& body = symbol->as<InstanceBodySymbol>();
+                if (body.flags.has(InstanceFlags::Virtual) && body.parentInstance &&
+                    isInUntakenBlock(body.parentInstance->getParentScope())) {
+                    return !takenVirtualIfaces.contains(body.parentInstance);
+                }
+            }
+
+            auto scope = symbol->getHierarchicalParent();
+            symbol = scope ? &scope->asSymbol() : nullptr;
+        }
+        return false;
+    };
+    numErrors -= diagMap.removeIf(isUntaken);
+}
+
 const InstanceSymbol& Compilation::getOrAddVirtualIface(const InstanceSymbol& symbol) {
     bool valid = true;
     SmallSet<const InstanceSymbol*, 2> visited;
@@ -2371,11 +2412,30 @@ const InstanceSymbol& Compilation::getOrAddVirtualIface(const InstanceSymbol& sy
                       ? undesignedVirtualIfaceCache
                       : virtualIfaceCache;
     auto [it, inserted] = cache.try_emplace(std::move(key), &symbol);
+
+    // A type that is named only in generate blocks that are not taken isn't visited, since the
+    // block can be there to keep these parameter values out (27.3; SVMake K-5906).
+    auto scope = symbol.getParentScope();
+    const bool untaken = isInUntakenBlock(scope);
+    hasUntakenVirtualIfaces |= untaken;
+    auto addNew = [&] {
+        if (untaken) {
+            untakenVirtualIfaces.push_back(&symbol);
+            onlyUntakenVirtualIfaces.insert(&symbol);
+        }
+        else {
+            virtualIfaceInstances.push_back(&symbol);
+        }
+    };
     if (inserted)
-        virtualIfaceInstances.push_back(it->second);
+        addNew();
 
     auto noteNamer = [&](const InstanceSymbol& result) {
-        auto scope = symbol.getParentScope();
+        if (!untaken && onlyUntakenVirtualIfaces.erase(&result)) {
+            virtualIfaceInstances.push_back(&result);
+            takenVirtualIfaces.insert(&result);
+        }
+
         if (isFrozen() || !scope || scope->isUninstantiated())
             return;
         auto& namers = virtualIfaceNamers[&result];
@@ -2400,7 +2460,7 @@ const InstanceSymbol& Compilation::getOrAddVirtualIface(const InstanceSymbol& sy
         bodies.push_back(&symbol);
         vifTracking->firstBody.emplace(&symbol, it->second);
         if (!inserted)
-            virtualIfaceInstances.push_back(&symbol);
+            addNew();
         noteNamer(symbol);
         return symbol;
     }
@@ -2951,6 +3011,8 @@ const Diagnostics& Compilation::getSemanticDiagnostics() {
 
     // Elaborate the design.
     elaborate();
+    if (hasUntakenVirtualIfaces)
+        removeUntakenVirtualIfaceDiags();
 
     cachedSemanticDiagnostics.emplace(diagMap.coalesce(sourceManager));
     return *cachedSemanticDiagnostics;

@@ -267,6 +267,17 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
             return;
 
         symbol.getPortConnections();
+
+        // An interface that nobody uses doesn't make what it instantiates (see visitUntakenIfaces).
+        // What a generate block instantiates is left out: no block of such a body counts as taken.
+        auto& scope = *symbol.getParentScope();
+        auto body = scope.asSymbol().as_if<InstanceBodySymbol>();
+        if (body && body->flags.has(InstanceFlags::Uninstantiated) &&
+            body->getDefinition().definitionKind == DefinitionKind::Interface) {
+            auto def = compilation.tryGetDefinition(symbol.definitionName, scope).definition;
+            if (def && def->kind == SymbolKind::Definition)
+                unusedIfaceChildren[&body->getDefinition()].push_back(&def->as<DefinitionSymbol>());
+        }
     }
 
     void handle(const PrimitiveInstanceSymbol& symbol) {
@@ -354,6 +365,7 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
         // it again, because all possible diagnostics have already been collected.
         // Otherwise descend into the body and visit everything.
         if (!tryApplyFromCache(symbol)) {
+            visitedDefinitions.insert(&symbol.getDefinition());
             visit(symbol.body);
         }
         else if (activeInstanceBodies.contains(symbol.getCanonicalBody())) {
@@ -540,7 +552,8 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
         } while (!finishedEarly() &&
                  (visitVirtualIfaces() || revisitUncacheable() ||
                   !compilation.hierarchicalAssignments.empty() ||
-                  !compilation.methodCallTargets.empty() || resolveNextAttributes()));
+                  !compilation.methodCallTargets.empty() || resolveNextAttributes() ||
+                  visitUntakenIfaces()));
 
         // Everything has been created by now, so we can see which interface
         // instances assigned to virtual interfaces have config rules inside them.
@@ -714,6 +727,44 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
                 hierarchyProblem = true;
             if (compilation.metEndlessVirtualIface)
                 walks[step.walk].ended = true;
+        }
+        return any;
+    }
+
+    // Interfaces that only generate blocks name that are not taken get the check that a definition
+    // nobody uses gets, unless another instance has been visited (SVMake K-5906). The same goes for
+    // whatever these are the only ones to name. Returns true if there were any.
+    bool visitUntakenIfaces() {
+        if (compilation.hasFlag(CompilationFlags::IgnoreUnusedCode))
+            return false;
+
+        SmallVector<const DefinitionSymbol*> defs;
+        auto addTypes = [&](std::vector<const InstanceSymbol*>& types) {
+            for (auto type : types)
+                defs.push_back(&type->getDefinition());
+            types.clear();
+        };
+        addTypes(compilation.untakenVirtualIfaces);
+
+        bool any = false;
+        flat_hash_set<const DefinitionSymbol*> seen;
+        for (size_t i = 0; i < defs.size() && !finishedEarly(); i++) {
+            auto def = defs[i];
+            if (!seen.insert(def).second)
+                continue;
+
+            if (!visitedDefinitions.contains(def)) {
+                auto& inst = InstanceSymbol::createInvalid(compilation, *def);
+                inst.setParent(compilation.getRoot());
+                inst.visit(*this);
+                any = true;
+
+                addTypes(compilation.virtualIfaceInstances);
+                addTypes(compilation.untakenVirtualIfaces);
+            }
+
+            if (auto it = unusedIfaceChildren.find(def); it != unusedIfaceChildren.end())
+                defs.append_range(it->second);
         }
         return any;
     }
@@ -993,6 +1044,9 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
     size_t numRevisited = 0;
     flat_hash_set<const InstanceBodySymbol*> activeInstanceBodies;
     flat_hash_set<const DefinitionSymbol*> usedIfacePorts;
+    flat_hash_set<const DefinitionSymbol*> visitedDefinitions;
+    flat_hash_map<const DefinitionSymbol*, std::vector<const DefinitionSymbol*>>
+        unusedIfaceChildren;
     SmallVector<const GenericClassDefSymbol*> genericClasses;
     SmallVector<const SubroutineSymbol*> dpiImports;
     SmallVector<const MethodPrototypeSymbol*> externIfaceProtos;
