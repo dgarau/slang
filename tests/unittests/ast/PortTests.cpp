@@ -2580,3 +2580,112 @@ module m7(.P(x), .Q(x)); input x; endmodule
     for (auto& diag : diags)
         CHECK(diag.code == diag::Redefinition);
 }
+
+// SVMake: each instance of an array takes its own part of a connection to `{p, r}`.
+TEST_CASE("Multi-ports in arrays of instances") {
+    auto tree = SyntaxTree::fromText(R"(
+module m({p, r});
+    input [1:0] p;
+    input r;
+endmodule
+
+module n({p, r});
+    inout [1:0] p;
+    inout r;
+endmodule
+
+module top;
+    wire [0:5] x;
+    wire [2:0] one, w[0:1];
+    wire [3:0] odd;
+    m up[0:1](x);
+    m down[1:0](x);
+    n io[0:1](x);
+    m cat[0:1]({x[3:5], x[0:2]});
+    m shared[0:1](one);
+    m unpacked[0:1](w);
+    m two[0:1][1:0]({x, 6'o52});
+    m other[0:1](odd);
+    m open[0:1]();
+    m single(x[1:3]);
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    CHECK(compilation.getAllDiagnostics().filter({diag::UnconnectedUnnamedPort}).empty());
+
+    auto& top = compilation.getRoot().lookupName<InstanceSymbol>("top");
+    auto conns = [&](std::string_view path) {
+        std::string result;
+        auto& inst = compilation.getRoot().lookupName<InstanceSymbol>(path);
+        EvalContext evalCtx(top);
+        // The ports of a multi-port are stored from right to left.
+        for (auto pc : std::views::reverse(inst.getPortConnections())) {
+            if (pc->getExpression()) {
+                REQUIRE(pc->multiPortConn);
+                CHECK(pc->multiPortConn->port.kind == SymbolKind::MultiPort);
+            }
+            auto expr = pc->getExpression();
+            if (expr && expr->kind == ExpressionKind::Assignment)
+                expr = &expr->as<AssignmentExpression>().left();
+            result += result.empty() ? "" : " ";
+            if (!expr)
+                result += "-";
+            else if (auto cv = expr->eval(evalCtx))
+                result += cv.toString();
+            else
+                result += ValuePath(*expr, evalCtx).toString(evalCtx);
+        }
+        return result;
+    };
+
+    CHECK(conns("top.up[0]") == "x[0:2][0:1] x[0:2][2]");
+    CHECK(conns("top.up[1]") == "x[3:5][3:4] x[3:5][5]");
+    CHECK(conns("top.down[1]") == "x[0:2][0:1] x[0:2][2]");
+    CHECK(conns("top.down[0]") == "x[3:5][3:4] x[3:5][5]");
+    CHECK(conns("top.io[0]") == "x[0:2][0:1] x[0:2][2]");
+    CHECK(conns("top.io[1]") == "x[3:5][3:4] x[3:5][5]");
+    CHECK(conns("top.cat[0]") == "x[3:5][3:4] x[3:5][5]");
+    CHECK(conns("top.cat[1]") == "x[0:2][0:1] x[0:2][2]");
+    CHECK(conns("top.shared[0]") == "one[2:1] one[0]");
+    CHECK(conns("top.shared[1]") == "one[2:1] one[0]");
+    CHECK(conns("top.unpacked[0]") == "w[0][2:1] w[0][0]");
+    CHECK(conns("top.unpacked[1]") == "w[1][2:1] w[1][0]");
+    CHECK(conns("top.two[0][1]") == "x[0:2][0:1] x[0:2][2]");
+    CHECK(conns("top.two[0][0]") == "x[3:5][3:4] x[3:5][5]");
+    CHECK(conns("top.two[1][1]") == "2'b10 1'b1");
+    CHECK(conns("top.two[1][0]") == "2'b1 1'b0");
+    CHECK(conns("top.other[0]") == "odd[2:1] odd[0]");
+    CHECK(conns("top.open[1]") == "- -");
+    CHECK(conns("top.single") == "x[1:3][1:2] x[1:3][3]");
+
+    auto whole = [&](std::string_view path) {
+        auto& inst = compilation.getRoot().lookupName<InstanceSymbol>(path);
+        return inst.getPortConnections()[0]->multiPortConn->getExpression()->type->getBitWidth();
+    };
+    CHECK(whole("top.up[0]") == 3);
+    CHECK(whole("top.other[0]") == 4);
+}
+
+TEST_CASE("Multi-ports in arrays of instances: an unpacked connection of another size") {
+    auto tree = SyntaxTree::fromText(R"(
+module m({p, r});
+    input [1:0] p;
+    input r;
+endmodule
+
+module top;
+    wire [2:0] w[0:2];
+    m u[0:1](w);
+endmodule
+)");
+
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    auto& diags = compilation.getAllDiagnostics();
+    REQUIRE(!diags.empty());
+    for (auto& d : diags)
+        CHECK(d.code == diag::PortConnArrayMismatch);
+}

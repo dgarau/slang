@@ -229,6 +229,11 @@ private:
 public:
     bool isImplicit = false;
     bool isWildcard = false;
+
+    /// SVMake: if this is the connection of one port of a multi-port, `module m({a, b})`, the
+    /// connection of the multi-port as a whole (in an array of instances: the part of it that
+    /// belongs to this instance). Null otherwise, and if nothing is connected.
+    const PortConnection* multiPortConn = nullptr;
 };
 
 } // namespace slang::ast

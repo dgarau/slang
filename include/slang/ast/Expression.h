@@ -244,6 +244,12 @@ public:
     static Expression& buildPackedSelectTree(const TypeProvider& typeProvider, Expression& expr,
                                              ConstantRange flatRange, const ASTContext& context);
 
+    /// Selects the part of a port connection that belongs to one instance of an array of
+    /// instances. Returns nullptr if the connection isn't something that can be sliced, and
+    /// a bad expression (with a diagnostic issued) if its size doesn't fit the array.
+    static Expression* tryConnectPortArray(const ASTContext& context, const Type& type,
+                                           Expression& expr, const InstanceSymbolBase& instance);
+
     /// Indicates whether the expression is invalid.
     bool bad() const;
 
@@ -417,9 +423,6 @@ protected:
     static Expression& bindAssignmentPattern(
         Compilation& compilation, const syntax::AssignmentPatternExpressionSyntax& syntax,
         const ASTContext& context, const Type* assignmentTarget);
-
-    static Expression* tryConnectPortArray(const ASTContext& context, const Type& type,
-                                           Expression& expr, const InstanceSymbolBase& instance);
 
     static Expression& badExpr(BumpAllocator& alloc, const Expression* expr);
 

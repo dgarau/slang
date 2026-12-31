@@ -1174,12 +1174,43 @@ public:
             return;
         }
 
+        // SVMake: in an array of instances each one takes its own part of the connection, as it
+        // does for any other port [23.3.3.5]. A connection of some other size is left as it is.
+        if (!instance.arrayPath.empty()) {
+            const auto portWidth = mp.getType().getBitWidth();
+            uint64_t count = 1;
+            for (auto& dim : instanceDims)
+                count *= dim.width();
+
+            const bool isArray = expr->type->getCanonicalType().kind ==
+                                 SymbolKind::FixedSizeUnpackedArrayType;
+            const auto connWidth = expr->type->getBitWidth();
+            if (isArray || (connWidth != portWidth && connWidth == count * portWidth)) {
+                if (auto part = Expression::tryConnectPortArray(
+                        context, mp.getType(), *const_cast<Expression*>(expr), instance)) {
+                    expr = part;
+                }
+
+                if (expr->bad()) {
+                    for (auto port : mp.ports)
+                        results.push_back(emptyConnection(*port));
+                    return;
+                }
+            }
+        }
+
+        auto whole = comp.emplace<PortConnection>(mp, *expr);
+        auto addPart = [&](PortConnection* part) {
+            part->multiPortConn = whole;
+            results.push_back(part);
+        };
+
         const auto exprWidth = expr->type->getBitWidth();
 
         bitwidth_t index = 0;
         for (auto port : std::views::reverse(mp.ports)) {
             if (index >= exprWidth) {
-                results.push_back(emptyConnection(*port));
+                addPart(emptyConnection(*port));
                 continue;
             }
 
@@ -1191,7 +1222,7 @@ public:
                                                         context);
             auto subExpr = &bindExplicitConnection(e, port->direction, port->getType(), context,
                                                    expr->sourceRange);
-            results.push_back(comp.emplace<PortConnection>(*port, *subExpr));
+            addPart(comp.emplace<PortConnection>(*port, *subExpr));
         }
     }
 
