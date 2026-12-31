@@ -342,6 +342,10 @@ public:
     /// True if the event trigger is a non-blocking operation, and false otherwise.
     bool isNonBlocking;
 
+    /// SVMake VAMS SYNC-2: in an analog block, the hidden A2D event variable whose process
+    /// triggers the event (ProceduralBlockSymbol::vamsTrigger); else null.
+    const VariableSymbol* a2dVariable = nullptr;
+
     EventTriggerStatement(const Expression& target, const TimingControl* timing, bool isNonBlocking,
                           SourceRange sourceRange) :
         Statement(StatementKind::EventTrigger, sourceRange), target(target), timing(timing),

@@ -377,6 +377,8 @@ void Scope::addMembers(const SyntaxNode& syntax) {
             }
             else if (subroutine) {
                 addMember(*subroutine);
+                if (!subroutine->isAnalog) // SVMake VAMS SYNC-2
+                    addVamsSubroutineVariables(*this, syntax.as<FunctionDeclarationSyntax>());
             }
             break;
         }

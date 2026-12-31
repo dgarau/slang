@@ -421,6 +421,8 @@ static TimingControl& cloneClockingEvent(Compilation& comp, const TimingControl&
         auto result = comp.emplace<SignalEventControl>(sec.edge, sec.expr, sec.iffCondition,
                                                        sec.sourceRange);
         result->analogEvent = sec.analogEvent; // SVMake VAMS P0.4 C6
+        result->assignedVariable = sec.assignedVariable;
+        result->d2aVariable = sec.d2aVariable;
         return *result;
     }
     else if (timing.kind == TimingControlKind::EventList) {
@@ -438,27 +440,8 @@ static TimingControl& cloneClockingEvent(Compilation& comp, const TimingControl&
     }
 }
 
-// SVMake VAMS P0.4 C6: the hidden A2D event variable made for this digital-context cross(),
-// above(), timer() or absdelta() call
-// (addVamsA2DVariables in BlockSymbols.cpp), in the scope holding the procedural block; null when
-// there is none (a cross() in a task or function body, for one), which keeps today's
-// AnalogEventControl binding.
-static const VariableSymbol* findVamsA2DVariable(const Scope& scope, const CallExpression& call) {
-    const Scope* current = &scope;
-    while (current && current->asSymbol().kind == SymbolKind::StatementBlock)
-        current = current->asSymbol().getParentScope();
-    if (!current)
-        return nullptr;
-
-    for (auto var : scope.getCompilation().getVamsA2DVariables(*current)) {
-        if (var->location == call.sourceRange.start())
-            return var;
-    }
-    return nullptr;
-}
-
 const VariableSymbol* SignalEventControl::getVamsA2DVariable() const {
-    if (!analogEvent)
+    if (!analogEvent && !assignedVariable)
         return nullptr;
     auto sym = expr.getSymbolReference();
     return sym ? &sym->as<VariableSymbol>() : nullptr;
@@ -495,7 +478,10 @@ TimingControl& SignalEventControl::fromExpr(Compilation& compilation, EdgeKind e
                 auto& analog = AnalogEventControl::fromCall(compilation, call, edge, iffCondition,
                                                             context, sourceRange);
                 if (!analog.bad() && !context.flags.has(ASTFlags::AnalogBlock)) {
-                    if (auto var = findVamsA2DVariable(*context.scope, call)) {
+                    // The hidden A2D event variable made for this call; none in a class or package.
+                    if (auto var = compilation.findVamsHiddenVariable(
+                            *context.scope, Compilation::VamsHidden::A2DEvent,
+                            call.sourceRange.start())) {
                         auto& ref = *compilation.emplace<NamedValueExpression>(*var,
                                                                                call.sourceRange);
                         auto result = compilation.emplace<SignalEventControl>(
@@ -579,6 +565,37 @@ TimingControl& SignalEventControl::fromExpr(Compilation& compilation, EdgeKind e
         return cloneClockingEvent(compilation, cee.timingControl);
     }
 
+    // SVMake VAMS SYNC-2: a digital event that an analog block waits for, and `@(x)` where an
+    // analog block assigns x in an event statement.
+    if (context.flags.has(ASTFlags::AnalogBlock)) {
+        bool local = false; // a name that the hidden process does not see
+        auto check = [&](const Expression& e) {
+            e.visit(makeVisitor([&](auto&, const ValueExpressionBase& value) {
+                auto scope = value.symbol.getParentScope();
+                local |= scope && scope->asSymbol().kind == SymbolKind::StatementBlock;
+            }));
+        };
+        check(expr);
+        if (iffCondition)
+            check(*iffCondition);
+        if (!local) {
+            result->d2aVariable = compilation.findVamsHiddenVariable(
+                *context.scope, Compilation::VamsHidden::D2AEvent, sourceRange.start());
+        }
+    }
+    else if (edge == EdgeKind::None && expr.kind == ExpressionKind::NamedValue && symRef &&
+             symRef->kind == SymbolKind::Variable) {
+        auto var = compilation.findVamsHiddenVariable(
+            *context.scope, Compilation::VamsHidden::A2DEvent, sourceRange.start());
+        if (var && isAssignedInAnalogEvent(symRef->as<VariableSymbol>())) {
+            auto& ref = *compilation.emplace<NamedValueExpression>(*var, expr.sourceRange);
+            auto event = compilation.emplace<SignalEventControl>(edge, ref, iffCondition,
+                                                                 sourceRange);
+            event->assignedVariable = &expr;
+            return *event;
+        }
+    }
+
     // Warn if the expression is constant, since it'll never change to trigger off.
     if (context.tryEval(expr))
         context.addDiag(diag::EventExpressionConstant, expr.sourceRange);
@@ -601,6 +618,10 @@ void SignalEventControl::serializeTo(ASTSerializer& serializer) const {
     // SVMake VAMS P0.4 C6: the cross() event of a digital-context A2D control.
     if (analogEvent)
         serializer.write("analogEvent", *analogEvent);
+    if (assignedVariable)
+        serializer.write("assignedVariable", *assignedVariable);
+    if (d2aVariable)
+        serializer.writeLink("d2aVariable", *d2aVariable);
 }
 
 static void collectEvents(const ASTContext& context, const SyntaxNode& expr,

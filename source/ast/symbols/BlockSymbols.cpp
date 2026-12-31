@@ -13,10 +13,13 @@
 #include "slang/ast/Expression.h"
 #include "slang/ast/Lookup.h"
 #include "slang/ast/Symbol.h"
+#include "slang/ast/TimingControl.h"
 #include "slang/ast/expressions/MiscExpressions.h"
+#include "slang/ast/expressions/OperatorExpressions.h"
 #include "slang/ast/statements/ConditionalStatements.h"
 #include "slang/ast/statements/LoopStatements.h"
 #include "slang/ast/statements/MiscStatements.h"
+#include "slang/ast/symbols/AnalogSymbols.h"
 #include "slang/ast/symbols/CompilationUnitSymbols.h"
 #include "slang/ast/symbols/MemberSymbols.h"
 #include "slang/ast/symbols/ParameterSymbols.h"
@@ -383,10 +386,15 @@ const Statement& ProceduralBlockSymbol::getBody() const {
         auto guard = ScopeGuard([this] { isConstructing = false; });
 
         auto scope = getParentScope();
-        SLANG_ASSERT(scope && stmtSyntax);
+        SLANG_ASSERT(scope && (stmtSyntax || vamsCounter));
 
         ASTContext context(*scope, LookupLocation::after(*this));
         context.setProceduralBlock(*this);
+
+        if (vamsCounter) {
+            stmt = &bindVamsBody(context);
+            return *stmt;
+        }
 
         if (procedureKind == ProceduralBlockKind::Final)
             context.flags |= ASTFlags::Final;
@@ -444,14 +452,21 @@ ProceduralBlockSymbol& ProceduralBlockSymbol::createProceduralBlock(
 // without one no hidden variable could be used. The gate is compilation-wide, not per scope: a
 // generate block gets its members before it is attached to its parent, so a parent walk from
 // here would read "not VAMS" inside every generate block.
-static void addVamsA2DVariables(Scope& scope, const StatementSyntax& stmtSyntax) {
-    auto& compilation = scope.getCompilation();
-    if (!compilation.hasVamsDefinitions())
-        return;
-    compilation.noteVamsA2DWalk();
+//
+// SVMake VAMS SYNC-2: the same walk serves the bodies of the tasks and functions of a module, and
+// makes two more kinds of variable: one for the value of each access function (`V(a)`; not in the
+// arguments of cross() and its like, which analog code evaluates), and one, among the A2D ones,
+// for each `@(x)` whose x an analog block of the module may assign in an event statement. Whether
+// it does is decided at binding (SignalEventControl::assignedVariable).
+static void addVamsHiddenVariables(Scope& scope, const SyntaxNode& syntax) {
     struct Visitor : public SyntaxVisitor<Visitor> {
         Scope& scope;
-        explicit Visitor(Scope& scope) : scope(scope) {}
+        Compilation& comp;
+        const flat_hash_set<std::string_view>* assigned = nullptr;
+        bool isVams;
+        bool inEvent = false;
+        explicit Visitor(Scope& scope) :
+            scope(scope), comp(scope.getCompilation()), isVams(isVamsScope(scope)) {}
 
         static bool isMonitoredEvent(TokenKind kind) {
             return kind == TokenKind::CrossKeyword || kind == TokenKind::AboveKeyword ||
@@ -459,22 +474,142 @@ static void addVamsA2DVariables(Scope& scope, const StatementSyntax& stmtSyntax)
         }
 
         void handle(const InvocationExpressionSyntax& inv) {
-            if (inv.left->kind == SyntaxKind::SystemName &&
-                isMonitoredEvent(inv.left->as<SystemNameSyntax>().systemIdentifier.kind)) {
-                auto& comp = scope.getCompilation();
-                auto n = comp.getVamsA2DVariables(scope).size();
-                auto str = std::string("__vams_a2d_") + std::to_string(n);
-                auto name = toStringView(
-                    comp.copyFrom(std::span<const char>(str.data(), str.size())));
-                auto var = comp.emplace<VariableSymbol>(name, inv.sourceRange().start(),
-                                                        VariableLifetime::Static);
-                var->flags |= VariableFlags::CompilerGenerated | VariableFlags::VamsA2D;
-                var->setType(
-                    comp.getType(64, IntegralFlags::Unsigned | IntegralFlags::TwoState));
-                scope.addMember(*var);
-                comp.addVamsA2DVariable(scope, *var);
+            using enum Compilation::VamsHidden;
+            auto start = inv.sourceRange().start();
+            const bool outer = inEvent;
+            if (inv.left->kind == SyntaxKind::SystemName) {
+                auto kind = inv.left->as<SystemNameSyntax>().systemIdentifier.kind;
+                if (isMonitoredEvent(kind)) {
+                    comp.makeVamsHiddenVariable(scope, A2DEvent, start);
+                    inEvent = true;
+                }
+                else if ((kind == TokenKind::PotentialKeyword || kind == TokenKind::FlowKeyword) &&
+                         !inEvent) {
+                    comp.makeVamsHiddenVariable(scope, Read, start);
+                }
+            }
+            else if (inv.left->kind == SyntaxKind::IdentifierName && isVams && !inEvent &&
+                     comp.isAccessNameSyntax(
+                         inv.left->as<IdentifierNameSyntax>().identifier.valueText())) {
+                comp.makeVamsHiddenVariable(scope, Read, start);
             }
             visitDefault(inv);
+            inEvent = outer;
+        }
+
+        void term(const SyntaxNode& control, const ExpressionSyntax& expr) {
+            if (expr.kind != SyntaxKind::IdentifierName || !isVams)
+                return;
+            auto name = expr.as<IdentifierNameSyntax>().identifier.valueText();
+            if (!assigned) {
+                auto module = control.parent;
+                while (module && !ModuleDeclarationSyntax::isKind(module->kind))
+                    module = module->parent;
+                if (!module)
+                    return;
+                assigned = &comp.getVamsEventAssignedNames(*module);
+            }
+            if (assigned->contains(name)) {
+                comp.makeVamsHiddenVariable(scope, Compilation::VamsHidden::A2DEvent,
+                                            control.sourceRange().start());
+            }
+        }
+
+        void handle(const EventControlSyntax& control) {
+            term(control, *control.eventName);
+            visitDefault(control);
+        }
+
+        void handle(const SignalEventExpressionSyntax& control) {
+            if (!control.edge)
+                term(control, *control.expr);
+            visitDefault(control);
+        }
+    };
+
+    auto& compilation = scope.getCompilation();
+    if (!compilation.hasVamsDefinitions())
+        return;
+    compilation.noteVamsA2DWalk();
+    Visitor visitor(scope);
+    syntax.visit(visitor);
+}
+
+void addVamsSubroutineVariables(Scope& scope, const FunctionDeclarationSyntax& syntax) {
+    auto kind = scope.asSymbol().kind;
+    if ((kind != SymbolKind::InstanceBody && kind != SymbolKind::GenerateBlock) ||
+        !scope.getCompilation().hasVamsDefinitions()) {
+        return;
+    }
+    for (auto item : syntax.items)
+        addVamsHiddenVariables(scope, *item);
+}
+
+// SVMake VAMS SYNC-2: an analog block waits for the events of digital code (VAMS-2023 7.3.4) and
+// triggers named events. The digital side decides what is an event, by a process of its own for
+// each digital term of an event control and for each trigger. None in a loop: a term there may
+// depend on the genvar.
+void addVamsAnalogEvents(Scope& scope, const StatementSyntax& stmtSyntax) {
+    struct Visitor : public SyntaxVisitor<Visitor> {
+        Scope& scope;
+        Compilation& comp;
+        explicit Visitor(Scope& scope) : scope(scope), comp(scope.getCompilation()) {}
+
+        void handle(const ForLoopStatementSyntax&) {}
+        void handle(const LoopStatementSyntax&) {}
+        void handle(const DoWhileStatementSyntax&) {}
+        void handle(const ForeachLoopStatementSyntax&) {}
+        void handle(const ForeverStatementSyntax&) {}
+
+        void add(const SyntaxNode& syntax, Compilation::VamsHidden kind) {
+            auto start = syntax.sourceRange().start();
+            auto process = comp.emplace<ProceduralBlockSymbol>(start, ProceduralBlockKind::Always,
+                                                               /* isFromAssertion */ false);
+            process->vamsCounter = &comp.makeVamsHiddenVariable(scope, kind, start);
+            process->vamsSyntax = &syntax;
+            process->vamsTrigger = kind == Compilation::VamsHidden::A2DEvent;
+            process->setSyntax(syntax);
+            scope.addMember(*process);
+        }
+
+        void term(const SyntaxNode& control, const ExpressionSyntax& expr) {
+            auto e = &expr;
+            if (e->kind == SyntaxKind::InvocationExpression)
+                e = e->as<InvocationExpressionSyntax>().left;
+            if (e->kind != SyntaxKind::SystemName)
+                add(control, Compilation::VamsHidden::D2AEvent);
+        }
+
+        // The terms, as collectEvents in TimingControl.cpp finds them.
+        void terms(const SyntaxNode& expr) {
+            switch (expr.kind) {
+                case SyntaxKind::ParenthesizedEventExpression:
+                    terms(*expr.as<ParenthesizedEventExpressionSyntax>().expr);
+                    break;
+                case SyntaxKind::BinaryEventExpression:
+                    terms(*expr.as<BinaryEventExpressionSyntax>().left);
+                    terms(*expr.as<BinaryEventExpressionSyntax>().right);
+                    break;
+                case SyntaxKind::SignalEventExpression:
+                    term(expr, *expr.as<SignalEventExpressionSyntax>().expr);
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        void handle(const TimingControlStatementSyntax& syntax) {
+            auto& control = *syntax.timingControl;
+            if (control.kind == SyntaxKind::EventControl)
+                term(control, *control.as<EventControlSyntax>().eventName);
+            else if (control.kind == SyntaxKind::EventControlWithExpression)
+                terms(*control.as<EventControlWithExpressionSyntax>().expr);
+            syntax.statement->visit(*this);
+        }
+
+        void handle(const EventTriggerStatementSyntax& syntax) {
+            if (syntax.kind == SyntaxKind::BlockingEventTriggerStatement)
+                add(syntax, Compilation::VamsHidden::A2DEvent);
         }
     };
 
@@ -482,12 +617,44 @@ static void addVamsA2DVariables(Scope& scope, const StatementSyntax& stmtSyntax)
     stmtSyntax.visit(visitor);
 }
 
+const Statement& ProceduralBlockSymbol::bindVamsBody(const ASTContext& context) const {
+    auto& comp = context.getCompilation();
+    auto range = vamsSyntax->sourceRange();
+    auto& counter = *comp.emplace<NamedValueExpression>(*vamsCounter, range);
+    const TimingControl* timing;
+    const Statement* body;
+    if (vamsTrigger) {
+        timing = comp.emplace<SignalEventControl>(EdgeKind::None, counter, nullptr, range);
+        Statement::StatementContext stmtCtx(context);
+        body = &EventTriggerStatement::fromSyntax(comp,
+                                                  vamsSyntax->as<EventTriggerStatementSyntax>(),
+                                                  context, stmtCtx);
+    }
+    else {
+        if (vamsSyntax->kind == SyntaxKind::EventControl) {
+            timing = &TimingControl::bind(vamsSyntax->as<TimingControlSyntax>(), context);
+        }
+        else {
+            ASTContext eventContext(context);
+            eventContext.flags |= ASTFlags::AssignmentDisallowed;
+            timing = &EventListControl::fromSyntax(comp, *vamsSyntax, eventContext);
+        }
+        auto& next = *comp.emplace<UnaryExpression>(UnaryOperator::Postincrement, *counter.type,
+                                                    counter, range, range);
+        body = comp.emplace<ExpressionStatement>(next, range);
+    }
+    auto result = comp.emplace<TimedStatement>(*timing, *body, range);
+    if (timing->bad() || body->bad())
+        return *comp.emplace<InvalidStatement>(result);
+    return *result;
+}
+
 ProceduralBlockSymbol& ProceduralBlockSymbol::fromSyntax(Scope& scope,
                                                          const ProceduralBlockSyntax& syntax) {
     auto& result = createProceduralBlock(scope, SemanticFacts::getProceduralBlockKind(syntax.kind),
                                          syntax.keyword.location(), /* isFromAssertion */ false,
                                          syntax, *syntax.statement);
-    addVamsA2DVariables(scope, *syntax.statement);
+    addVamsHiddenVariables(scope, *syntax.statement);
     return result;
 }
 

@@ -618,8 +618,13 @@ Statement& EventTriggerStatement::fromSyntax(Compilation& compilation,
             stmtCtx.observeTiming(*timing);
     }
 
-    return *compilation.emplace<EventTriggerStatement>(target, timing, isNonBlocking,
-                                                       syntax.sourceRange());
+    auto result = compilation.emplace<EventTriggerStatement>(target, timing, isNonBlocking,
+                                                             syntax.sourceRange());
+    if (context.flags.has(ASTFlags::AnalogBlock)) { // SVMake VAMS SYNC-2
+        result->a2dVariable = compilation.findVamsHiddenVariable(
+            *context.scope, Compilation::VamsHidden::A2DEvent, syntax.sourceRange().start());
+    }
+    return *result;
 }
 
 ER EventTriggerStatement::evalImpl(EvalContext& context) const {

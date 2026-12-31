@@ -27,6 +27,7 @@
 #include "slang/diagnostics/LookupDiags.h"
 #include "slang/diagnostics/VamsDiags.h"
 #include "slang/syntax/AllSyntax.h"
+#include "slang/syntax/SyntaxFacts.h"
 #include "slang/syntax/SyntaxVisitor.h"
 
 namespace slang::ast {
@@ -1224,7 +1225,97 @@ AnalogBlockSymbol& AnalogBlockSymbol::fromSyntax(Scope& scope, const AnalogBlock
     for (auto member : extraMembers)
         scope.addMembers(*member);
 
+    if (!result->isInitial)
+        addVamsAnalogEvents(scope, *syntax.statement); // SVMake VAMS SYNC-2
     return *result;
+}
+
+void forEachAnalogEventAssignment(const SyntaxNode& syntax, function_ref<void(Token)> found) {
+    struct Visitor : public SyntaxVisitor<Visitor> {
+        function_ref<void(Token)> found;
+        bool inAnalog = false, inEvent = false;
+        SmallVector<std::string_view> locals;
+        explicit Visitor(function_ref<void(Token)> found) : found(found) {}
+
+        void handle(const AnalogBlockSyntax& block) {
+            inAnalog = !block.initial;
+            visitDefault(block);
+            inAnalog = false;
+        }
+
+        void handle(const TimingControlStatementSyntax& timed) {
+            const bool outer = std::exchange(inEvent, inAnalog);
+            timed.statement->visit(*this);
+            inEvent = outer;
+        }
+
+        void handle(const BlockStatementSyntax& block) {
+            auto count = locals.size();
+            for (auto item : block.items) {
+                if (item->kind == SyntaxKind::DataDeclaration) {
+                    for (auto decl : item->as<DataDeclarationSyntax>().declarators)
+                        locals.push_back(decl->name.valueText());
+                }
+            }
+            visitDefault(block);
+            locals.resize(count);
+        }
+
+        void target(const ExpressionSyntax& expr) {
+            if (!inEvent)
+                return;
+            Token name;
+            if (expr.kind == SyntaxKind::IdentifierName)
+                name = expr.as<IdentifierNameSyntax>().identifier;
+            else if (expr.kind == SyntaxKind::IdentifierSelectName)
+                name = expr.as<IdentifierSelectNameSyntax>().identifier;
+            if (name && std::ranges::find(locals, name.valueText()) == locals.end())
+                found(name);
+        }
+
+        void handle(const BinaryExpressionSyntax& expr) {
+            if (SyntaxFacts::isAssignmentOperator(expr.kind))
+                target(*expr.left);
+            visitDefault(expr);
+        }
+    };
+
+    Visitor visitor(found);
+    syntax.visit(visitor);
+}
+
+static bool isAssignedInAnalogEvent(const Scope& scope, const VariableSymbol& variable) {
+    for (auto& member : scope.members()) {
+        if (member.kind == SymbolKind::AnalogBlock) {
+            auto syntax = member.getSyntax();
+            bool found = false;
+            forEachAnalogEventAssignment(*syntax, [&](Token name) {
+                found |= name.valueText() == variable.name;
+            });
+            if (found && Lookup::unqualified(scope, variable.name) == &variable)
+                return true;
+        }
+        else if (member.kind == SymbolKind::GenerateBlock) {
+            auto& block = member.as<GenerateBlockSymbol>();
+            if (!block.isUninstantiated && isAssignedInAnalogEvent(block, variable))
+                return true;
+        }
+        else if (member.kind == SymbolKind::GenerateBlockArray) {
+            for (auto entry : member.as<GenerateBlockArraySymbol>().entries) {
+                if (isAssignedInAnalogEvent(*entry, variable))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool isAssignedInAnalogEvent(const VariableSymbol& variable) {
+    auto scope = variable.getParentScope();
+    return scope &&
+           (scope->asSymbol().kind == SymbolKind::InstanceBody ||
+            scope->asSymbol().kind == SymbolKind::GenerateBlock) &&
+           isAssignedInAnalogEvent(*scope, variable);
 }
 
 const Statement& AnalogBlockSymbol::getBody() const {
@@ -1488,6 +1579,10 @@ Expression& BranchAccessExpression::fromSyntax(Compilation& comp, std::string_vi
                                                        name, range);
     result->port = port;
     result->owner = instance ? &instance->body : nullptr;
+    if (!context.flags.has(ASTFlags::AnalogBlock)) { // SVMake VAMS SYNC-2
+        result->digitalValue = comp.findVamsHiddenVariable(
+            *context.scope, Compilation::VamsHidden::Read, range.start());
+    }
     return *result;
 }
 

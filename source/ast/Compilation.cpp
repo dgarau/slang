@@ -14,6 +14,7 @@
 #include <mutex>
 
 #include "slang/ast/ScriptSession.h"
+#include "slang/ast/symbols/AnalogSymbols.h"
 #include "slang/ast/SystemSubroutine.h"
 #include "slang/ast/VirtualIfaceTracking.h"
 #include "slang/ast/types/AllTypes.h"
@@ -30,6 +31,7 @@
 #include "slang/syntax/SyntaxVisitor.h"
 #include "slang/text/CharInfo.h"
 #include "slang/text/SourceManager.h"
+#include "slang/util/String.h"
 #include "slang/util/TimeTrace.h"
 
 using namespace slang::parsing;
@@ -1968,8 +1970,77 @@ std::span<const VariableSymbol* const> Compilation::getVamsA2DVariables(const Sc
     return {};
 }
 
-void Compilation::addVamsA2DVariable(const Scope& scope, const VariableSymbol& var) {
-    vamsA2DVariables[&scope].push_back(&var);
+std::span<const VariableSymbol* const> Compilation::getVamsHiddenVariables(const Scope& scope,
+                                                                          VamsHidden kind) const {
+    if (kind == VamsHidden::A2DEvent)
+        return getVamsA2DVariables(scope);
+    auto& map = vamsHiddenVariables[kind == VamsHidden::Read ? 0 : 1];
+    if (auto it = map.find(&scope); it != map.end())
+        return it->second;
+    return {};
+}
+
+const VariableSymbol& Compilation::makeVamsHiddenVariable(Scope& scope, VamsHidden kind,
+                                                          SourceLocation location) {
+    auto& list = kind == VamsHidden::A2DEvent
+                     ? vamsA2DVariables[&scope]
+                     : vamsHiddenVariables[kind == VamsHidden::Read ? 0 : 1][&scope];
+    auto str = std::string(kind == VamsHidden::A2DEvent ? "__vams_a2d_"
+                           : kind == VamsHidden::Read   ? "__vams_rd_"
+                                                        : "__vams_d2a_") +
+               std::to_string(list.size());
+    auto name = toStringView(copyFrom(std::span<const char>(str.data(), str.size())));
+    auto var = emplace<VariableSymbol>(name, location, VariableLifetime::Static);
+    var->flags |= VariableFlags::CompilerGenerated | VariableFlags::VamsA2D;
+    if (kind == VamsHidden::Read)
+        var->setType(getRealType());
+    else
+        var->setType(getType(64, IntegralFlags::Unsigned | IntegralFlags::TwoState));
+    list.push_back(var);
+    scope.addMember(*var);
+    return *var;
+}
+
+const VariableSymbol* Compilation::findVamsHiddenVariable(const Scope& scope, VamsHidden kind,
+                                                          SourceLocation location) const {
+    const Scope* current = &scope;
+    while (current && (current->asSymbol().kind == SymbolKind::StatementBlock ||
+                       current->asSymbol().kind == SymbolKind::Subroutine)) {
+        current = current->asSymbol().getParentScope();
+    }
+    if (current) {
+        for (auto var : getVamsHiddenVariables(*current, kind)) {
+            if (var->location == location)
+                return var;
+        }
+    }
+    return nullptr;
+}
+
+bool Compilation::isAccessNameSyntax(std::string_view name) const {
+    for (auto nature : natureList) {
+        auto syntax = nature->getSyntax();
+        if (!syntax)
+            continue;
+        for (auto item : syntax->as<NatureDeclarationSyntax>().items) {
+            if (item->name.kind == TokenKind::AccessKeyword &&
+                item->value->kind == SyntaxKind::IdentifierName &&
+                item->value->as<IdentifierNameSyntax>().identifier.valueText() == name) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+const flat_hash_set<std::string_view>& Compilation::getVamsEventAssignedNames(
+    const SyntaxNode& syntax) {
+    auto& names = vamsEventAssignedNames[&syntax];
+    if (!names) {
+        names = std::make_unique<flat_hash_set<std::string_view>>();
+        forEachAnalogEventAssignment(syntax, [&](Token name) { names->emplace(name.valueText()); });
+    }
+    return *names;
 }
 
 bool Compilation::isAccessName(std::string_view name) const {

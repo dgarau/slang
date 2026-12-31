@@ -3482,3 +3482,263 @@ endmodule
                  "initial case (3) V(2): ; V(3): $display(\"hit\"); endcase endmodule\n")
               .empty());
 }
+
+TEST_CASE("VAMS SYNC-2: access functions in digital code have a variable for their value") {
+    auto tree = vamsTree(R"(
+`include "disciplines.vams"
+module s(a);
+    inout a;
+    electrical a, gnd;
+    ground gnd;
+    real y;
+    reg q;
+    function real twice(input real g);
+        twice = 2.0 * V(a);
+    endfunction
+    task show;
+        begin : b
+            $display("%g", V(a, gnd));
+        end
+    endtask
+    initial begin : named
+        integer k;
+        y = potential(a) + I(a);
+        for (k = 0; k < 2; k = k + 1) y = y + V(a);
+    end
+    always @(cross(V(a) - 0.5, 1)) q = V(a) > 0.1;
+    analog V(a, gnd) <+ V(a) / 2.0;
+endmodule
+module top;
+    electrical x, z;
+    s u1(x), u2(z);
+    genvar i;
+    for (i = 0; i < 2; i = i + 1) begin : g
+        electrical n;
+        initial #1 $display("%g", V(n));
+    end
+endmodule
+module plain;
+    function real V(input real g);
+        V = g;
+    endfunction
+    initial $display("%g", V(1.0));
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    using enum Compilation::VamsHidden;
+    size_t digital = 0, other = 0;
+    flat_hash_set<const VariableSymbol*> used;
+    compilation.getRoot().visit(makeVisitor([&](auto& v, const BranchAccessExpression& e) {
+        if (e.digitalValue) {
+            digital++;
+            used.insert(e.digitalValue);
+            CHECK(e.digitalValue->getType().isMatching(compilation.getRealType()));
+            CHECK(e.digitalValue->flags.has(VariableFlags::VamsA2D));
+            // The nets it names are not values that the digital code reads.
+            size_t names = 0;
+            e.visitExprs(makeVisitor([&](auto&, const NamedValueExpression&) { names++; }));
+            CHECK(names == 0);
+        }
+        else {
+            other++;
+        }
+        v.visitDefault(e);
+    }));
+    // 6 in each instance of s, and one in each generate block. The argument of cross() is not
+    // visited (it is analog code), nor has the analog block any.
+    CHECK(digital == 14);
+    CHECK(used.size() == 14);
+    CHECK(other == 2 * 2);
+
+    auto& u1 = compilation.getRoot().lookupName<InstanceSymbol>("top.u1").body;
+    auto vars = compilation.getVamsHiddenVariables(u1, Read);
+    REQUIRE(vars.size() == 6);
+    CHECK(vars[5]->getHierarchicalPath() == "top.u1.__vams_rd_5");
+    CHECK(compilation.getVamsA2DVariables(u1).size() == 1);
+    auto& plain = compilation.getRoot().lookupName<InstanceSymbol>("plain").body;
+    CHECK(compilation.getVamsHiddenVariables(plain, Read).size() == 1); // and nothing uses it
+}
+
+TEST_CASE("VAMS SYNC-2: analog events in tasks and functions are signal events") {
+    auto tree = vamsTree(R"(
+`include "disciplines.vams"
+module m;
+    electrical a;
+    task automatic w(input real th);
+        begin : b
+            @(cross(V(a) - 0.5, 1) or timer(1u));
+        end
+    endtask
+    initial begin w(1.0); w(2.0); end
+    analog V(a) <+ 1.0;
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& body = compilation.getRoot().lookupName<InstanceSymbol>("m").body;
+    CHECK(compilation.getVamsA2DVariables(body).size() == 2);
+    auto events = signalEvents(body);
+    REQUIRE(events.size() == 2);
+    for (size_t i = 0; i < 2; i++) {
+        REQUIRE(events[i]->analogEvent);
+        CHECK(events[i]->getVamsA2DVariable() == compilation.getVamsA2DVariables(body)[i]);
+    }
+}
+
+TEST_CASE("VAMS SYNC-2: @(x) on a variable that an analog event statement assigns") {
+    auto tree = vamsTree(R"(
+`include "disciplines.vams"
+module m;
+    electrical a;
+    real s, t, w;
+    integer n;
+    reg r;
+    analog begin
+        @(timer(1n, 1n)) begin : b
+            real w;
+            s = V(a);
+            n = n + 1;
+            w = 2.0;
+        end
+        t = V(a);
+    end
+    always @(s) r = 1;
+    always @s r = 1;
+    initial @(s or posedge r or n) r = 1;
+    always @(t) r = 1;       // ordinary code assigns it
+    always @(w) r = 1;       // another w
+    always @(posedge n[0]) r = 1;
+    always @(s + 1.0) r = 1;
+    initial begin : c
+        reg s;
+        @(s) r = 1;          // another s
+    end
+    genvar i;
+    for (i = 0; i < 2; i = i + 1) begin : g
+        real x;
+        analog @(timer(1n, 1n)) x = i;
+        always @(x) r = 1;
+        always @(n) r = 1;
+    end
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto& body = compilation.getRoot().lookupName<InstanceSymbol>("m").body;
+    std::string served;
+    for (auto ev : signalEvents(body)) {
+        if (!ev->assignedVariable) {
+            CHECK(!ev->getVamsA2DVariable());
+            served += '-';
+            continue;
+        }
+        REQUIRE(ev->getVamsA2DVariable());
+        CHECK(ev->edge == EdgeKind::None);
+        auto symbol = ev->assignedVariable->getSymbolReference();
+        REQUIRE(symbol);
+        served += symbol->name;
+    }
+    CHECK(served == "sss-n-----xnxn");
+}
+
+TEST_CASE("VAMS SYNC-2: digital events and named events in analog code") {
+    auto tree = vamsTree(R"(
+`include "disciplines.vams"
+module m;
+    electrical a;
+    reg r = 0, ck;
+    reg [3:0] v;
+    event e, ae;
+    integer n;
+    analog begin
+        @(posedge r) n = 1;
+        @(negedge ck or cross(V(a)) or v) n = 2;
+        @((r or e)) n = 3;
+        @e n = 4;
+        @(initial_step or timer(1n)) begin
+            n = 5;
+            -> ae;
+        end
+        begin : b
+            reg [3:0] v;
+            @(v[0]) n = 6;   // not the v of the module: no variable
+        end
+        V(a) <+ 1.0;
+    end
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    using enum Compilation::VamsHidden;
+    auto& body = compilation.getRoot().lookupName<InstanceSymbol>("m").body;
+    auto terms = compilation.getVamsHiddenVariables(body, D2AEvent);
+    REQUIRE(terms.size() == 7);
+    CHECK(terms[0]->name == "__vams_d2a_0");
+    REQUIRE(compilation.getVamsA2DVariables(body).size() == 1);
+
+    std::vector<const VariableSymbol*> found;
+    for (auto& member : body.membersOfType<AnalogBlockSymbol>()) {
+        member.getBody().visit(makeVisitor(
+            [&](auto&, const SignalEventControl& ev) { found.push_back(ev.d2aVariable); },
+            [&](auto&, const EventTriggerStatement& s) {
+                CHECK(s.a2dVariable == compilation.getVamsA2DVariables(body)[0]);
+            }));
+    }
+    REQUIRE(found.size() == 7);
+    for (size_t i = 0; i < 6; i++)
+        CHECK(found[i] == terms[i]);
+    CHECK(!found[6]);
+
+    // The processes: each counts one term with the term's own edge, or triggers.
+    std::string shapes;
+    for (auto& p : body.membersOfType<ProceduralBlockSymbol>()) {
+        REQUIRE(p.vamsCounter);
+        auto& timed = p.getBody().as<TimedStatement>();
+        auto& ev = timed.timing.as<SignalEventControl>();
+        CHECK(!ev.d2aVariable);
+        if (p.vamsTrigger) {
+            CHECK(ev.expr.getSymbolReference() == p.vamsCounter);
+            CHECK(timed.stmt.as<EventTriggerStatement>().target.getSymbolReference()->name == "ae");
+            shapes += '>';
+            continue;
+        }
+        shapes += ev.edge == EdgeKind::PosEdge ? 'p' : ev.edge == EdgeKind::NegEdge ? 'n' : '.';
+        auto& next = timed.stmt.as<ExpressionStatement>().expr.as<UnaryExpression>();
+        CHECK(next.op == UnaryOperator::Postincrement);
+        CHECK(next.operand().getSymbolReference() == p.vamsCounter);
+    }
+    CHECK(shapes == "pn....>.");
+}
+
+TEST_CASE("VAMS SYNC-2: errors in the digital events of analog code") {
+    auto tree = vamsTree(R"(
+`include "disciplines.vams"
+module m;
+    electrical a;
+    integer n, k;
+    genvar i;
+    reg [3:0] v;
+    analog begin
+        @(posedge nope) n = 1;
+        @(timer(1n)) -> n;
+        for (i = 0; i < 2; i = i + 1)
+            @(posedge v[i]) n = 1;    // no process: it could not see i
+        V(a) <+ 1.0;
+    end
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    auto& body = compilation.getRoot().lookupName<InstanceSymbol>("m").body;
+    CHECK(compilation.getVamsHiddenVariables(body, Compilation::VamsHidden::D2AEvent).size() == 1);
+    CHECK(codes(compilation) == std::vector<DiagCode>{diag::UndeclaredIdentifier, diag::NotAnEvent});
+}

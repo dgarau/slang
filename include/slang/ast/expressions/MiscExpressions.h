@@ -178,6 +178,11 @@ public:
     /// the module that contains the access (VAMS-2023 5.5.4, 5.5.5).
     const InstanceBodySymbol* owner = nullptr;
 
+    /// SVMake VAMS SYNC-2: in the digital code of a module, the hidden `real` variable that a
+    /// simulator can keep the value in (Compilation::VamsHidden::Read). Null in analog code and in
+    /// the arguments of a digital `@(cross(...))`.
+    const VariableSymbol* digitalValue = nullptr;
+
     BranchAccessExpression(const Type& type, Access access, const NatureSymbol& nature,
                            const DisciplineSymbol& discipline, const BranchSymbol* branch,
                            const AnalogTerminal& positive,
@@ -203,6 +208,10 @@ public:
 
     template<typename TVisitor>
     void visitExprs(TVisitor&& visitor) const {
+        // In digital code the terminals name a branch; the value that is read is digitalValue's,
+        // so nothing below may count as a read of the nets.
+        if (digitalValue)
+            return;
         if (positive.expr)
             positive.expr->visit(visitor);
         if (negative && negative->expr)

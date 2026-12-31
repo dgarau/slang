@@ -220,6 +220,16 @@ public:
     /// time_tol, expr_tol, enable). The default AST walk does not descend into it.
     const AnalogEventControl* analogEvent = nullptr;
 
+    /// SVMake VAMS SYNC-2: non-null when this control is `@(x)` in digital code and an analog block
+    /// assigns x in an event statement. Every such assignment is an event, one of an equal value
+    /// too (VAMS-2023 7.3.6.1). Then this is the expression x, and `expr` is a hidden A2D event
+    /// variable, as with @a analogEvent. The default AST walk does not descend into it.
+    const Expression* assignedVariable = nullptr;
+
+    /// SVMake VAMS SYNC-2: non-null when this control is a digital term in an analog block. It is
+    /// the hidden variable that counts the term's events (ProceduralBlockSymbol::vamsCounter).
+    const VariableSymbol* d2aVariable = nullptr;
+
     SignalEventControl(EdgeKind edge, const Expression& expr, const Expression* iffCondition,
                        SourceRange sourceRange) :
         TimingControl(TimingControlKind::SignalEvent, sourceRange), expr(expr),

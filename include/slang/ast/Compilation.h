@@ -682,8 +682,29 @@ public:
     /// `__vams_a2d_<n>`. Each variable's location is the location of its `cross` call.
     std::span<const VariableSymbol* const> getVamsA2DVariables(const Scope& scope) const;
 
-    /// SVMake VAMS P0.4 C6: records @a var as the next hidden A2D event variable of @a scope.
-    void addVamsA2DVariable(const Scope& scope, const VariableSymbol& var);
+    /// SVMake VAMS SYNC-2: the other variables made for Verilog-AMS code that are hidden from name
+    /// lookup, recorded like the A2D ones. Each one's location is that of the syntax it serves.
+    /// Read: the value of an access function in digital code (`real`, `__vams_rd_<n>`).
+    /// D2AEvent: the events of one digital term of an analog event control (`__vams_d2a_<n>`).
+    enum class VamsHidden { A2DEvent, Read, D2AEvent };
+    std::span<const VariableSymbol* const> getVamsHiddenVariables(const Scope& scope,
+                                                                  VamsHidden kind) const;
+
+    /// Makes the next hidden variable of @a kind in @a scope, for the syntax at @a location.
+    const VariableSymbol& makeVamsHiddenVariable(Scope& scope, VamsHidden kind,
+                                                 SourceLocation location);
+
+    /// Finds the hidden variable of @a kind made for the syntax at @a location in the instance body
+    /// or generate block that holds @a scope; null if there is none.
+    const VariableSymbol* findVamsHiddenVariable(const Scope& scope, VamsHidden kind,
+                                                 SourceLocation location) const;
+
+    /// The names that the analog blocks of the module @a syntax assign in event statements.
+    const flat_hash_set<std::string_view>& getVamsEventAssignedNames(
+        const syntax::SyntaxNode& syntax);
+
+    /// True if the syntax of some nature names @a name as its access function. Resolves nothing.
+    bool isAccessNameSyntax(std::string_view name) const;
 
     /// SVMake VAMS-OWED (C6F-L3): true once a Verilog-AMS definition (DefinitionSymbol::isVams)
     /// has been created. A `cross` call binds to the analog builtin only inside a VAMS scope
@@ -1470,6 +1491,13 @@ private:
 
     // SVMake VAMS P0.4 C6: hidden A2D event variables, per scope, in source order.
     flat_hash_map<const Scope*, std::vector<const VariableSymbol*>> vamsA2DVariables;
+
+    // SVMake VAMS SYNC-2: the hidden variables of the other kinds (VamsHidden, less A2DEvent).
+    flat_hash_map<const Scope*, std::vector<const VariableSymbol*>> vamsHiddenVariables[2];
+
+    // SVMake VAMS SYNC-2: getVamsEventAssignedNames, by module syntax.
+    flat_hash_map<const syntax::SyntaxNode*, std::unique_ptr<flat_hash_set<std::string_view>>>
+        vamsEventAssignedNames;
 
     // SVMake VAMS-OWED (C6F-L3): any VAMS definition created; A2D walks run.
     bool anyVamsDefinition = false;

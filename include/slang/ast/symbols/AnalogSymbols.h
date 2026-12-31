@@ -12,6 +12,7 @@
 #include "slang/ast/SemanticFacts.h"
 #include "slang/ast/Symbol.h"
 #include "slang/syntax/SyntaxFwd.h"
+#include "slang/util/Function.h"
 #include "slang/util/Hash.h"
 #include "slang/util/SmallVector.h"
 
@@ -32,6 +33,7 @@ class StatementBlockSymbol;
 class SubroutineSymbol;
 class DisciplineSymbol;
 class ValueSymbol;
+class VariableSymbol;
 
 /// True if @a scope belongs to a definition parsed as Verilog-AMS source text
 /// (DefinitionSymbol::isVams). Compilation-unit scopes are never VAMS scopes.
@@ -334,5 +336,21 @@ private:
     mutable const Statement* stmt = nullptr;
     mutable bool isConstructing = false;
 };
+
+/// SVMake VAMS SYNC-2: makes the hidden variables (Compilation::VamsHidden) of the body of a task
+/// or function declared in @a scope, if that is part of a module.
+void addVamsSubroutineVariables(Scope& scope, const syntax::FunctionDeclarationSyntax& syntax);
+
+/// SVMake VAMS SYNC-2: makes the counters and processes for the digital events that the analog
+/// block with the statement @a stmtSyntax waits for, and for the named events it triggers.
+void addVamsAnalogEvents(Scope& scope, const syntax::StatementSyntax& stmtSyntax);
+
+/// SVMake VAMS SYNC-2: calls @a visit with each name that an event statement of an analog block in
+/// @a syntax assigns (the name before any select); not with a name declared in a block around it.
+void forEachAnalogEventAssignment(const syntax::SyntaxNode& syntax,
+                                  function_ref<void(parsing::Token)> visit);
+
+/// SVMake VAMS SYNC-2: true if an analog block assigns @a variable in an event statement.
+bool isAssignedInAnalogEvent(const VariableSymbol& variable);
 
 } // namespace slang::ast

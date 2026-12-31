@@ -96,6 +96,14 @@ public:
     ProceduralBlockKind procedureKind;
     bool isFromAssertion;
 
+    /// SVMake VAMS SYNC-2: non-null in a process made for an analog block, which carries an event
+    /// between its digital side and the block. With @a vamsTrigger it is `always @(counter) -> e`
+    /// for the `-> e` of the block at @a vamsSyntax; else `always @(term) counter++` for the
+    /// digital term at @a vamsSyntax of one of the block's event controls.
+    const VariableSymbol* vamsCounter = nullptr;
+    const syntax::SyntaxNode* vamsSyntax = nullptr;
+    bool vamsTrigger = false;
+
     ProceduralBlockSymbol(SourceLocation loc, ProceduralBlockKind procedureKind,
                           bool isFromAssertion);
 
@@ -130,6 +138,8 @@ private:
     const syntax::StatementSyntax* stmtSyntax = nullptr;
     mutable const Statement* stmt = nullptr;
     mutable bool isConstructing = false;
+
+    const Statement& bindVamsBody(const ASTContext& context) const;
 
     static ProceduralBlockSymbol& createProceduralBlock(Scope& scope, ProceduralBlockKind kind,
                                                         SourceLocation location,
