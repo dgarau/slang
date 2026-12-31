@@ -400,12 +400,22 @@ void TypeParameterSymbol::setTypeSyntax(const syntax::SyntaxNode& syntax) {
 void TypeParameterSymbol::checkTypeRestriction() const {
     if (typeRestriction != ForwardTypeRestriction::None) {
         auto& type = targetType.getType();
+        if (!type.isError()) {
+            auto typeSyntax = targetType.getTypeSyntax();
+            SLANG_ASSERT(typeSyntax);
+            checkTypeRestriction(type, *typeSyntax);
+        }
+    }
+}
+
+void TypeParameterSymbol::checkTypeRestriction(const Type& type,
+                                               const SyntaxNode& typeSyntax) const {
+    if (typeRestriction != ForwardTypeRestriction::None) {
         if (!type.isError() && typeRestriction != SemanticFacts::getTypeRestriction(type)) {
             auto scope = getParentScope();
-            auto typeSyntax = targetType.getTypeSyntax();
-            SLANG_ASSERT(scope && typeSyntax);
+            SLANG_ASSERT(scope);
 
-            auto& diag = scope->addDiag(diag::TypeRestrictionMismatch, typeSyntax->sourceRange());
+            auto& diag = scope->addDiag(diag::TypeRestrictionMismatch, typeSyntax.sourceRange());
             diag << SemanticFacts::getTypeRestrictionText(typeRestriction);
             diag << type;
 
@@ -413,6 +423,22 @@ void TypeParameterSymbol::checkTypeRestriction() const {
                 diag.addNote(diag::NoteDeclarationHere, location);
         }
     }
+}
+
+void TypeParameterSymbol::checkUnusedDefault() const {
+    if (!isDefaultUnchecked || !defaultValSyntax)
+        return;
+
+    auto scope = getParentScope();
+    SLANG_ASSERT(scope);
+
+    // The parameter itself keeps its invalid type, so that nothing that depends on it is reported.
+    ASTContext context(*scope, LookupLocation::before(*this));
+    if (targetType.getFlags().has(DeclaredTypeFlags::TypeParamValue))
+        context.flags |= ASTFlags::TypeParameterValue;
+
+    auto& syntax = defaultValSyntax->as<DataTypeSyntax>();
+    checkTypeRestriction(scope->getCompilation().getType(syntax, context), syntax);
 }
 
 bool TypeParameterSymbol::isOverridden() const {

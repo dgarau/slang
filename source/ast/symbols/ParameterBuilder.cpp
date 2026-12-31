@@ -233,7 +233,13 @@ const ParameterSymbolBase& ParameterBuilder::createParam(
                 // ever specializes the class, then go on to make the parameter invalid.
                 if (!newInitializer && decl.hasSyntax && decl.typeDecl &&
                     decl.typeDecl->assignment && tt.getTypeSyntax()) {
-                    tt.forceResolveAt(ASTContext(newScope, LookupLocation::before(*param)));
+                    // The body of an instance has no parent yet, and both a lookup and a virtual
+                    // interface type need one, so its defaults are checked when it is visited
+                    // (SVMake K-6080, K-6087).
+                    if (newScope.asSymbol().kind == SymbolKind::InstanceBody)
+                        param->isDefaultUnchecked = true;
+                    else
+                        tt.forceResolveAt(ASTContext(newScope, LookupLocation::before(*param)));
                 }
                 tt.setType(comp.getErrorType());
             }

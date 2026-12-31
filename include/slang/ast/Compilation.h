@@ -884,6 +884,11 @@ public:
         }
     }
 
+    /// Whether the above has been noted for the given interface, by code of the same kind.
+    bool isEndlessVirtualIface(const DefinitionSymbol& definition, bool isReported) const {
+        return (isReported ? endlessVirtualIfaces : deadEndlessVirtualIfaces).contains(&definition);
+    }
+
     /// Whether a virtual interface type that is named from now on is one that only a class
     /// specialization or an attribute was the first to name (SVMake K-5203).
     bool areVirtualIfacesNamedLate() const { return virtualIfacesNamedLate; }

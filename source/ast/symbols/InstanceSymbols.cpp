@@ -470,6 +470,13 @@ const InstanceSymbol* InstanceSymbol::createVirtual(
         return nullptr;
     }
 
+    // Where each interface names two more, the way back from there would go down again for the
+    // second at every level (SVMake K-6088).
+    if (comp.isEndlessVirtualIface(definition, isErrorReported(*context.scope)) &&
+        isInVirtualIfaceBody(*context.scope)) {
+        return nullptr;
+    }
+
     ParameterBuilder paramBuilder(*context.scope, definition.name, definition.parameters);
     paramBuilder.setInstanceContext(context);
     if (paramAssignments)
