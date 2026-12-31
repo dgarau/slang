@@ -7,7 +7,9 @@
 //------------------------------------------------------------------------------
 #pragma once
 
+#include <map>
 #include <memory>
+#include <string>
 
 #include "slang/ast/ASTContext.h"
 #include "slang/ast/ASTDiagMap.h"
@@ -390,6 +392,19 @@ struct SLANG_EXPORT HierarchyOverrideNode {
     /// If the target is null, then the bind is actually targeting the
     /// scope represented by this override node.
     std::vector<std::pair<BindDirectiveInfo, const syntax::SyntaxNode*>> binds;
+
+    /// SVMake VAMS CONN-1: a discipline declared for a net from another module.
+    struct DisciplineOverride {
+        /// The declaration, which has the name of the discipline.
+        const syntax::HierarchicalDisciplineDeclarationSyntax* syntax = nullptr;
+
+        /// The hierarchical name in it.
+        const syntax::SyntaxNode* name = nullptr;
+    };
+
+    /// The disciplines declared from other modules for nets and regs of the scope
+    /// represented by this node (VAMS-2023 3.10), by the name of the net.
+    std::map<std::string, DisciplineOverride, std::less<>> disciplines;
 
     /// Finds the override node for the given instance body or generate block,
     /// or any scope nested within them, by walking down from the containing
@@ -814,6 +829,14 @@ public:
     /// Notes the presence of a bind directive. These can be later checked during
     /// scope elaboration to include the newly bound instances.
     void noteBindDirective(const syntax::BindDirectiveSyntax& syntax, const Scope& scope);
+
+    /// SVMake VAMS CONN-1: notes a discipline declaration with hierarchical names. They are
+    /// resolved before the design is elaborated and checked once it has been.
+    void noteHierarchicalDiscipline(const syntax::HierarchicalDisciplineDeclarationSyntax& syntax,
+                                    const Scope& scope);
+
+    /// Whether any net has its discipline from a declaration in another module.
+    bool hasDisciplineOverrides() const { return anyDisciplineOverrides; }
 
     /// Notes an instance that contains a bind directive targeting a global definition.
     /// These are later checked for correctness.
@@ -1354,6 +1377,10 @@ private:
     struct OverrideState;
     std::shared_ptr<const OverrideState> resolveDefParamsAndBinds();
     static void applyOverrides(const OverrideState& state, Compilation& c, bool isFinal);
+    void resolveHierarchicalDisciplines(OverrideState& state) const;
+    static const ValueSymbol* findDisciplineTarget(const syntax::NameSyntax& name,
+                                                   const Scope& scope);
+    void checkHierarchicalDisciplines();
     void cloneInto(Compilation& c, const OverrideState* overrides) const;
 
     // Finds how far the binds to enclosing modules that are known now reach, given what was found
@@ -1762,6 +1789,12 @@ private:
 
     // A list of bind directives we've encountered during elaboration.
     std::vector<std::pair<const syntax::BindDirectiveSyntax*, const Scope*>> bindDirectives;
+
+    // SVMake VAMS CONN-1: the discipline declarations with hierarchical names, the same way.
+    std::vector<
+        std::pair<const syntax::HierarchicalDisciplineDeclarationSyntax*, const Scope*>>
+        hierarchicalDisciplines;
+    bool anyDisciplineOverrides = false;
 
     // A list of extern interface method implementations for later elaboration.
     std::vector<const SubroutineSymbol*> externInterfaceMethods;

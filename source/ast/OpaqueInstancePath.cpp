@@ -32,6 +32,14 @@ OpaqueInstancePath::OpaqueInstancePath(const Symbol& symbol) {
     buildPath(*curr);
 }
 
+OpaqueInstancePath OpaqueInstancePath::toScope(const Symbol& symbol) {
+    SLANG_ASSERT(symbol.kind == SymbolKind::InstanceBody ||
+                 symbol.kind == SymbolKind::GenerateBlock);
+    OpaqueInstancePath result;
+    result.buildPath(symbol);
+    return result;
+}
+
 void OpaqueInstancePath::buildPath(const Symbol& symbol) {
     auto scope = symbol.getHierarchicalParent();
     const Symbol* current;

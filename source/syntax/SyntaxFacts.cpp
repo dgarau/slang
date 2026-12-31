@@ -1412,6 +1412,7 @@ bool SyntaxFacts::isAllowedInGenerate(SyntaxKind kind) {
         case SyntaxKind::PrimitiveInstantiation:
         // SVMake VAMS P0.1: Verilog-AMS module items.
         case SyntaxKind::GroundDeclaration:
+        case SyntaxKind::HierarchicalDisciplineDeclaration:
         case SyntaxKind::BranchDeclaration:
         case SyntaxKind::ParameterAliasDeclaration:
         case SyntaxKind::AnalogFunctionDeclaration:

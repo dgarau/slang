@@ -66,6 +66,11 @@ public:
         visitDefault(syntax);
     }
 
+    void handle(const HierarchicalDisciplineDeclarationSyntax& syntax) {
+        meta.hasHierarchicalDisciplines = true;
+        visitDefault(syntax);
+    }
+
     void handle(const DefParamSyntax& syntax) {
         meta.hasDefparams = true;
         visitDefault(syntax);

@@ -3821,3 +3821,142 @@ endmodule
     CHECK(compilation.getVamsHiddenVariables(body, Compilation::VamsHidden::D2AEvent).size() == 1);
     CHECK(codes(compilation) == std::vector<DiagCode>{diag::UndeclaredIdentifier, diag::NotAnEvent});
 }
+
+TEST_CASE("VAMS CONN-1: out-of-module discipline declarations (3.10)") {
+    const std::string pre = std::string(Annex) + R"(
+discipline highvolt; potential Voltage; flow Current; enddiscipline
+module leaf(p); inout p; endmodule
+module u1; leaf l(n); electrical m; reg q; real r; endmodule
+)";
+
+    // The discipline of the net at each path, or "-".
+    using Table = std::vector<std::pair<std::string, std::string>>;
+    auto check = [&](const std::string& text, const Table& table, const Codes& expected = {},
+                     const std::string& sv = {}) {
+        INFO(text);
+        Compilation c;
+        c.addSyntaxTree(vamsTree(pre + text));
+        if (!sv.empty())
+            c.addSyntaxTree(SyntaxTree::fromText(sv));
+
+        // Without two warnings that are off by default.
+        auto found = codes(c);
+        std::erase(found, diag::ImplicitNet);
+        std::erase(found, diag::UpwardHierarchicalName);
+        CHECK(found == expected);
+        for (auto& [path, name] : table) {
+            INFO(path);
+            auto symbol = c.getRoot().lookupName(path);
+            REQUIRE(symbol);
+            auto d = c.getDisciplineOf(symbol->as<ValueSymbol>());
+            CHECK((d ? d->name : "-") == name);
+        }
+    };
+
+    // An implicit net, a declared one and a reg. The declaration elsewhere wins over the local.
+    check("module top; u1 u(); electrical u.m; highvolt u.n; ddiscrete u.q; endmodule\n",
+          {{"top.u.n", "highvolt"}, {"top.u.m", "electrical"}, {"top.u.q", "ddiscrete"}});
+    check("module top; u1 u(); highvolt u.m; endmodule\n", {{"top.u.m", "highvolt"}});
+
+    // Only the instance that is named.
+    check("module top; u1 a(); u1 b(); u1 c[1:0](); highvolt a.m, c[1].m; endmodule\n",
+          {{"top.a.m", "highvolt"},
+           {"top.b.m", "electrical"},
+           {"top.c[0].m", "electrical"},
+           {"top.c[1].m", "highvolt"}});
+
+    // From each instance of the declaring module, at its own place.
+    check("module mid; u1 u(); highvolt u.m; endmodule\n"
+          "module top; mid x(); mid y(); u1 z(); endmodule\n",
+          {{"top.x.u.m", "highvolt"}, {"top.y.u.m", "highvolt"}, {"top.z.m", "electrical"}});
+
+    // Another top module, $root, the own module's name, and a top named from below.
+    check("module t1; u1 u(); endmodule\nmodule t2; highvolt t1.u.m; endmodule\n",
+          {{"t1.u.m", "highvolt"}});
+    check("module top; u1 u(); highvolt $root.top.u.m; endmodule\n", {{"top.u.m", "highvolt"}});
+    check("module top; wire w; u1 u(); electrical top.w, top.u.n; endmodule\n",
+          {{"top.w", "electrical"}, {"top.u.n", "electrical"}});
+    check("module probe; highvolt top.u.m; endmodule\nmodule top; u1 u(); probe p(); endmodule\n",
+          {{"top.u.m", "highvolt"}});
+
+    // Generate blocks, in the name and around the declaration.
+    check("module top; genvar i;\n"
+          "for (i = 0; i < 2; i = i + 1) begin : g wire w; u1 u(); end\n"
+          "if (1) begin : h wire w; electrical w2; highvolt g[1].w, h.w2, h.w; end\n"
+          "if (0) begin : k highvolt g[0].w; end\n"
+          "endmodule\n",
+          {{"top.g[0].w", "-"},
+           {"top.g[1].w", "highvolt"},
+           {"top.h.w", "highvolt"},
+           {"top.h.w2", "highvolt"}});
+
+    // Local and hierarchical names in one list, a port among them.
+    check("module top(p); inout p; u1 u(), v(); electrical p, u.n, w, v.n, z; endmodule\n",
+          {{"top.p", "electrical"},
+           {"top.u.n", "electrical"},
+           {"top.w", "electrical"},
+           {"top.v.n", "electrical"},
+           {"top.z", "electrical"}});
+
+    // A body that has nothing else to elaborate, by its port.
+    check("module e(input wire a); endmodule\n"
+          "module top; wire x; e u(x); electrical u.a; endmodule\n",
+          {{"top.u.a", "electrical"}, {"top.x", "-"}});
+
+    // The hierarchy is the one that defparams and binds leave.
+    check("module v; parameter n = 0; if (n) begin : g wire w; end else begin : k wire w; end\n"
+          "endmodule\n"
+          "module top; v a(); v b(); defparam a.n = 1; electrical a.g.w, b.k.w; endmodule\n",
+          {{"top.a.g.w", "electrical"}, {"top.b.k.w", "electrical"}});
+    check("module top; u1 u(); endmodule\n"
+          "module u1b; electrical m; endmodule\nmodule t2; highvolt top.u.x.m; endmodule\n",
+          {{"top.u.x.m", "highvolt"}}, {}, "bind u1 u1b x();\n");
+
+    // Analog code sees the discipline, and `ground` accepts it.
+    check("module a; wire n; ground n; analog I(n) <+ V(n); endmodule\n"
+          "module top; a x(); electrical x.n; endmodule\n",
+          {{"top.x.n", "electrical"}});
+    check("module a; wire n; analog I(n) <+ V(n); endmodule\nmodule top; a x(); a y();\n"
+          "electrical x.n; endmodule\n",
+          {}, {diag::BranchTerminalNoDiscipline, diag::BranchTerminalNoDiscipline});
+    check("module a; wire n; analog I(n) <+ V(n); endmodule\nmodule top; a x(); a y();\n"
+          "electrical x.n, y.n; endmodule\n",
+          {{"top.x.n", "electrical"}, {"top.y.n", "electrical"}});
+
+    // The same discipline twice is fine; two different ones are not, though compatible.
+    check("module p1; electrical top.u.n; endmodule\nmodule p2; electrical top.u.n; endmodule\n"
+          "module top; u1 u(); p1 a(); p2 b(); endmodule\n",
+          {{"top.u.n", "electrical"}});
+    check("module p1; electrical top.u.n; endmodule\nmodule p2; highvolt top.u.n; endmodule\n"
+          "module top; u1 u(); p1 a(); p2 b(); endmodule\n",
+          {}, {diag::DisciplineConflict});
+
+    check("module top; u1 u(); electrical u.nosuch; endmodule\n", {},
+          {diag::CouldNotResolveHierarchicalPath});
+    check("module top; u1 u(); electrical nosuch.n; endmodule\n", {}, {diag::UndeclaredIdentifier});
+    check("module top; u1 u(); nosuch u.n; endmodule\n", {}, {diag::UnknownDiscipline});
+    check("module top; u1 u(); electrical u.l; endmodule\n", {}, {diag::DisciplineTargetKind});
+    check("module top; u1 u(); electrical u.q; endmodule\n", {}, {diag::DisciplineOnVariable});
+    check("module top; u1 u(); ddiscrete u.r; endmodule\n", {}, {diag::DisciplineNotReg});
+    check("module top; u1 u(); electrical u.n[0]; endmodule\n", {},
+          {diag::UnexpectedSelection});
+    check("module top; u1 u(); electrical [1:0] u.n; endmodule\n", {}, {diag::VamsNotSupported});
+    check("module g; electrical n; ground n; endmodule\n"
+          "module top; g u(); ddiscrete u.n; endmodule\n",
+          {}, {diag::GroundNotContinuous});
+    check("module low; highvolt b.m; endmodule\n"
+          "module top; low a(); u1 b(); endmodule\n",
+          {}, {diag::VamsNotSupported});
+    check("module low; highvolt mid.w; endmodule\nmodule mid; wire w; low a(); endmodule\n"
+          "module top; mid b(); endmodule\n",
+          {}, {diag::VamsNotSupported});
+
+    // A hierarchy without an end is reported and not followed here.
+    check("module r; r x(); electrical top.q; endmodule\nmodule top; wire q; r a(); endmodule\n",
+          {}, {diag::MaxInstanceDepthExceeded});
+
+    // The whole way, with the serializer and the analysis.
+    CHECK(front2("module a; wire n; analog I(n) <+ V(n); endmodule\n"
+                 "module top; a x(); electrical x.n, y; endmodule\n")
+              .empty());
+}

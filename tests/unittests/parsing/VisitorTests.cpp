@@ -1406,6 +1406,7 @@ static constexpr auto IgnoredSyntaxKinds = {
     SyntaxKind::DisciplineDomainBinding,
     SyntaxKind::DisciplineAttributeOverride,
     SyntaxKind::GroundDeclaration,
+    SyntaxKind::HierarchicalDisciplineDeclaration,
     SyntaxKind::BranchDeclaration,
     SyntaxKind::AnalogBlock,
     SyntaxKind::ParameterAliasDeclaration,

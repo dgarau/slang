@@ -31,6 +31,7 @@ class CompilationUnitSymbol;
 class DisciplineSymbol;
 class NetSymbol;
 class InstanceBodySymbol;
+struct HierarchyOverrideNode;
 class NetType;
 class WildcardImportSymbol;
 
@@ -274,6 +275,10 @@ protected:
             elaborate();
     }
 
+    /// SVMake VAMS CONN-1: the node with the disciplines that declarations in other modules give
+    /// to nets of this scope (VAMS-2023 3.10). Null if there are none.
+    const HierarchyOverrideNode* getDisciplineOverrides() const;
+
     /// Flag the need for this scope to be elaborated before members are accessed.
     void setNeedElaboration() { needsElaboration = true; }
 
@@ -281,6 +286,14 @@ protected:
     void addWildcardImport(const WildcardImportSymbol& item);
 
     void insertMember(const Symbol* member, const Symbol* at, bool incrementIndex) const;
+
+public:
+    /// SVMake VAMS CONN-1: makes sure that this scope is elaborated if declarations in other
+    /// modules give disciplines to its nets, even if it has no deferred members.
+    void noteDisciplineOverrides() {
+        if (getDisciplineOverrides())
+            setNeedElaboration();
+    }
 
 private:
     friend class Compilation;
@@ -310,6 +323,18 @@ private:
     bool isTypedPort(std::string_view name, PortDisciplines& ports) const;
     void handleGroundDeclaration(const syntax::GroundDeclarationSyntax& syntax,
                                  const Symbol*& insertionPoint) const;
+
+    // SVMake VAMS CONN-1: discipline declarations with hierarchical names (VAMS-2023 3.10).
+    void handleHierarchicalDiscipline(
+        const syntax::HierarchicalDisciplineDeclarationSyntax& syntax,
+        const Symbol*& insertionPoint, PortDisciplines& portDisciplines) const;
+    void declareDisciplineNets(
+        const DisciplineSymbol& discipline,
+        std::span<const syntax::DeclaratorSyntax* const> declarators,
+        const syntax::ImplicitTypeSyntax& type,
+        std::span<const syntax::AttributeInstanceSyntax* const> attributes,
+        const Symbol*& insertionPoint, PortDisciplines& portDisciplines) const;
+    void applyDisciplineOverrides() const;
     void handleExportedMethods() const;
     void checkImportConflict(const Symbol& member, const Symbol& existing) const;
     void addWildcardImport(const syntax::PackageImportItemSyntax& item,

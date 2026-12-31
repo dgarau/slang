@@ -532,7 +532,7 @@ const RootSymbol& Compilation::getRoot(bool skipDefParamsAndBinds) {
     if (!skipDefParamsAndBinds) {
         for (auto& tree : syntaxTrees) {
             auto& meta = tree->getMetadata();
-            if (meta.hasDefparams || meta.hasBindDirectives) {
+            if (meta.hasDefparams || meta.hasBindDirectives || meta.hasHierarchicalDisciplines) {
                 overrides = resolveDefParamsAndBinds();
                 break;
             }
@@ -2270,6 +2270,127 @@ void Compilation::noteBindDirective(const BindDirectiveSyntax& syntax, const Sco
     }
 }
 
+void Compilation::noteHierarchicalDiscipline(
+    const HierarchicalDisciplineDeclarationSyntax& syntax, const Scope& scope) {
+    SLANG_ASSERT(!isFrozen());
+
+    // The names can be relative to the instance, so each one counts.
+    if (!scope.isUninstantiated()) {
+        hierarchicalDisciplines.emplace_back(&syntax, &scope);
+        noteCannotCache(scope);
+    }
+}
+
+const ValueSymbol* Compilation::findDisciplineTarget(const NameSyntax& name, const Scope& scope) {
+    ASTContext context(scope, LookupLocation::max);
+    LookupResult result;
+    Lookup::name(name, context, LookupFlags::ForceHierarchical | LookupFlags::NoSelectors, result);
+
+    auto symbol = result.found;
+    if (!symbol) {
+        result.reportDiags(context);
+        return nullptr;
+    }
+
+    if (result.upwardCount > 0) {
+        // Outwards only the name of a top level instance is known (3.10 has no other example).
+        auto top = symbol;
+        while (auto parent = top->getHierarchicalParent()) {
+            if (parent->asSymbol().kind == SymbolKind::Root)
+                break;
+            top = &parent->asSymbol();
+        }
+        if (top->kind == SymbolKind::InstanceBody)
+            top = top->as<InstanceBodySymbol>().parentInstance;
+
+        auto first = name.getFirstToken().valueText();
+        const Symbol* named = nullptr;
+        if (!result.path.empty())
+            named = result.path[0].symbol;
+        if (top->kind != SymbolKind::Instance || top->name != first ||
+            (named && named->kind == SymbolKind::Instance && named != top)) {
+            scope.addDiag(diag::VamsNotSupported, name.sourceRange())
+                << "upward name in an out-of-module discipline declaration"sv;
+            return nullptr;
+        }
+    }
+    result.reportDiags(context);
+    if (result.hasError())
+        return nullptr;
+
+    // Nets of instances and generate blocks have disciplines, the variables of blocks do not.
+    auto parent = symbol->getParentScope();
+    if ((symbol->kind != SymbolKind::Net && symbol->kind != SymbolKind::Variable) || !parent ||
+        (parent->asSymbol().kind != SymbolKind::InstanceBody &&
+         parent->asSymbol().kind != SymbolKind::GenerateBlock)) {
+        auto& diag = scope.addDiag(diag::DisciplineTargetKind, name.sourceRange());
+        diag << symbol->name;
+        diag.addNote(diag::NoteDeclarationHere, symbol->location);
+        return nullptr;
+    }
+    return &symbol->as<ValueSymbol>();
+}
+
+void Compilation::checkHierarchicalDisciplines() {
+    // The names were resolved before full elaboration, without any diagnostics.
+    struct Declared {
+        const DisciplineSymbol* discipline;
+        SourceRange range;
+    };
+    flat_hash_map<const ValueSymbol*, Declared> seen;
+
+    // A lookup can elaborate more scopes, so don't hold on to an iterator.
+    for (size_t i = 0; i < hierarchicalDisciplines.size(); i++) {
+        auto [syntax, scope] = hierarchicalDisciplines[i];
+        auto discipline = getDiscipline(syntax->discipline.valueText());
+        if (!discipline || !syntax->dimensions.empty())
+            continue; // reported by the scope
+
+        for (auto item : syntax->names) {
+            auto name = item->as_if<NameSyntax>();
+            if (!name)
+                continue;
+
+            auto target = findDisciplineTarget(*name, *scope);
+            if (!target)
+                continue;
+
+            // 3.10: two different disciplines at the same level of precedence are not legal,
+            // even compatible ones.
+            auto [it, inserted] = seen.emplace(target, Declared{discipline, name->sourceRange()});
+            if (!inserted) {
+                if (it->second.discipline != discipline) {
+                    auto& diag = scope->addDiag(diag::DisciplineConflict, name->sourceRange());
+                    diag << target->name << it->second.discipline->name << discipline->name;
+                    diag.addNote(diag::NoteDeclarationHere, it->second.range);
+                }
+                continue;
+            }
+
+            if (getDisciplineOf(*target) != discipline) {
+                // The other declaration of a conflict can be the one that was applied; both are
+                // seen here then. Anything else would be lost without a word.
+                bool isOther = false;
+                if (auto node = target->getParentScope()->getDisciplineOverrides()) {
+                    auto other = node->disciplines.find(target->name);
+                    isOther = other != node->disciplines.end() &&
+                              other->second.syntax->discipline.valueText() != discipline->name;
+                }
+                if (!isOther) {
+                    scope->addDiag(diag::VamsNotSupported, name->sourceRange())
+                        << "out-of-module discipline of a net that is not known before "
+                           "elaboration"sv;
+                }
+            }
+
+            if (target->kind == SymbolKind::Net && target->as<NetSymbol>().isGround &&
+                !discipline->isContinuous()) {
+                scope->addDiag(diag::GroundNotContinuous, name->sourceRange()) << target->name;
+            }
+        }
+    }
+}
+
 void Compilation::noteInstanceWithDefBind(const Symbol& instance) {
     SLANG_ASSERT(!isFrozen());
 
@@ -3129,6 +3250,8 @@ void Compilation::elaborate() {
             scope->handleNameConflict(*symbol);
         }
     }
+
+    checkHierarchicalDisciplines();
 
     // SVMake VAMS FRONT-2: a check can elaborate more scopes, so don't hold on to an iterator.
     for (size_t i = 0; i < disciplineUses.size(); i++) {

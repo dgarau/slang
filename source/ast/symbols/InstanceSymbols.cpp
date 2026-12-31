@@ -1506,6 +1506,10 @@ InstanceBodySymbol& InstanceBodySymbol::fromDefinition(Compilation& comp,
 
     // Make note of any bind directives targeting this instance.
     if (overrideNode) {
+        // SVMake VAMS CONN-1: the disciplines are applied by the elaboration of the body.
+        if (!overrideNode->disciplines.empty())
+            result->setNeedElaboration();
+
         for (auto& [bindInfo, targetDefSyntax] : overrideNode->binds) {
             if (targetDefSyntax) {
                 auto def = comp.getDefinition(*result,

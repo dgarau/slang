@@ -82,6 +82,10 @@ struct SLANG_EXPORT ParserMetadata {
     /// Indicates whether the parse tree has any bind directives.
     bool hasBindDirectives = false;
 
+    /// SVMake VAMS CONN-1: indicates whether the parse tree has any discipline declaration with
+    /// a hierarchical name (VAMS-2023 3.10).
+    bool hasHierarchicalDisciplines = false;
+
     /// Constructs a new set of parser metadata by walking the provided syntax tree.
     static ParserMetadata fromSyntax(const syntax::SyntaxNode& root);
 

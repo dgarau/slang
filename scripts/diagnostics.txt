@@ -1450,6 +1450,7 @@ error DisciplineConflict "'{}' already has the discipline '{}' and cannot also h
 error DisciplineRangeMismatch "the discipline declaration of '{}' must have the same range as its other declaration"
 error DisciplineOnVariable "variable '{}' cannot have the continuous discipline '{}'"
 error DisciplineNotReg "'{}' of type '{}' cannot have a discipline"
+error DisciplineTargetKind "'{}' is not a net or a reg and cannot have a discipline"
 error DisciplineDuplicateBinding "discipline '{}' binds its {} more than once"
 error GroundNotContinuous "ground net '{}' must have a continuous discipline"
 error BranchTerminalNotNet "a branch terminal must be a net"

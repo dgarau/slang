@@ -33,6 +33,9 @@ public:
     /// nearest parent instance.
     explicit OpaqueInstancePath(const Symbol& symbol);
 
+    /// @brief Constructs a path to the given instance body or generate block itself.
+    static OpaqueInstancePath toScope(const Symbol& symbol);
+
     /// @returns true if the path is empty
     [[nodiscard]] bool empty() const { return entries.empty(); }
 

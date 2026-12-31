@@ -551,7 +551,15 @@ struct Compilation::OverrideState {
     };
 
     SmallVector<OverrideEntry, 4> overrides;
+    // SVMake VAMS CONN-1: a net whose discipline is declared in another module.
+    struct DisciplineEntry {
+        OpaqueInstancePath path; // of the instance or the generate block that has the net
+        std::string net;
+        HierarchyOverrideNode::DisciplineOverride value;
+    };
+
     SmallVector<BindEntry> binds;
+    std::vector<DisciplineEntry> disciplines;
     decltype(Compilation::enclosingBinds) enclosingBinds;
     Diagnostics diags;
     bool isComplete = false; // otherwise there was an error, and nothing is applied
@@ -637,6 +645,83 @@ void Compilation::applyOverrides(const OverrideState& state, Compilation& c, boo
         else {
             auto node = getNodeFor(entry.path, c);
             node->binds.push_back({entry.info, nullptr});
+        }
+    }
+
+    // Different disciplines for one net are reported when the design has been elaborated.
+    for (auto& entry : state.disciplines) {
+        getNodeFor(entry.path, c)->disciplines.emplace(entry.net, entry.value);
+        c.anyDisciplineOverrides = true;
+    }
+}
+
+// Elaborates every scope that can have a discipline declaration. A hierarchy without an end is
+// left to the elaboration of the design, which reports it.
+static bool elaborateAllScopes(const Scope& scope, uint32_t depth, uint32_t maxDepth) {
+    for (auto& member : scope.members()) {
+        const Scope* next = nullptr;
+        bool isInstance = false;
+        switch (member.kind) {
+            case SymbolKind::Instance: {
+                auto& body = member.as<InstanceSymbol>().body;
+                if (!body.flags.has(InstanceFlags::Uninstantiated)) {
+                    next = &body;
+                    isInstance = true;
+                }
+                break;
+            }
+            case SymbolKind::InstanceArray:
+                next = &member.as<InstanceArraySymbol>();
+                break;
+            case SymbolKind::GenerateBlockArray:
+                next = &member.as<GenerateBlockArraySymbol>();
+                break;
+            case SymbolKind::GenerateBlock:
+                if (!member.as<GenerateBlockSymbol>().isUninstantiated)
+                    next = &member.as<GenerateBlockSymbol>();
+                break;
+            default:
+                break;
+        }
+
+        if (isInstance && depth >= maxDepth)
+            return false;
+        if (next && !elaborateAllScopes(*next, depth + isInstance, maxDepth))
+            return false;
+    }
+    return true;
+}
+
+void Compilation::resolveHierarchicalDisciplines(OverrideState& state) const {
+    // SVMake VAMS CONN-1: disciplines change no parameter and no instance, so one clone with the
+    // settled defparams and binds is enough to find every declaration and what it names.
+    if (std::ranges::none_of(syntaxTrees, [](auto& tree) {
+            return tree->getMetadata().hasHierarchicalDisciplines;
+        })) {
+        return;
+    }
+
+    Compilation c({}, defaultLibPtr);
+    cloneInto(c, &state);
+    if (!elaborateAllScopes(c.getRoot(/* skipDefParamsAndBinds */ true), 0,
+                            options.maxInstanceDepth)) {
+        return;
+    }
+
+    for (size_t i = 0; i < c.hierarchicalDisciplines.size(); i++) {
+        auto [syntax, scope] = c.hierarchicalDisciplines[i];
+        if (!c.getDiscipline(syntax->discipline.valueText()) || !syntax->dimensions.empty())
+            continue;
+
+        for (auto item : syntax->names) {
+            auto name = item->as_if<NameSyntax>();
+            auto target = name ? findDisciplineTarget(*name, *scope) : nullptr;
+            if (target) {
+                state.disciplines.push_back(
+                    {OpaqueInstancePath::toScope(target->getParentScope()->asSymbol()),
+                     std::string(target->name),
+                     {syntax, name}});
+            }
         }
     }
 }
@@ -1129,6 +1214,7 @@ std::shared_ptr<const Compilation::OverrideState> Compilation::resolveDefParamsA
             break;
     }
 
+    resolveHierarchicalDisciplines(*state);
     state->isComplete = true;
     return state;
 }

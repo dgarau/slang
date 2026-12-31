@@ -12,6 +12,8 @@
 #include "slang/parsing/LexerFacts.h"
 #include "slang/parsing/Parser.h"
 #include "slang/parsing/Preprocessor.h"
+#include "slang/syntax/AllSyntax.h"
+#include "slang/syntax/SyntaxPrinter.h"
 #include "slang/syntax/SyntaxTree.h"
 #include "slang/text/SourceManager.h"
 
@@ -495,4 +497,57 @@ endprimitive
         if (!errors.empty())
             FAIL_CHECK(report(errors));
     }
+}
+
+TEST_CASE("VAMS CONN-1: discipline declarations with hierarchical names") {
+    const std::string prefix = "`begin_keywords \"VAMS-2023\"\n";
+    auto parse = [](const std::string& text) { return SyntaxTree::fromText(closed(text)); };
+    auto member = [](const SyntaxTree& tree) -> const MemberSyntax& {
+        return *tree.root().as<ModuleDeclarationSyntax>().members[0];
+    };
+
+    struct Case {
+        const char* text;
+        std::vector<SyntaxKind> names;
+    };
+    for (auto& [text, names] : std::vector<Case>{
+             {"electrical top.u.n;", {SyntaxKind::ScopedName}},
+             {"electrical a, u[1].n, b;",
+              {SyntaxKind::Declarator, SyntaxKind::ScopedName, SyntaxKind::Declarator}},
+             {"electrical $root.top.n, c;", {SyntaxKind::ScopedName, SyntaxKind::Declarator}},
+             {"electrical [1:0] a.b;", {SyntaxKind::ScopedName}}}) {
+        INFO(text);
+        const auto source = prefix + "module m; " + text + " endmodule\n";
+        auto tree = parse(source);
+        CHECK(tree->diagnostics().empty());
+        CHECK(tree->getMetadata().hasHierarchicalDisciplines);
+        CHECK(ParserMetadata::fromSyntax(tree->root()).hasHierarchicalDisciplines);
+        CHECK(SyntaxPrinter::printFile(*tree) == closed(source));
+
+        auto& m = member(*tree);
+        REQUIRE(m.kind == SyntaxKind::HierarchicalDisciplineDeclaration);
+        auto& decl = m.as<HierarchicalDisciplineDeclarationSyntax>();
+        std::vector<SyntaxKind> found;
+        for (auto item : decl.names)
+            found.push_back(item->kind);
+        CHECK(found == names);
+    }
+
+    // Lists without such a name are what they were.
+    for (auto text : {"electrical a, b;", "electrical [1:0] a;", "electrical a = u.n;"}) {
+        INFO(text);
+        auto tree = parse(prefix + "module m; " + text + " endmodule\n");
+        CHECK(tree->diagnostics().empty());
+        CHECK(!tree->getMetadata().hasHierarchicalDisciplines);
+        CHECK(member(*tree).kind == SyntaxKind::DataDeclaration);
+    }
+
+    // Only in a module or a generate block, and it stays an error in SystemVerilog.
+    auto unit = parse(prefix + "electrical top.n;\nmodule m; endmodule\n");
+    REQUIRE(unit->diagnostics().size() == 1);
+    CHECK(unit->diagnostics()[0].code == diag::NotAllowedInCU);
+    CHECK(!parse(prefix + "module m; electrical top.; endmodule\n")->diagnostics().empty());
+    auto sv = parse("module m; electrical top.u.n; endmodule\n");
+    CHECK(!sv->diagnostics().empty());
+    CHECK(!sv->getMetadata().hasHierarchicalDisciplines);
 }

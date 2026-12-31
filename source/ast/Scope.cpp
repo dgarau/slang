@@ -331,6 +331,7 @@ void Scope::addMembers(const SyntaxNode& syntax) {
             compilation.addConnectRules(syntax.as<ConnectRulesDeclarationSyntax>(), *this);
             break;
         case SyntaxKind::GroundDeclaration:
+        case SyntaxKind::HierarchicalDisciplineDeclaration:
             addDeferredMembers(syntax);
             needsPrepass = true;
             break;
@@ -1197,6 +1198,11 @@ void Scope::elaborate() const {
                 case SyntaxKind::GroundDeclaration:
                     handleGroundDeclaration(node.as<GroundDeclarationSyntax>(), symbol);
                     break;
+                case SyntaxKind::HierarchicalDisciplineDeclaration:
+                    handleHierarchicalDiscipline(
+                        node.as<HierarchicalDisciplineDeclarationSyntax>(), symbol,
+                        portDisciplines);
+                    break;
                 case SyntaxKind::PortDeclaration:
                     if (hasNonAnsiPorts)
                         nonAnsiPortDecls.push_back({&node, symbol});
@@ -1489,6 +1495,10 @@ void Scope::elaborate() const {
             case SyntaxKind::BindDirective:
                 compilation.noteBindDirective(member.node.as<BindDirectiveSyntax>(), *this);
                 break;
+            case SyntaxKind::HierarchicalDisciplineDeclaration:
+                compilation.noteHierarchicalDiscipline(
+                    member.node.as<HierarchicalDisciplineDeclarationSyntax>(), *this);
+                break;
             case SyntaxKind::ClockingDeclaration: {
                 auto members = {&ClockingBlockSymbol::fromSyntax(
                     *this, member.node.as<ClockingDeclarationSyntax>())};
@@ -1550,6 +1560,11 @@ void Scope::elaborate() const {
 
     if (thisSym->kind == SymbolKind::StatementBlock || thisSym->kind == SymbolKind::Subroutine)
         ParameterSymbolBase::applyDefParams(*this);
+
+    // SVMake VAMS CONN-1: a declaration elsewhere can name the nets of this scope. Every member
+    // exists now, implicit nets as well, and nothing has been bound to them yet.
+    if (compilation.hasDisciplineOverrides())
+        applyDisciplineOverrides();
 
     SLANG_ASSERT(!needsElaboration);
     if (thisSym->kind == SymbolKind::InstanceBody && TimeTrace::isEnabled())
@@ -1656,6 +1671,100 @@ bool Scope::attachDiscipline(const DisciplineSymbol& discipline, const Declarato
     return true;
 }
 
+void Scope::handleHierarchicalDiscipline(const HierarchicalDisciplineDeclarationSyntax& syntax,
+                                         const Symbol*& insertionPoint,
+                                         PortDisciplines& portDisciplines) const {
+    // SVMake VAMS CONN-1: `electrical a, top.u.n;` (VAMS-2023 3.10). The names of this scope are
+    // declared here, the others are resolved before the design is elaborated.
+    auto name = syntax.discipline.valueText();
+    auto discipline = compilation.getDiscipline(name);
+    if (!discipline) {
+        addDiag(diag::UnknownDiscipline, syntax.discipline.range()) << name;
+        return;
+    }
+    if (!syntax.dimensions.empty()) {
+        addDiag(diag::VamsNotSupported, syntax.dimensions.sourceRange())
+            << "range in an out-of-module discipline declaration"sv;
+        return;
+    }
+
+    SmallVector<const DeclaratorSyntax*> declarators;
+    for (auto item : syntax.names) {
+        if (auto decl = item->as_if<DeclaratorSyntax>())
+            declarators.push_back(decl);
+    }
+    declareDisciplineNets(*discipline, declarators,
+                          compilation.createEmptyTypeSyntax(syntax.discipline.location()),
+                          syntax.attributes, insertionPoint, portDisciplines);
+}
+
+void Scope::declareDisciplineNets(const DisciplineSymbol& discipline,
+                                  std::span<const DeclaratorSyntax* const> declarators,
+                                  const ImplicitTypeSyntax& type,
+                                  std::span<const AttributeInstanceSyntax* const> attributes,
+                                  const Symbol*& insertionPoint,
+                                  PortDisciplines& portDisciplines) const {
+    insertionPoint->indexInScope -= (uint32_t)declarators.size();
+    for (auto decl : declarators) {
+        auto index = SymbolIndex(uint32_t(insertionPoint->indexInScope) + 1);
+        if (attachDiscipline(discipline, *decl, type, index))
+            continue;
+
+        if (auto declName = decl->name.valueText();
+            !find(declName) && isTypedPort(declName, portDisciplines)) {
+            portDisciplines.lines.push_back({&discipline, decl, &type, index});
+            continue;
+        }
+
+        auto net = createDisciplineNet(discipline, *decl, type);
+        net->setAttributes(*this, attributes);
+        insertMember(net, insertionPoint, true);
+        insertionPoint = net;
+    }
+}
+
+const HierarchyOverrideNode* Scope::getDisciplineOverrides() const {
+    if (!compilation.hasDisciplineOverrides())
+        return nullptr;
+
+    for (auto scope = this;;) {
+        auto& sym = scope->asSymbol();
+        if (sym.kind == SymbolKind::InstanceBody)
+            break;
+
+        // Nothing below a checker or outside of an instance can be named.
+        auto parent = sym.getParentScope();
+        if ((sym.kind != SymbolKind::GenerateBlock && sym.kind != SymbolKind::GenerateBlockArray) ||
+            !parent) {
+            return nullptr;
+        }
+        scope = parent;
+    }
+
+    auto node = HierarchyOverrideNode::find(*this);
+    return node && !node->disciplines.empty() ? node : nullptr;
+}
+
+void Scope::applyDisciplineOverrides() const {
+    auto node = getDisciplineOverrides();
+    if (!node)
+        return;
+
+    for (auto& [name, item] : node->disciplines) {
+        auto symbol = find(name);
+        if (!symbol || (symbol->kind != SymbolKind::Net && symbol->kind != SymbolKind::Variable))
+            continue;
+
+        // It takes precedence over a declaration in this scope (VAMS-2023 3.10).
+        auto& value = symbol->as<ValueSymbol>();
+        auto discipline = compilation.getDiscipline(item.syntax->discipline.valueText());
+        if (discipline && compilation.getDisciplineOf(value) != discipline) {
+            compilation.setDiscipline(
+                {this, &value, discipline, item.name->sourceRange(), nullptr, value.getIndex()});
+        }
+    }
+}
+
 void Scope::handleGroundDeclaration(const GroundDeclarationSyntax& syntax,
                                     const Symbol*& insertionPoint) const {
     // SVMake VAMS P0.1: ground [ discipline_identifier ] [ range ] list_of_net_identifiers ;
@@ -1699,8 +1808,18 @@ void Scope::handleGroundDeclaration(const GroundDeclarationSyntax& syntax,
             continue;
         }
 
-        if (sym->kind != SymbolKind::Net || !sym->as<NetSymbol>().discipline ||
-            !sym->as<NetSymbol>().discipline->isContinuous()) {
+        // A declaration in another module (3.10) can be the one that gives the discipline.
+        const DisciplineSymbol* netDiscipline = nullptr;
+        if (sym->kind == SymbolKind::Net) {
+            netDiscipline = sym->as<NetSymbol>().discipline;
+            if (auto node = getDisciplineOverrides()) {
+                if (auto it = node->disciplines.find(name); it != node->disciplines.end())
+                    netDiscipline = compilation.getDiscipline(
+                        it->second.syntax->discipline.valueText());
+            }
+        }
+
+        if (!netDiscipline || !netDiscipline->isContinuous()) {
             addDiag(diag::GroundNotContinuous, decl->name.range()) << name;
             continue;
         }
@@ -1736,23 +1855,11 @@ void Scope::handleDataDeclaration(
         if (thisSym->kind == SymbolKind::StatementBlock)
             addDiag(diag::NetDeclaredInBlock, syntax.sourceRange());
 
-        insertionPoint->indexInScope -= (uint32_t)syntax.declarators.size();
-        for (auto decl : syntax.declarators) {
-            auto index = SymbolIndex(uint32_t(insertionPoint->indexInScope) + 1);
-            if (attachDiscipline(*split.discipline, *decl, *split.type, index))
-                continue;
-
-            if (auto declName = decl->name.valueText();
-                !find(declName) && isTypedPort(declName, portDisciplines)) {
-                portDisciplines.lines.push_back({split.discipline, decl, split.type, index});
-                continue;
-            }
-
-            auto net = createDisciplineNet(*split.discipline, *decl, *split.type);
-            net->setAttributes(*this, syntax.attributes);
-            insertMember(net, insertionPoint, true);
-            insertionPoint = net;
-        }
+        SmallVector<const DeclaratorSyntax*> declarators;
+        for (auto decl : syntax.declarators)
+            declarators.push_back(decl);
+        declareDisciplineNets(*split.discipline, declarators, *split.type, syntax.attributes,
+                              insertionPoint, portDisciplines);
         return;
     }
 
@@ -2162,6 +2269,9 @@ static size_t countMembers(const SyntaxNode& syntax) {
             return syntax.as<NetDeclarationSyntax>().declarators.size();
         case SyntaxKind::GroundDeclaration:
             return syntax.as<GroundDeclarationSyntax>().declarators.size();
+        case SyntaxKind::HierarchicalDisciplineDeclaration:
+            // At most: only the names of this scope get a net.
+            return syntax.as<HierarchicalDisciplineDeclarationSyntax>().names.size();
         case SyntaxKind::PortDeclaration:
             return syntax.as<PortDeclarationSyntax>().declarators.size();
         case SyntaxKind::ClockingItem:

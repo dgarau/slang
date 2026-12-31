@@ -426,6 +426,9 @@ private:
     syntax::ConnectRulesDeclarationSyntax& parseConnectRulesDeclaration(AttrList attributes);
     syntax::SyntaxNode& parseConnectRule();
     syntax::GroundDeclarationSyntax& parseGroundDeclaration(AttrList attributes);
+    bool isHierarchicalDiscipline();
+    syntax::HierarchicalDisciplineDeclarationSyntax& parseHierarchicalDiscipline(
+        AttrList attributes);
     syntax::BranchDeclarationSyntax& parseBranchDeclaration(AttrList attributes);
     syntax::ExpressionSyntax& parseBranchTerminal();
     syntax::ExpressionSyntax& parseHierarchicalBranch(syntax::ExpressionSyntax& instance,

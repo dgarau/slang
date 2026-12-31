@@ -704,6 +704,10 @@ static void addBlockMembers(GenerateBlockSymbol& block, const SyntaxNode& syntax
         for (auto member : syntax.as<GenerateBlockSyntax>().members)
             block.addMembers(*member);
     }
+
+    // SVMake VAMS CONN-1: the disciplines are applied by the elaboration of the block.
+    if (!block.isUninstantiated)
+        block.noteDisciplineOverrides();
 }
 
 static void createCondGenBlock(Compilation& compilation, const SyntaxNode& syntax,

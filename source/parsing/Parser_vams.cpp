@@ -280,6 +280,58 @@ GroundDeclarationSyntax& Parser::parseGroundDeclaration(AttrList attributes) {
     return factory.groundDeclaration(attributes, keyword, discipline, dims, declarators, semi);
 }
 
+// Whether a member is `discipline_identifier [ range ] list_of_names ;` where a name of the list is
+// a hierarchical one (VAMS-2023 3.10). `a b.c` starts nothing else, so valid text is not touched.
+bool Parser::isHierarchicalDiscipline() {
+    if (!peek(TokenKind::Identifier) || !getPP().isVamsSource())
+        return false;
+
+    uint32_t index = 1;
+    if (!scanDimensionList(index))
+        return false;
+
+    while (true) {
+        auto kind = peek(index++).kind;
+        if (kind != TokenKind::Identifier && kind != TokenKind::RootSystemName)
+            return false;
+        if (!scanDimensionList(index))
+            return false;
+
+        auto next = peek(index++).kind;
+        if (next == TokenKind::Dot)
+            return peek(index).kind == TokenKind::Identifier;
+        if (next != TokenKind::Comma)
+            return false;
+    }
+}
+
+HierarchicalDisciplineDeclarationSyntax& Parser::parseHierarchicalDiscipline(
+    AttrList attributes) {
+    auto discipline = consume();
+    sawVamsSyntax = true;
+    meta.hasHierarchicalDisciplines = true;
+
+    auto dims = parseDimensionList();
+
+    auto parseItem = [this]() -> SyntaxNode* {
+        uint32_t index = 1;
+        if (peek(TokenKind::RootSystemName) ||
+            (scanDimensionList(index) && peek(index).kind == TokenKind::Dot)) {
+            return &parseName();
+        }
+        return &parseDeclarator();
+    };
+
+    Token semi;
+    SmallVector<TokenOrSyntax, 8> buffer;
+    parseList<isPossibleExpressionOrComma, isSemicolon>(
+        buffer, TokenKind::Semicolon, TokenKind::Comma, semi, RequireItems::True,
+        diag::ExpectedIdentifier, parseItem);
+
+    return factory.hierarchicalDisciplineDeclaration(attributes, discipline, dims,
+                                                     {alloc, buffer}, semi);
+}
+
 // branch ( branch_terminal [ , branch_terminal ] ) list_of_branch_identifiers ;
 BranchDeclarationSyntax& Parser::parseBranchDeclaration(AttrList attributes) {
     auto keyword = consume();
