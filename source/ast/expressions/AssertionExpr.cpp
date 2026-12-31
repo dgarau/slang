@@ -437,10 +437,13 @@ bool AssertionExpr::checkAssertionCall(const CallExpression& call, const ASTCont
                         var && var->lifetime == VariableLifetime::Automatic &&
                         var->kind != SymbolKind::Field) {
 
+                        anyBad = true;
+                        if (sym.name.empty() || formal->name.empty())
+                            return;
+
                         auto& diag = context.addDiag(refArgCode, args[index]->sourceRange);
                         diag << sym.name << formal->name;
                         diag.addNote(diag::NoteDeclarationHere, sym.location);
-                        anyBad = true;
                     }
                 });
                 if (anyBad)

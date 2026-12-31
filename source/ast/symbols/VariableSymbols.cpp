@@ -403,9 +403,10 @@ const Expression* FormalArgumentSymbol::getDefaultValue() const {
                 EvalContext evalCtx(context, EvalFlags::CacheResults | EvalFlags::RequireConstant);
                 if (defaultVal->eval(evalCtx))
                     evalCtx.reportWarnings();
-                else
+                else if (!name.empty()) {
                     context.addDiag(diag::IfaceMethodDefaultNotConst, defaultVal->sourceRange)
                         << name;
+                }
             }
         }
     }

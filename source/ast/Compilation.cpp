@@ -3894,7 +3894,11 @@ struct BindTypeNameVisitor : public SyntaxVisitor<BindTypeNameVisitor> {
             return;
         }
 
+        // A type that is in error has its own diagnostic, on either side.
         auto& targetType = targetResult.found->as<Type>();
+        if (targetType.isError())
+            return;
+
         LookupResult sourceResult;
         Lookup::name(syntax, ASTContext(sourceScope, LookupLocation::max), flags, sourceResult);
 
@@ -3903,7 +3907,7 @@ struct BindTypeNameVisitor : public SyntaxVisitor<BindTypeNameVisitor> {
                     << typeParam.name << targetType);
         }
         else if (auto& sourceType = sourceResult.found->as<Type>();
-                 !sourceType.isMatching(targetType)) {
+                 !sourceType.isError() && !sourceType.isMatching(targetType)) {
             addNote(sourceScope.addDiag(diag::BindTypeParamMismatch, syntax.sourceRange())
                     << typeParam.name << sourceType << targetType);
         }

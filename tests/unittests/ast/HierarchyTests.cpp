@@ -5149,3 +5149,22 @@ module top; r t(); endmodule
                   "r #(l_t) u(); endmodule\nmodule top; r t(); endmodule") ==
           "InfinitelyRecursiveHierarchy");
 }
+
+TEST_CASE("SVMake K-6084: errors that say nothing of their own") {
+    // The type of the target is unknown, which has been reported.
+    CHECK(codesOf(R"(
+module dut #(parameter type T = types::data_t)(); endmodule
+module monitor #(parameter type T = logic)(); endmodule
+module t; dut d(); bind dut monitor #(.T(T)) u(); endmodule
+)") == "UnknownClassOrPackage");
+
+    // A symbol without a location gets no note.
+    auto tree = SyntaxTree::fromText("module m #(parameter type T = int); "
+                                     "localparam a = $bits(T .); endmodule");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    for (auto& diag : compilation.getAllDiagnostics()) {
+        for (auto& note : diag.notes)
+            CHECK(note.location.valid());
+    }
+}

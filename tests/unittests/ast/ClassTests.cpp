@@ -8341,3 +8341,29 @@ typedef struct packed {V a;} s;
 module t; localparam int p = $bits(C::f()) * 10 + $bits(s); endmodule
 )") == "AmbiguousWildcardImport");
 }
+
+TEST_CASE("SVMake K-4997: no message has an empty name for what the syntax error left out") {
+    for (auto text : {
+             "class B; virtual task f(int a); endtask endclass\n"
+             "class D extends B; virtual task f(ref logic ); endtask endclass\n"
+             "module t; endmodule",
+             "interface class I; pure virtual function void foo; endclass\n"
+             "class  implements I; endclass\nmodule t; endmodule",
+             "class B; int k; function void foo; k = randomize (k) with { this. < 10; }; "
+             "endfunction endclass\nmodule t; endmodule",
+             "interface class I; pure virtual function int m(int a, int  = Hold::f(a)); endclass\n"
+             "class Hold; static I hi; static function int f(int a); "
+             "return a == 0 ? 0 : hi.m(a - 1, 7); endfunction endclass",
+             "module m; function automatic void f3(int i, ref( r); endfunction int i; "
+             "initial begin automatic logic r; assert #0 (i < 0) f3(i, r); end endmodule",
+         }) {
+        auto tree = SyntaxTree::fromText(text);
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+
+        auto& diags = compilation.getAllDiagnostics();
+        CHECK(!diags.empty());
+        INFO(report(diags));
+        CHECK(report(diags).find("''") == std::string::npos);
+    }
+}
