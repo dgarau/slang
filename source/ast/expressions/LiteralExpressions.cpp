@@ -170,10 +170,11 @@ Expression& TimeLiteral::fromSyntax(const ASTContext& context,
     SLANG_ASSERT(syntax.kind == SyntaxKind::TimeLiteralExpression);
 
     // The provided value needs to be scaled to the current scope's time units
-    // and then rounded to the current scope's time precision.
+    // and then rounded to the current scope's time precision. In a let that's the scope of
+    // the use, as for $timeunit (SVMake K-6174).
     double value = syntax.literal.realValue();
     TimeUnit unit = syntax.literal.numericFlags().unit();
-    TimeScale scale = context.scope->getTimeScale().value_or(TimeScale());
+    TimeScale scale = context.getTimeScaleScope().getTimeScale().value_or(TimeScale());
     value = scale.apply(value, unit, /* roundToPrecision */ false);
 
     auto& comp = context.getCompilation();

@@ -440,6 +440,11 @@ public:
     ///          or nullptr if neither is found.
     const Symbol* tryFillAssertionDetails();
 
+    /// Gets the scope whose time scale applies to the text that is being bound. A let is
+    /// expanded where it is used [11.12], so for text in a let that's the scope of the use
+    /// and not that of the declaration [5.8, 20.4.1].
+    const Scope& getTimeScaleScope() const;
+
     /// Registers attributes for the given statement.
     void setAttributes(const Statement& stmt,
                        std::span<const syntax::AttributeInstanceSyntax* const> syntax) const;
