@@ -766,3 +766,39 @@ TEST_CASE("SVMake K-6087: a wrong name in a type default in a definition nobody 
     CHECK(codesOf("module K #(int N, type struct V = int); endmodule\nmodule t; endmodule") ==
           "WrongLanguageVersion TypeRestrictionMismatch");
 }
+
+TEST_CASE("SVMake K-5104: a bad assignment between arrays of interfaces tells the sizes") {
+    auto run = [](std::string_view type, std::string_view value) {
+        auto tree = SyntaxTree::fromText(fmt::format(R"(
+interface bus; endinterface
+interface other; endinterface
+module t;
+    bus b[2](); bus c[2][3](); other o[3]();
+    virtual bus {} = {};
+endmodule
+)",
+                                                     type, value));
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+        std::string result;
+        for (auto& diag : compilation.getAllDiagnostics()) {
+            result += toString(diag.code);
+            for (auto& note : diag.notes) {
+                if (note.code == diag::NoteIfaceArraySize) {
+                    DiagnosticEngine engine(compilation.getSourceManager()
+                                                ? *compilation.getSourceManager()
+                                                : SyntaxTree::getDefaultSourceManager());
+                    result += ": " + engine.formatMessage(note);
+                }
+            }
+        }
+        return result;
+    };
+    CHECK(run("v[2]", "b") == "");
+    CHECK(run("v[3]", "b") == "BadAssignment: the value has 2 elements ([0:1]) and the target type "
+                              "has 3 ([0:2])");
+    CHECK(run("v[2][2]", "c") == "BadAssignment: the value has 3 elements ([0:2]) and the target "
+                                 "type has 2 ([0:1])");
+    CHECK(run("v[2]", "o") == "BadAssignment");
+    CHECK(run("v", "b") == "BadAssignment");
+}
