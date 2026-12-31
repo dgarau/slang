@@ -177,13 +177,33 @@ public:
         /// Set to true if the expression is known to be always false.
         bool isAlwaysFalse = false;
 
+        /// Set if a part of the expression is constant false, whether or not the whole can match.
+        /// If the whole then matches only empty that is warned about; it isn't an error.
+        bool hasFalsePart = false;
+
+        /// Set if such a part stands where the whole needs it: anywhere but on one side only of
+        /// an `or`. The whole can still have a match, since 1'b0[*0:1] has the empty one.
+        bool needsFalsePart = false;
+
+        /// The range of the first such part.
+        SourceRange falseRange;
+
         /// The possible lengths of a match in clock ticks, if they are known. This and the
         /// status depend on each other, so one pass over the expression computes both.
         /// Combining two results leaves it alone.
         std::optional<SequenceRange> length;
 
+        /// Takes over what is known about the constant false parts of the given operand.
+        void addFalsePart(const NondegeneracyCheckResult& operand) {
+            if (operand.hasFalsePart && !hasFalsePart)
+                falseRange = operand.falseRange;
+            hasFalsePart |= operand.hasFalsePart;
+            needsFalsePart |= operand.needsFalsePart;
+        }
+
         NondegeneracyCheckResult& operator|=(const NondegeneracyCheckResult& rhs) {
             status |= rhs.status;
+            addFalsePart(rhs);
             if (!noMatchRange.start()) {
                 noMatchRange = rhs.noMatchRange;
                 isAlwaysFalse = rhs.isAlwaysFalse;
