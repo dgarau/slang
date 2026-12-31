@@ -2536,6 +2536,63 @@ static bool isFromNestedScope(const Scope& scope, const Scope& originalScope) {
     return from != &scope;
 }
 
+// Checks whether a name stands for a value in the operand of $bits, which is not evaluated
+// [20.6.2]. What is evaluated within the operand doesn't count, such as the bounds of a dimension
+// or of a select, a replication count and a cast's size. Neither does a name that can only be a
+// type, a scope (with its parameters) or a subroutine.
+static bool isValueInBitsOperand(const SyntaxNode& name) {
+    const SyntaxNode* child = &name;
+    for (auto node = name.parent; node; child = node, node = node->parent) {
+        switch (node->kind) {
+            case SyntaxKind::InvocationExpression: {
+                auto& left = *node->as<InvocationExpressionSyntax>().left;
+                if (&left == child)
+                    return false;
+                if (left.kind == SyntaxKind::SystemName &&
+                    left.as<SystemNameSyntax>().systemIdentifier.valueText() == "$bits"sv) {
+                    return true;
+                }
+                break;
+            }
+            case SyntaxKind::ScopedName: {
+                auto& scoped = node->as<ScopedNameSyntax>();
+                if (scoped.left == child && scoped.separator.kind == TokenKind::DoubleColon)
+                    return false;
+                break;
+            }
+            case SyntaxKind::MultipleConcatenationExpression:
+                if (node->as<MultipleConcatenationExpressionSyntax>().expression == child)
+                    return false;
+                break;
+            case SyntaxKind::CastExpression:
+                if (node->as<CastExpressionSyntax>().left == child)
+                    return false;
+                break;
+            case SyntaxKind::StreamingConcatenationExpression:
+                if (node->as<StreamingConcatenationExpressionSyntax>().sliceSize == child)
+                    return false;
+                break;
+            case SyntaxKind::ReplicatedAssignmentPattern:
+                if (node->as<ReplicatedAssignmentPatternSyntax>().countExpr == child)
+                    return false;
+                break;
+            case SyntaxKind::AssignmentPatternItem:
+                if (node->as<AssignmentPatternItemSyntax>().key == child)
+                    return false;
+                break;
+            case SyntaxKind::ElementSelect:
+            case SyntaxKind::VariableDimension:
+            case SyntaxKind::NamedType:
+            case SyntaxKind::TypeReference:
+            case SyntaxKind::StructUnionMember:
+                return false;
+            default:
+                break;
+        }
+    }
+    return false;
+}
+
 void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLocation location,
                              std::optional<SourceRange> sourceRange, bitmask<LookupFlags> flags,
                              SymbolIndex outOfBlockIndex, LookupResult& result,
@@ -2560,9 +2617,13 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
     auto it = nameMap.find(name);
 
     // The members of a struct or union are no declarations of a scope [23.9], so a struct or
-    // union that is nested in it can't mean them.
+    // union that is nested in it can't mean them. The exception is the operand of $bits: there
+    // most tools take a member that is written before the name, also when a type of the same name
+    // is declared outside (SVMake K-6047).
     if (it != nameMap.end() && it->second->kind == SymbolKind::Field &&
-        isFromNestedScope(scope, originalScope)) {
+        isFromNestedScope(scope, originalScope) &&
+        !(originalSyntax && isValueInBitsOperand(*originalSyntax) &&
+          isBeforeInSource(scope, it->second->location, sourceRange, originalSyntax))) {
         it = nameMap.end();
     }
 
