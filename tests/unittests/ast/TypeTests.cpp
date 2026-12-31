@@ -4668,9 +4668,9 @@ TEST_CASE("SVMake K-5945: a nested struct or union doesn't see the members aroun
     CHECK(bits(T, "struct {T T; struct {T x;} y;}") == "8");
     CHECK(ext56Bits(T + "module t; union {T T; union {T x; bit [2:0] z;} y;} u;"
                         " localparam int p = $bits(u.y.x); endmodule") == "4");
-    // Silently 16 with the member.
+    // The operand of $bits is the exception, see K-6047.
     CHECK(bits("bit [2:0] a;\n",
-               "struct packed {bit [7:0] a; struct packed {bit [$bits(a)-1:0] b;} y;}") == "11");
+               "struct packed {bit [7:0] a; struct packed {bit [$bits(a)-1:0] b;} y;}") == "16");
     CHECK(ext56Bits("package q; typedef bit [3:0] len; typedef struct packed {len [1:0] len;"
                     " struct packed {len hi; len lo;} s;"
                     " union packed {len a; bit [3:0] b;} u;} hdr; endpackage"
@@ -4722,4 +4722,90 @@ TEST_CASE("SVMake K-5945: a struct or union in a statement or an enumeration") {
     CHECK(ext56Bits("typedef bit [6:0] T; module t; typedef enum int"
                     " {T = $bits(struct packed {T a; bit b;})} e;"
                     " localparam int p = T; endmodule") == "8");
+}
+
+// Returns the size of the member x of the struct `in` within a struct with the given members.
+static std::string k6047Bits(const std::string& outside, const std::string& members,
+                             bool anyOrder = false) {
+    CompilationOptions options;
+    if (anyOrder)
+        options.flags |= CompilationFlags::AllowUseBeforeDeclare;
+    Compilation compilation(options);
+    compilation.addSyntaxTree(SyntaxTree::fromText("module t; " + outside + " struct {" + members +
+                                                   "} v; localparam int p = $bits(v.in.x);"
+                                                   " endmodule\n"));
+    std::string errors;
+    for (auto& diag : compilation.getAllDiagnostics()) {
+        if (diag.isError())
+            errors += (errors.empty() ? "" : " ") + std::string(toString(diag.code));
+    }
+    if (!errors.empty())
+        return errors;
+    return compilation.getRoot().lookupName<ParameterSymbol>("t.p").getValue().toString();
+}
+
+TEST_CASE("SVMake K-6047: $bits in a nested struct takes an earlier member of the outer one") {
+    const std::string W = "logic [4:0] W;";
+    const std::string f = "logic [2:0] W;";
+    auto in = [](const std::string& operand) {
+        return " struct {logic [$bits(" + operand + ")-1:0] x;} in;";
+    };
+    CHECK(k6047Bits(W, f + in("W")) == "3");
+    CHECK(k6047Bits("", f + in("W")) == "3");
+    CHECK(k6047Bits(W, "int k; byte l; " + f + in("W")) == "3");
+    CHECK(k6047Bits(W, f + " union {logic [$bits(W)-1:0] x; byte b;} in;") == "3");
+    CHECK(k6047Bits(W, f + " struct {bit x [$bits(W)];} in;") == "3");
+    CHECK(k6047Bits(W, f + in("(W)")) == "3");
+    CHECK(k6047Bits(W, f + in("{W, W}")) == "6");
+    CHECK(k6047Bits(W, f + in("$signed(W)")) == "3");
+    CHECK(k6047Bits(W, f + in("W[0]")) == "1");
+    CHECK(k6047Bits("", "struct packed {logic [6:0] a; bit b;} W;" + in("W.a")) == "7");
+    // The $bits within the replication count is what counts.
+    CHECK(k6047Bits(W, f + in("{$bits(W){1'b1}}")) == "3");
+    CHECK(ext56Bits("module t; logic [4:0] W; struct packed {logic [2:0] W; struct packed {int k;"
+                    " struct packed {logic [$bits(W)-1:0] x;} d;} in;} v;"
+                    " localparam int p = $bits(v.in.d.x); endmodule") == "3");
+    CHECK(ext56Bits("module t; logic [4:0] W; struct {logic [2:0] W; struct {logic [6:0] W;"
+                    " struct {logic [$bits(W)-1:0] x;} d;} in;} v;"
+                    " localparam int p = $bits(v.in.d.x); endmodule") == "7");
+
+    // Not a member that is written later, nor the one whose type is being written.
+    for (bool anyOrder : {false, true}) {
+        INFO(anyOrder);
+        CHECK(k6047Bits(W, in("W") + f, anyOrder) == "5");
+        CHECK(k6047Bits("logic [4:0] in;", in("in"), anyOrder) == "5");
+    }
+}
+
+TEST_CASE("SVMake K-6047: what $bits evaluates doesn't see the members around it") {
+    const std::string P = "localparam int W = 5;";
+    const std::string f = "logic [2:0] W;";
+    auto in = [](const std::string& size) { return " struct {logic [" + size + "-1:0] x;} in;"; };
+    CHECK(k6047Bits(P, f + in("W")) == "5");
+    CHECK(k6047Bits(P, f + in("$bits(logic [W-1:0])")) == "5");
+    CHECK(k6047Bits(P, f + in("$bits({W{1'b1}})")) == "5");
+    CHECK(k6047Bits(P, f + in("$bits(W'(1))")) == "5");
+    CHECK(k6047Bits(P + " logic [9:0] M;", f + in("$bits(M[W-1:0])")) == "5");
+    CHECK(k6047Bits(P + " class c #(int K = 1); typedef logic [K-1:0] T; endclass",
+                    f + in("$bits(c#(W)::T)")) == "5");
+    CHECK(k6047Bits(P, f + in("$clog2(W)")) == "3");
+    CHECK(k6047Bits("class q; typedef bit [3:0] T; endclass",
+                    "bit q;" + in("$bits(q::T)")) == "4");
+    CHECK(k6047Bits("function automatic bit [6:0] g(); return 0; endfunction",
+                    "bit g;" + in("$bits(g())")) == "7");
+    const std::string A = " typedef bit [4:0][7:0] A; typedef struct packed {bit [6:0] W;} S;";
+    CHECK(k6047Bits(P + A, f + in("$bits(A'{W{8'h1}})")) == "40");
+    CHECK(k6047Bits(P + A, f + in("$bits(S'{W:1})")) == "7");
+    CHECK(k6047Bits("localparam int W = 3;" + A, f + in("$bits(A'{W:1, default:0})")) == "40");
+    CHECK(k6047Bits(P + A + " logic [39:0] M;", f + in("$bits(A'({<<W{M}}))")) == "40");
+
+    // A type that is declared outside is hidden, but not where only a type can stand.
+    const std::string T = "typedef logic [7:0] T;";
+    CHECK(k6047Bits(T, "bit T;" + in("$bits(T)")) == "1");
+    CHECK(k6047Bits(T, "bit T; struct {T x;} in;") == "8");
+    CHECK(k6047Bits(T, "bit T;" + in("$bits(enum T {Z})")) == "8");
+    // Only $bits, so far.
+    CHECK(k6047Bits("int W;", f + in("$size(W)")) == "32");
+    CHECK(k6047Bits("int W;", f + in("$bits(type(W))")) == "32");
+    CHECK(k6047Bits("int W;", f + " struct {type(W) x;} in;") == "32");
 }
