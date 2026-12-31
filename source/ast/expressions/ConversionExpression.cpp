@@ -252,6 +252,29 @@ static void noteInterfaceLibraries(Diagnostic& diag, const Type& target, const T
         diag.addNote(diag::NoteVirtualIfaceNoLiblist, to->location) << toDef.sourceLibrary.name;
 }
 
+// Arrays of interfaces of different sizes look the same in the message, since the name of a virtual
+// interface type has no place for the dimensions of the array around it (SVMake K-5104).
+static void noteIfaceArraySize(Diagnostic& diag, const Type& target, const Type& source) {
+    auto to = getVirtualInterface(target);
+    auto from = getVirtualInterface(source);
+    if (!to || !from || !to->isMatching(*from))
+        return;
+
+    auto tt = &target.getCanonicalType();
+    auto st = &source.getCanonicalType();
+    while (tt->kind == SymbolKind::FixedSizeUnpackedArrayType && tt->kind == st->kind) {
+        auto tr = tt->getFixedRange();
+        auto sr = st->getFixedRange();
+        if (tr.width() != sr.width()) {
+            diag.addNote(diag::NoteIfaceArraySize, diag.location)
+                << sr.width() << sr.left << sr.right << tr.width() << tr.left << tr.right;
+            return;
+        }
+        tt = &tt->getArrayElementType()->getCanonicalType();
+        st = &st->getArrayElementType()->getCanonicalType();
+    }
+}
+
 // Returns true if two virtual interface types differ only by the libraries that their interfaces,
 // or what is in these, come from.
 static bool onlyLibrariesDiffer(const Type& target, const Type& source) {
@@ -390,6 +413,7 @@ Expression& Expression::convertAssignment(const ASTContext& context, const Type&
 
         diag << expr.sourceRange;
         noteInterfaceLibraries(diag, type, *rt);
+        noteIfaceArraySize(diag, type, *rt);
         if (valueParam)
             noteDifferingIfaceParam(diag, *valueParam, *targetParam);
         return badExpr(comp, &expr);
