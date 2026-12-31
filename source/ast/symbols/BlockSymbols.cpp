@@ -1322,15 +1322,12 @@ Statement* StatementBlockSymbol::tryUnrollGenvarLoop(const ForLoopStatementSynta
         return nullptr;
     comp.noteReference(symbol);
 
-    // A.6.2, A.6.4: only an analog_statement can be an analog_loop_generate_statement.
+    // A.6.2, A.6.4: only an analog_statement can be an analog_loop_generate_statement. The grammar has
+    // none in the statement of an event control either, but the example of 5.5.2 has one there: its
+    // body is unrolled, and what an event's statement can't hold stays an error in it (SVMake VD-126).
     if (context.flags.has(ASTFlags::AnalogInitial)) {
         context.addDiag(diag::GenvarLoopNotAllowed, syntax.forKeyword.range())
             << "an analog initial block"sv;
-        return fail();
-    }
-    if (context.flags.has(ASTFlags::AnalogEvent)) {
-        context.addDiag(diag::GenvarLoopNotAllowed, syntax.forKeyword.range())
-            << "the statement of an event control"sv;
         return fail();
     }
 

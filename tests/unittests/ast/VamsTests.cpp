@@ -2135,7 +2135,15 @@ TEST_CASE("VAMS genvar loops in analog blocks (5.9.3, FRONT-1)") {
     CHECK(loop("for (i=0;i<3;i=i+1) if (i==1) break;") == one(diag::GenvarLoopJump));
     CHECK(loop("for (n=0;n<3;n=n+1) for (i=0;i<3;i=i+1) if (i==1) continue;") ==
           one(diag::GenvarLoopJump));
-    CHECK(loop("@(final_step) for (i=0;i<3;i=i+1) s = i;") == one(diag::GenvarLoopNotAllowed));
+    // The loop of an event's statement (5.5.2) holds what that statement can.
+    CHECK(loop("@(final_step) for (i=0;i<3;i=i+1) s = i;") == NoDiags);
+    CHECK(loop("@(final_step) if (n > 0) for (i=0;i<3;i=i+1) for (j=0;j<2;j=j+1) s = V(a)*i;") ==
+          NoDiags);
+    CHECK(loop("@(final_step) for (i=0;i<3;i=i+1) I(a) <+ 1;").size() == 1);
+    CHECK(loop("@(final_step) for (i=0;i<3;i=i+1) s = ddt(V(a));").size() == 1);
+    CHECK(loop("@(final_step) for (i=0;i<3;i=i+1) @(cross(V(a))) s = 1;") ==
+          one(diag::NestedAnalogEvent));
+    CHECK(loop("@(final_step) for (i=0;i<3;i=i+1) if (i==1) break;") == one(diag::GenvarLoopJump));
     CHECK(loop("initial for (i=0;i<3;i=i+1) s = i;") == one(diag::GenvarLoopNotAllowed));
 
     // What is wrong in a block that no scope lists is reported.
