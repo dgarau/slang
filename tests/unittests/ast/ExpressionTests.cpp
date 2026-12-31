@@ -4904,6 +4904,219 @@ endmodule
     NO_COMPILATION_ERRORS;
 }
 
+// Returns the value of `T x = value`, or the errors.
+static std::string k5256Value(const std::string& type, const std::string& value) {
+    Compilation compilation;
+    compilation.addSyntaxTree(SyntaxTree::fromText(
+        "module t; typedef logic [7:0] b_t; typedef enum logic [1:0] {A, B} e_t; typedef " + type +
+        " T; localparam T x = " + value +
+        "; localparam bit [$bits(T)-1:0] p = {>>{x}}; endmodule\n"));
+    std::string errors;
+    for (auto& diag : compilation.getAllDiagnostics()) {
+        if (diag.isError())
+            errors += (errors.empty() ? "" : " ") + std::string(toString(diag.code));
+    }
+    if (!errors.empty())
+        return errors;
+    auto& p = compilation.getRoot().lookupName<ParameterSymbol>("t.p");
+    return p.getValue().integer().toString(LiteralBase::Hex, false);
+}
+
+TEST_CASE("SVMake K-5256: an untyped pattern as a default applies to a packed subarray or struct") {
+    const std::string A = "logic [1:0][3:0][7:0]";
+    CHECK(k5256Value(A, "'{default:'{default:8'hab}}") == "abababababababab");
+    CHECK(k5256Value(A, "'{default:('{default:8'hab})}") == "abababababababab");
+    CHECK(k5256Value(A, "'{default:'{8'h11,8'h12,8'h13,8'h14}}") == "1112131411121314");
+    CHECK(k5256Value(A, "'{1:'{default:8'h11}, default:'{default:8'hab}}") == "11111111abababab");
+    CHECK(k5256Value("logic [1:0][1:0][1:0][7:0]", "'{default:'{default:'{default:8'hab}}}") ==
+          "abababababababab");
+    CHECK(k5256Value("logic [1:0][1:0][7:0] T0; typedef T0", "'{default:'{default:8'hab}}") ==
+          "abababab");
+    CHECK(k5256Value("struct packed {b_t a, b;} S; typedef S [1:0]",
+                     "'{default:'{a:8'h12,default:8'hab}}") == "12ab12ab");
+    CHECK(k5256Value("struct {logic [1:0][7:0] q;}", "'{default:'{default:8'hab}}") == "abab");
+    CHECK(k5256Value("e_t [1:0][1:0]", "'{default:'{default:B}}") == "55");
+    CHECK(k5256Value("logic [1:0][7:0][7:0]", "'{default:'{7:1'b1,default:1'b0}}") ==
+          "1000000000000000100000000000000");
+
+    // The pattern has to fit the subarray.
+    CHECK(k5256Value(A, "'{default:'{8{1'b1}}}") == "WrongNumberAssignmentPatterns");
+    CHECK(k5256Value(A, "'{default:'{7:1'b1,default:1'b0}}") == "IndexValueInvalid");
+
+    // A simple bit vector takes it bit by bit, and a pattern with a type has its own.
+    CHECK(k5256Value("logic [3:0][7:0]", "'{default:'{default:1'b1}}") == "ffffffff");
+    CHECK(k5256Value("struct packed {b_t a; logic [3:0] b;}", "'{default:'{default:1'b1}}") ==
+          "fff");
+}
+
+TEST_CASE("SVMake K-5256: a type key that matches inside goes before the default pattern") {
+    const std::string A = "logic [1:0][3:0][7:0]";
+    const std::string S = "struct packed {int a; logic [1:0][3:0] b;} S; typedef S [1:0]";
+    CHECK(k5256Value(S, "'{int:5, default:'{default:1'b1}}") == "5110000000511");
+    CHECK(k5256Value(A, "'{b_t:8'h11, default:'{default:8'hab}}") == "1111111111111111");
+    CHECK(k5256Value(A, "'{int:5, default:'{default:8'hab}}") == "abababababababab");
+    // Tools disagree about a key that matches only the bits.
+    CHECK(k5256Value(A, "'{logic:1'b0, default:'{default:8'hab}}") == "ffffffffffffffff");
+}
+
+TEST_CASE("SVMake K-5256: a default pattern that gives an enum another type goes to the bits") {
+    const std::string R = "struct packed {e_t s; b_t d;} R; typedef ";
+    for (auto type : {"R [1:0]", "struct {R a, b;}"}) {
+        INFO(type);
+        CHECK(k5256Value(R + type, "'{default:'{default:'0}}") == "0");
+        CHECK(k5256Value(R + type, "'{default:'{default:0}}") == "0");
+        CHECK(k5256Value(R + type, "'{default:'{default:1'b0}}") == "0");
+        CHECK(k5256Value(R + type, "'{default:('{default:'1})}") == "fffff");
+        CHECK(k5256Value(R + type, "'{default:'{default:1}}") == "fffff");
+        CHECK(k5256Value(R + type, "'{default:'{int:5, default:'1}}") == "fffff");
+    }
+    CHECK(k5256Value(R + "R [1:0][1:0]", "'{default:'{default:'1}}") == "ffffffffff");
+    CHECK(k5256Value("e_t [1:0][1:0]", "'{default:'{default:1}}") == "ff");
+    CHECK(k5256Value("e_t [1:0][1:0]", "'{default:'{1'b0, 1'b1}}") == "55");
+    CHECK(k5256Value("e_t [1:0][1:0]", "'{default:'{2{1'b1}}}") == "ff");
+    CHECK(k5256Value("e_t [1:0][1:0]", "'{default:'{1:B, 0:1'b0}}") == "aa");
+    CHECK(k5256Value("e_t [1:0][1:0]", "'{default:'{1:1'b0, default:B}}") == "55");
+    CHECK(k5256Value("struct packed {e_t s; logic [1:0] d;} [1:0]", "'{default:'{1'b0, 1'b1}}") ==
+          "55");
+
+    // All of the struct goes to the bits, not only the enum.
+    CHECK(k5256Value(R + "struct packed {R r; logic [1:0][7:0] q;} [1:0]",
+                     "'{default:'{default:8'hab}}") == "fffffffffffff");
+    CHECK(k5256Value(R + "struct packed {R r; logic [1:0][1:0][7:0] q;} [1:0]",
+                     "'{default:'{default:8'hab}}") == "fffffffffffffffffffff");
+
+    // The enum gets its own type, so the pattern applies at the struct.
+    CHECK(k5256Value(R + "R [1:0]", "'{default:'{s:B, default:8'h5}}") == "41505");
+    CHECK(k5256Value(R + "R [1:0]", "'{default:'{e_t:B, default:8'h5}}") == "41505");
+    CHECK(k5256Value(R + "R [1:0]", "'{default:'{default:B}}") == "40501");
+    CHECK(k5256Value(R + "R [1:0]", "'{default:'{B, 8'h5}}") == "41505");
+    CHECK(k5256Value("e_t [1:0][1:0]", "'{default:'{2{B}}}") == "55");
+    CHECK(k5256Value("e_t [1:0][1:0]", "'{default:'{1:A, default:B}}") == "11");
+    CHECK(k5256Value("e_t [1:0][1:0]", "'{default:'{1:A, 0:B, default:'0}}") == "11");
+    CHECK(k5256Value(R + "R [1:0][1:0]", "'{default:'{default:R'(10'h105)}}") == "4150541505");
+
+    // A pattern that doesn't fit the struct is refused, as without an enum.
+    CHECK(k5256Value("struct packed {e_t a, b; logic [1:0] c;} [1:0]",
+                     "'{default:'{1'b0, 1'b1}}") == "WrongNumberAssignmentPatterns");
+    CHECK(k5256Value("e_t [1:0][2:0]", "'{default:'{2{1'b1}}}") == "NoImplicitConversion");
+
+    // Without the outer pattern an enum takes no other type, and a member's name means the struct.
+    CHECK(k5256Value(R + "R", "'{default:'0}") == "NoImplicitConversion");
+    CHECK(k5256Value(R + "R [1:0]", "'{default:'{d:8'h5, default:'0}}") == "NoImplicitConversion");
+    CHECK(k5256Value(R + "R [1:0]", "'{default:'{default:nope}}") == "UndeclaredIdentifier");
+}
+
+TEST_CASE("SVMake K-5256: a default pattern with an index key at a packed struct") {
+    const std::string AB = "struct packed {b_t a, b;} S; typedef ";
+    const std::string R = "struct packed {e_t s; b_t d;} S; typedef ";
+    const std::string U = "union packed {e_t e; logic [1:0] b;} U; typedef "
+                          "struct packed {U u; b_t d;} S; typedef ";
+
+    // Keys inside the number of members: each member takes the pattern for its bits.
+    for (std::string type : {"S [1:0]", "struct {S x, y;}"}) {
+        INFO(type);
+        CHECK(k5256Value(AB + type, "'{default:'{0:1'b1, default:1'b0}}") == "1010101");
+        CHECK(k5256Value(AB + type, "'{default:('{1:1'b1, default:1'b0})}") == "2020202");
+        CHECK(k5256Value(U + type, "'{default:'{0:1'b1, default:1'b0}}") == "40501");
+        CHECK(k5256Value(R + type, "'{default:'{0:1'b1, default:'0}}") == "40501");
+        CHECK(k5256Value(R + type, "'{default:'{1:1'b1, 0:1'b0, default:B}}") == "bfafe");
+    }
+    CHECK(k5256Value(AB + "struct packed {logic [1:0] c; S r;} [1:0]",
+                     "'{default:'{0:1'b1, default:'0}}") == "404050101");
+    CHECK(k5256Value("struct packed {e_t s; logic [1:0] d;} [1:0]",
+                     "'{default:'{1:1'b1, 0:1'b0}}") == "aa");
+    CHECK(k5256Value(AB + "S V; localparam int P = 1; typedef S [1:0]",
+                     "'{default:'{P:1'b1, default:1'b0}}") == "2020202");
+
+    // A key outside it is refused, with an enum inside or without, also beside one inside.
+    for (auto& type : {AB, R, U}) {
+        INFO(type);
+        CHECK(k5256Value(type + "S [1:0]", "'{default:'{7:1'b1, default:A}}") ==
+              "AssignmentPatternKeyExpr");
+        CHECK(k5256Value(type + "S [1:0]", "'{default:'{2:1'b1, default:A}}") ==
+              "AssignmentPatternKeyExpr");
+        CHECK(k5256Value(type + "S [1:0]", "'{default:'{0:1'b1, 7:1'b1, default:A}}") ==
+              "AssignmentPatternKeyExpr AssignmentPatternKeyExpr");
+        CHECK(k5256Value(type + "S [1:0]", "'{default:'{-1:1'b1, default:A}}") ==
+              "AssignmentPatternKeyExpr");
+    }
+
+    // The name of a member means the struct, also where a constant has that name.
+    CHECK(k5256Value(AB + "S V; localparam int a = 1; typedef S [1:0]",
+                     "'{default:'{0:1'b1, a:1'b1, default:1'b0}}") == "AssignmentPatternKeyExpr");
+    CHECK(k5256Value(AB + "S [1:0]", "'{default:'{nope:1'b1, default:1'b0}}") ==
+          "UnknownMember");
+}
+
+TEST_CASE("SVMake K-5256: a default pattern with a type key for the bits of a vector") {
+    // At a packed array of vectors each vector takes the pattern for its bits.
+    const std::string L2 = "logic [1:0][1:0][7:0]";
+    CHECK(k5256Value(L2, "'{default:'{logic:1'b1, default:1'b0}}") == "ffffffff");
+    CHECK(k5256Value(L2, "'{default:('{logic:1'b1, default:8'h5})}") == "ffffffff");
+    CHECK(k5256Value(L2, "'{default:'{logic:1'b1, default:'{default:1'b0}}}") == "ffffffff");
+    CHECK(k5256Value(L2, "'{default:'{0:1'b1, logic:1'b1, default:1'b0}}") == "ffffffff");
+    CHECK(k5256Value("bit [1:0][1:0][7:0]", "'{default:'{bit:1'b1, default:1'b0}}") == "ffffffff");
+    CHECK(k5256Value("logic [1:0][1:0][1:0][7:0]", "'{default:'{logic:1'b1, default:1'b0}}") ==
+          "ffffffffffffffff");
+
+    // The key matches no bit, or each vector has a value of its own.
+    CHECK(k5256Value(L2, "'{default:'{bit:1'b1, default:8'h5}}") == "5050505");
+    CHECK(k5256Value(L2, "'{default:'{int:1, default:8'h5}}") == "5050505");
+    CHECK(k5256Value(L2, "'{default:'{b_t:8'h5, logic:1'b1, default:1'b0}}") == "5050505");
+    CHECK(k5256Value(L2, "'{default:'{logic:1'b1, b_t:8'h5, default:1'b0}}") == "5050505");
+    CHECK(k5256Value("logic [1:0][7:0] H; typedef logic [1:0][1:0][1:0][7:0]",
+                     "'{default:'{H:16'h5, logic:1'b1, default:1'b0}}") ==
+          "5000500050005");
+    CHECK(k5256Value(L2, "'{default:'{0:8'h5, 1:8'h6, logic:1'b1, default:1'b0}}") == "6050605");
+
+    // At a packed struct the vectors take the default.
+    const std::string AB = "struct packed {b_t a, b;} S; typedef ";
+    CHECK(k5256Value(AB + "S [1:0]", "'{default:'{logic:1'b1, default:1'b0}}") == "0");
+    CHECK(k5256Value(AB + "struct {S a, b;}", "'{default:'{logic:1'b1, default:1'b0}}") == "0");
+    CHECK(k5256Value(AB + "S [1:0]", "'{default:'{b_t:8'h5, default:1'b0}}") == "5050505");
+}
+
+TEST_CASE("SVMake K-5256: a default pattern at a packed array of a union with an enum") {
+    const std::string U = "union packed {e_t e; logic [1:0] b;} U; typedef ";
+    const std::string N = "struct packed {e_t e;} E; typedef union packed {logic [1:0] b; E s;} U; "
+                          "typedef ";
+    for (auto& type : {U, N}) {
+        INFO(type);
+        CHECK(k5256Value(type + "U [1:0][1:0]", "'{default:'{default:1'b1}}") == "ff");
+        CHECK(k5256Value(type + "U [1:0][1:0][1:0]", "'{default:'{default:1'b1}}") == "ffff");
+        CHECK(k5256Value(type + "U [1:0][1:0]", "'{default:'{2{1'b1}}}") == "ff");
+        CHECK(k5256Value(type + "U [1:0][1:0]", "'{default:'{0:1'b1, 1:1'b0}}") == "55");
+
+        // The same for a union anywhere in the elements.
+        const std::string S = type + "struct packed {U u; b_t d;} S; typedef ";
+        const std::string SA = type + "struct packed {U [1:0] u; b_t d;} S; typedef ";
+        CHECK(k5256Value(S + "S [1:0]", "'{default:'{default:1'b1}}") == "fffff");
+        CHECK(k5256Value(S + "S [1:0][1:0]", "'{default:'{default:1'b1}}") == "ffffffffff");
+        CHECK(k5256Value(SA + "S [1:0]", "'{default:'{default:1'b1}}") == "ffffff");
+
+        CHECK(k5256Value(S + "struct {S [1:0] a;}", "'{default:'{default:1'b1}}") == "fffff");
+
+        // The pattern applies at a struct in an unpacked type.
+        CHECK(k5256Value(S + "struct {S a, b;}", "'{default:'{default:1'b1}}") == "40501");
+        CHECK(k5256Value(SA + "struct {S a, b;}", "'{default:'{default:1'b1}}") == "501501");
+
+        // The members have values of their own, or the enum gets its own type.
+        CHECK(k5256Value(S + "S [1:0]", "'{default:'{1'b1, 8'h5}}") == "41505");
+        CHECK(k5256Value(S + "S [1:0]", "'{default:'{2{1'b1}}}") == "40501");
+        CHECK(k5256Value(S + "S [1:0]", "'{default:'{U:2'b10, default:1'b1}}") == "80601");
+        CHECK(k5256Value(type + "U [1:0][1:0]", "'{default:'{default:B}}") == "55");
+        CHECK(k5256Value(type + "U [1:0][1:0]", "'{default:'{default:U'(2'b01)}}") == "55");
+        CHECK(k5256Value(S + "S [1:0]", "'{default:'{default:B}}") == "40501");
+    }
+
+    CHECK(k5256Value(U + "U [1:0][1:0]", "'{default:'{logic:1'b1}}") ==
+          "AssignmentPatternMissingElements");
+    const std::string V = "union packed {logic [1:0] e; bit [1:0] b;} U; typedef ";
+    CHECK(k5256Value(V + "U [1:0][1:0]", "'{default:'{default:1'b1}}") == "55");
+    CHECK(k5256Value(V + "struct packed {U u; b_t d;} S; typedef S [1:0]",
+                     "'{default:'{default:1'b1}}") == "40501");
+}
+
 TEST_CASE("Assignment pattern unused default is still error checked") {
     auto tree = SyntaxTree::fromText(R"(
 typedef logic [7:0] RT[2];
