@@ -1270,11 +1270,303 @@ static bool isUntypedPatternSyntax(const ExpressionSyntax& syntax) {
            !expr->as<AssignmentPatternExpressionSyntax>().type;
 }
 
+// Calls the function with the types of the elements of a packed struct or array until it returns
+// true. The elements of an array have one type, so that one is passed once.
+static bool anyPackedElement(const Type& type, function_ref<bool(const Type&)> func) {
+    auto& ct = type.getCanonicalType();
+    if (ct.kind == SymbolKind::PackedStructType) {
+        for (auto& field : ct.as<PackedStructType>().membersOfType<FieldSymbol>()) {
+            if (func(field.getType()))
+                return true;
+        }
+        return false;
+    }
+    return ct.kind == SymbolKind::PackedArrayType && func(*ct.getArrayElementType());
+}
+
+// SVMake K-5256 -- checks whether a type key matches something within a packed type. The bits of a
+// simple bit vector count too: tools disagree about a key such as `logic` there, and the default is
+// then taken at the vector, as before.
+static bool typeKeyMatchesInside(
+    const Type& type,
+    std::span<const StructuredAssignmentPatternExpression::TypeSetter> typeSetters) {
+
+    auto matches = [&](const Type& inner) {
+        return std::ranges::any_of(typeSetters,
+                                   [&](auto& setter) {
+                                       return setter.type && inner.isMatching(*setter.type);
+                                   }) ||
+               typeKeyMatchesInside(inner, typeSetters);
+    };
+
+    if (typeSetters.empty())
+        return false;
+
+    return anyPackedElement(type, matches);
+}
+
+static bool hasEnumInside(const Type& type, bool inUnions) {
+    auto visit = [&](const Type& inner) {
+        return inner.isEnum() || hasEnumInside(inner, inUnions);
+    };
+
+    auto& ct = type.getCanonicalType();
+    if (ct.kind == SymbolKind::PackedUnionType) {
+        return inUnions &&
+               std::ranges::any_of(ct.as<PackedUnionType>().membersOfType<FieldSymbol>(),
+                                   [&](auto& field) { return visit(field.getType()); });
+    }
+    return anyPackedElement(ct, visit);
+}
+
+static const AssignmentPatternSyntax& getUntypedPattern(const ExpressionSyntax& syntax) {
+    const ExpressionSyntax* expr = &syntax;
+    while (expr->kind == SyntaxKind::ParenthesizedExpression)
+        expr = expr->as<ParenthesizedExpressionSyntax>().expression;
+    return *expr->as<AssignmentPatternExpressionSyntax>().pattern;
+}
+
+// The name of a member as a key can only be meant for this struct.
+static bool isMemberKey(const PackedStructType& type, const ExpressionSyntax& key) {
+    return key.kind == SyntaxKind::IdentifierName &&
+           type.find(key.as<IdentifierNameSyntax>().identifier.valueText());
+}
+
+// Binds a type or index key; null if it is wrong. An unknown name is left to the struct to report.
+static const Expression* bindPatternKey(const ASTContext& context, const ExpressionSyntax& key) {
+    if (key.kind == SyntaxKind::IdentifierName &&
+        !Lookup::unqualified(*context.scope,
+                             key.as<IdentifierNameSyntax>().identifier.valueText())) {
+        return nullptr;
+    }
+
+    auto& expr = Expression::bind(key, context, ASTFlags::AllowDataType);
+    return expr.bad() ? nullptr : &expr;
+}
+
+// SVMake K-5256 -- checks whether an untyped pattern, applied at the given packed struct, has index
+// keys that all lie inside its number of members. Tools are split 2-2 about that: two refuse it,
+// two run it, with different values. Three of the four refuse a key outside that number.
+static bool hasOnlyMemberIndices(const ASTContext& context, const Type& type,
+                                 const ExpressionSyntax& syntax) {
+    auto& ct = type.getCanonicalType();
+    auto& pattern = getUntypedPattern(syntax);
+    if (ct.kind != SymbolKind::PackedStructType ||
+        pattern.kind != SyntaxKind::StructuredAssignmentPattern) {
+        return false;
+    }
+
+    auto& structType = ct.as<PackedStructType>();
+    auto fields = structType.membersOfType<FieldSymbol>();
+    const auto numFields = std::ranges::distance(fields.begin(), fields.end());
+
+    bool found = false;
+    for (auto item : pattern.as<StructuredAssignmentPatternSyntax>().items) {
+        if (item->key->kind == SyntaxKind::DefaultPatternKeyExpression)
+            continue;
+
+        if (isMemberKey(structType, *item->key))
+            return false;
+
+        auto key = bindPatternKey(context, *item->key);
+        if (!key)
+            return false;
+
+        if (key->kind != ExpressionKind::DataType) {
+            auto value = context.tryEval(*key);
+            auto index = value.isInteger() ? value.integer().as<int64_t>() : std::nullopt;
+            if (!index || *index < 0 || *index >= numFields)
+                return false;
+            found = true;
+        }
+    }
+    return found;
+}
+
+// Returns the type of the elements below all the packed dimensions, or the type itself.
+static const Type& getPackedElementType(const Type& type) {
+    const Type* elem = &type.getCanonicalType();
+    while (elem->kind == SymbolKind::PackedArrayType && !elem->isSimpleBitVector())
+        elem = &elem->getArrayElementType()->getCanonicalType();
+    return *elem;
+}
+
+// SVMake K-5256 -- checks whether an untyped pattern, applied at the given packed array of simple
+// bit vectors, has a type key for the bits of a vector that would otherwise take the default. Tools
+// are split 2-2 about that key: two give the vector the default, two give each bit the key's value.
+// At a packed struct three of the four take the default, so that is not meant.
+static bool hasKeyForVectorBits(const ASTContext& context, const Type& type,
+                                const ExpressionSyntax& syntax) {
+    auto& ct = type.getCanonicalType();
+    auto& vector = getPackedElementType(ct);
+    auto& pattern = getUntypedPattern(syntax);
+    if (ct.kind != SymbolKind::PackedArrayType || vector.kind != SymbolKind::PackedArrayType ||
+        &vector == &ct || pattern.kind != SyntaxKind::StructuredAssignmentPattern) {
+        return false;
+    }
+
+    size_t numIndices = 0;
+    bool found = false;
+    for (auto item : pattern.as<StructuredAssignmentPatternSyntax>().items) {
+        if (item->key->kind == SyntaxKind::DefaultPatternKeyExpression)
+            continue;
+
+        auto key = bindPatternKey(context, *item->key);
+        if (!key)
+            return false;
+
+        if (key->kind != ExpressionKind::DataType) {
+            numIndices++;
+            continue;
+        }
+
+        // A key for the vector, or for an array of them, goes before the default there.
+        const Type* elem = &ct;
+        do {
+            elem = &elem->getArrayElementType()->getCanonicalType();
+            if (elem->isMatching(*key->type))
+                return false;
+        } while (elem != &vector);
+        found |= vector.getArrayElementType()->isMatching(*key->type);
+    }
+    return found && numIndices < ct.getFixedRange().width();
+}
+
+// Checks whether a value of the given type gives an enum inside a packed union another type.
+static bool unionHasOtherEnum(const Type& type, const Type& valueType) {
+    if (type.isMatching(valueType))
+        return false;
+
+    auto& ct = type.getCanonicalType();
+    auto visit = [&](const Type& inner) { return unionHasOtherEnum(inner, valueType); };
+    if (ct.kind == SymbolKind::PackedUnionType) {
+        return std::ranges::any_of(ct.as<PackedUnionType>().membersOfType<FieldSymbol>(),
+                                   [&](auto& field) { return visit(field.getType()); });
+    }
+    return ct.isEnum() || anyPackedElement(ct, visit);
+}
+
+// SVMake K-5256 -- checks whether an untyped pattern, applied at the given packed struct or array,
+// gives an enum inside a value of another type [6.19.3]. Tools are split 2-2 about that: two refuse
+// it, two only warn. A pattern that is wrong there for another reason, such as its number of
+// elements, is not meant. A default for an enum in a packed union counts if that type, or the
+// target of the pattern around this one, is a packed array; for a struct in an unpacked array three
+// of the four tools give such a union the value.
+static bool givesEnumOtherType(const ASTContext& context, const Type& type, const Type& outerTarget,
+                               const ExpressionSyntax& syntax) {
+    auto& ct = type.getCanonicalType();
+    const bool isArray = ct.kind == SymbolKind::PackedArrayType;
+    const bool inUnions = isArray ||
+                          outerTarget.getCanonicalType().kind == SymbolKind::PackedArrayType;
+    if (!hasEnumInside(ct, inUnions))
+        return false;
+
+    auto isUnion = [&](const Type& target) {
+        return target.getCanonicalType().kind == SymbolKind::PackedUnionType;
+    };
+
+    // For a value that is meant for one element; a member of a struct that is a union takes it.
+    auto isOtherType = [&](const Type& target, const ExpressionSyntax& value) {
+        const bool elemIsUnion = isArray && isUnion(target);
+        if ((!target.isEnum() && !elemIsUnion) || isUntypedPatternSyntax(value))
+            return false;
+        auto& bound = Expression::bind(value, context);
+        if (bound.bad())
+            return false;
+        return elemIsUnion ? unionHasOtherEnum(target, *bound.type)
+                           : !target.isAssignmentCompatible(*bound.type);
+    };
+
+    // Checks the values of a pattern without keys, which are repeated to fill the type.
+    auto checkInOrder = [&](const SeparatedSyntaxList<ExpressionSyntax>& items, uint64_t count) {
+        size_t index = 0;
+        bool found = false;
+        auto visit = [&](const Type& elem) {
+            if (index < items.size() * count)
+                found |= isOtherType(elem, *items[index % items.size()]);
+            index++;
+            return false;
+        };
+
+        if (isArray) {
+            if (ct.getFixedRange().width() != items.size() * count)
+                return false;
+            for (size_t i = 0; i < items.size(); i++)
+                visit(*ct.getArrayElementType());
+            return found;
+        }
+
+        anyPackedElement(ct, visit);
+        return found && index == items.size() * count;
+    };
+
+    auto& pattern = getUntypedPattern(syntax);
+    if (pattern.kind == SyntaxKind::SimpleAssignmentPattern)
+        return checkInOrder(pattern.as<SimpleAssignmentPatternSyntax>().items, 1);
+
+    if (pattern.kind == SyntaxKind::ReplicatedAssignmentPattern) {
+        auto& repl = pattern.as<ReplicatedAssignmentPatternSyntax>();
+        auto count = context.evalInteger(*repl.countExpr);
+        return count && *count > 0 && checkInOrder(repl.items, uint64_t(*count));
+    }
+
+    SmallVector<const Type*> typeKeys;
+    const ExpressionSyntax* defaultSyntax = nullptr;
+    size_t numIndices = 0;
+    bool found = false;
+    for (auto item : pattern.as<StructuredAssignmentPatternSyntax>().items) {
+        if (item->key->kind == SyntaxKind::DefaultPatternKeyExpression) {
+            defaultSyntax = item->expr;
+            continue;
+        }
+
+        if (!isArray && isMemberKey(ct.as<PackedStructType>(), *item->key))
+            return false;
+
+        auto key = bindPatternKey(context, *item->key);
+        if (!key)
+            return false;
+
+        if (key->kind == ExpressionKind::DataType) {
+            typeKeys.push_back(key->type);
+        }
+        else {
+            if (!isArray)
+                return false;
+            numIndices++;
+            found |= isOtherType(*ct.getArrayElementType(), *item->expr);
+        }
+    }
+
+    if (found || !defaultSyntax || isUntypedPatternSyntax(*defaultSyntax) ||
+        (isArray && numIndices >= ct.getFixedRange().width())) {
+        return found;
+    }
+
+    auto& value = Expression::bind(*defaultSyntax, context);
+    if (value.bad())
+        return false;
+
+    auto reachesEnum = [&](auto& self, const Type& target) -> bool {
+        if (target.isMatching(*value.type) ||
+            std::ranges::any_of(typeKeys, [&](auto key) { return target.isMatching(*key); })) {
+            return false;
+        }
+        if (inUnions && isUnion(target))
+            return unionHasOtherEnum(target, *value.type);
+        return target.isEnum() ||
+               anyPackedElement(target, [&](const Type& inner) { return self(self, inner); });
+    };
+    return anyPackedElement(ct, [&](const Type& inner) {
+        return reachesEnum(reachesEnum, inner);
+    });
+}
+
 static const Expression* matchElementValue(
     const ASTContext& context, const Type& elementType, const FieldSymbol* targetField,
     const Type& assignmentTargetType, const StructuredAssignmentPatternSyntax& syntax,
     std::span<const StructuredAssignmentPatternExpression::TypeSetter> typeSetters,
-    const Expression* defaultSetter) {
+    const Expression* defaultSetter, bool patternToBits = false) {
 
     // Every element in the array or structure must be covered by one of:
     // index:value      -- recorded in the indexMap (handled only at the top level, not here)
@@ -1320,6 +1612,24 @@ static const Expression* matchElementValue(
             return &Expression::bindRValue(elementType, *defaultSyntax, {}, context);
         }
 
+        // SVMake K-5256: the same goes for a packed struct and a packed array.
+        // A type key that matches something inside goes first [10.9.1, 10.9.2], so the descent
+        // goes on for it. If an enum inside would get a value of another type, an index key names
+        // a member by its position, or a type key names the bits of the vectors in an array, each
+        // simple bit vector and enum below takes the pattern for its bits, as before: tools are
+        // split.
+        auto& ct = elementType.getCanonicalType();
+        if (!patternToBits && isUntypedPatternSyntax(*defaultSyntax) &&
+            (ct.kind == SymbolKind::PackedStructType || ct.kind == SymbolKind::PackedArrayType) &&
+            !typeKeyMatchesInside(ct, typeSetters)) {
+            if (!hasOnlyMemberIndices(context, ct, *defaultSyntax) &&
+                !hasKeyForVectorBits(context, ct, *defaultSyntax) &&
+                !givesEnumOtherType(context, ct, assignmentTargetType, *defaultSyntax)) {
+                return &Expression::bindRValue(elementType, *defaultSyntax, {}, context);
+            }
+            patternToBits = true;
+        }
+
         if (elementType.isSimpleBitVector())
             return &Expression::bindRValue(elementType, *defaultSyntax, {}, context);
     }
@@ -1340,7 +1650,7 @@ static const Expression* matchElementValue(
                 return nullptr;
 
             auto elemExpr = matchElementValue(context, type, &field, assignmentTargetType, syntax,
-                                              typeSetters, defaultSetter);
+                                              typeSetters, defaultSetter, patternToBits);
             if (!elemExpr)
                 return nullptr;
 
@@ -1358,7 +1668,8 @@ static const Expression* matchElementValue(
         SLANG_ASSERT(nestedElemType);
 
         auto elemExpr = matchElementValue(context, *nestedElemType, targetField,
-                                          assignmentTargetType, syntax, typeSetters, defaultSetter);
+                                          assignmentTargetType, syntax, typeSetters, defaultSetter,
+                                          patternToBits);
         if (!elemExpr)
             return nullptr;
 
