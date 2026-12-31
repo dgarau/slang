@@ -230,6 +230,16 @@ public:
     BufferOrError readSource(const std::filesystem::path& path,
                              const SourceLibrary* library = nullptr, uint64_t sortKey = UINT64_MAX);
 
+    /// Asked for a quoted `include of a name that no searched directory has an entry of:
+    /// the file to read instead, or an empty path, which leaves the include unfound.
+    using FallbackHeader = std::filesystem::path (*)(std::string_view path);
+
+    /// Sets the fallback for every source manager of the process. Null, the default, asks
+    /// nobody. It is asked after the including file's directory, the include directories and
+    /// the library's ones, in either search order. An entry of that name that cannot be read
+    /// (no permission, a dangling link, a directory) is the user's too: the include fails.
+    static void setFallbackHeader(FallbackHeader fallback);
+
     /// Read in a header file from disk.
     BufferOrError readHeader(std::string_view path, SourceLocation includedFrom,
                              const SourceLibrary* library, bool isSystemPath,

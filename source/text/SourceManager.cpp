@@ -7,6 +7,7 @@
 //------------------------------------------------------------------------------
 #include "slang/text/SourceManager.h"
 
+#include <algorithm>
 #include <string>
 
 #include "slang/diagnostics/Diagnostics.h"
@@ -21,6 +22,11 @@ namespace fs = std::filesystem;
 namespace slang {
 
 static const fs::path emptyPath;
+static std::atomic<SourceManager::FallbackHeader> fallbackHeader = nullptr;
+
+void SourceManager::setFallbackHeader(FallbackHeader fallback) {
+    fallbackHeader = fallback;
+}
 
 SourceManager::SourceManager() {
     // add a dummy entry to the start of the directory list so that our file IDs line up
@@ -622,6 +628,23 @@ SourceManager::BufferOrError SourceManager::readHeader(
         auto result = openCached(*currFileDir / p, includedFrom, library);
         if (result)
             return result;
+    }
+
+    if (auto fallback = fallbackHeader.load()) {
+        // Only for a name the user has nothing of. Anything but "not found" counts as an entry,
+        // a status that cannot be read as well.
+        auto named = [&](const fs::path& dir) {
+            std::error_code ec;
+            return fs::symlink_status(dir / p, ec).type() != fs::file_type::not_found;
+        };
+        bool theirs = (currFileDir && named(*currFileDir)) ||
+                      std::ranges::any_of(additionalIncludePaths, named) ||
+                      (library && std::ranges::any_of(library->includeDirs, named)) ||
+                      std::ranges::any_of(userDirectories, named);
+        if (!theirs) {
+            if (auto file = fallback(path); !file.empty())
+                return openCached(file, includedFrom, library);
+        }
     }
 
     return nonstd::make_unexpected(make_error_code(std::errc::no_such_file_or_directory));
