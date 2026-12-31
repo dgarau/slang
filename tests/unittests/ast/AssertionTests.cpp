@@ -1894,11 +1894,42 @@ endmodule
     test("(b intersect a[->0])[*0:1]", diag::SeqEmptyMatch);
     test("(b ##0 a[*0])[*0:1] |-> c", diag::SeqOnlyEmpty);
     test("((b ##0 a[*0])[*0:$] ##1 a[*0]) |-> c", diag::SeqOnlyEmpty);
-    test("(1'b0 ##1 a)[*0:1] ##1 b |-> c", diag::SeqNoMatch);
+    test("(1'b0 ##1 a)[*0:1] ##1 b |-> c");
     test("((1'b0[*0:1] ##1 a) or (b intersect a[->0])) |-> c");
     test("(1'b0 or (b intersect a[->0]))[*0] |-> c", diag::SeqOnlyEmpty);
     test("(1'b0 or 1'b0) |-> c", diag::SeqNoMatch);
     test("((a intersect ##2 b) or (b intersect a[->0])) |-> c", diag::SeqNoMatch);
+
+    // SVMake K-5100: 1'b0[*0:1] has the empty match (16.9.2), and with that the whole can have one.
+    test("(1'b0[*0:1] ##1 a) |-> c");
+    test("(1'b0[*0] ##1 a) |-> c");
+    test("(1'b0[*] ##1 a) |-> c");
+    test("(1'b0[->0:2] ##1 a) |-> c");
+    test("((1'b0)[*0:1] ##1 a) |-> c");
+    test("(a ##1 1'b0[*0:1]) |-> c");
+    test("(1'b0[*0:1] ##1 1'b0[*0:1] ##1 a) |-> c");
+    test("((1'b0[*0:1] or a) ##1 b) |-> c");
+    test("(1'b0[*0:1] or a) |-> c");
+    test("1'b0[*0:1] |=> c");
+    test("1'b0[*0:1] ##1 a");
+
+    // It has no other, so where that is no match of the whole, that never matches.
+    test("(1'b0[*0:1] ##0 a) |-> c", diag::SeqNoMatch);
+    test("(1'b0[*1:2] ##1 a) |-> c", diag::SeqNoMatch);
+    test("(1'b0[*0:1] intersect a) |-> c", diag::SeqNoMatch);
+    test("(1'b0[*0:1] ##1 1'b0[*0:1] ##0 a) |-> c", diag::SeqNoMatch);
+
+    // And where only the empty one is left, that is a warning still, not the error for a[*0].
+    test("(1'b0)[*0:1] |-> c", diag::SeqNoMatch);
+    test("(1'b0[*0:1] or 1'b0[*0:1]) |-> c", diag::SeqNoMatch);
+    test("(1'b0[*0:1] or 1'b0) |-> c", diag::SeqNoMatch);
+    test("(1'b0[*0:1] ##1 1'b0[*0:1]) |-> c", diag::SeqNoMatch);
+    test("(1'b0[*0:1] ##1 a[*0]) |-> c", diag::SeqNoMatch);
+    test("(1'b0[*0:1] and 1'b0[*0:1]) |-> c", diag::SeqNoMatch);
+    test("(1'b0 ##1 a)[*0:1] |-> c", diag::SeqNoMatch);
+    test("1'b0[*0:1]", diag::SeqNoMatch);
+    test("(1'b0[*0:1] or 1'b0[*0:1])", diag::SeqNoMatch);
+    test("(a[*0:1] or 1'b0)", diag::SeqEmptyMatch);
 }
 
 TEST_CASE("Sequence nondegeneracy tests 3") {

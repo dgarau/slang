@@ -158,6 +158,15 @@ static void enforceNondegeneracy(const AssertionExpr& expr, const ASTContext& co
 
     const auto seqNondegen = expr.checkNondegeneracy();
     const auto seqNondegenSt = seqNondegen.status;
+
+    // A constant false part often comes from a parameter, so where nothing but its zero
+    // repetitions leaves the empty match, that gets the warning for no match and not an error.
+    auto addFalseWarning = [&] {
+        auto range = seqNondegen.falseRange;
+        auto& diag = context.addDiag(diag::SeqNoMatch, syntax.sourceRange());
+        diag.addNote(diag::NoteAlwaysFalse, range.start() ? range : syntax.sourceRange());
+    };
+
     if (seqNondegenSt.has(NondegeneracyStatus::AdmitsNoMatch)) {
         auto range = seqNondegen.noMatchRange;
         if (!range.start())
@@ -172,12 +181,20 @@ static void enforceNondegeneracy(const AssertionExpr& expr, const ASTContext& co
         }
     }
     else if (nondegRequirement == NR::OverlapOp) {
-        if (seqNondegenSt.has(NondegeneracyStatus::AcceptsOnlyEmpty))
-            context.addDiag(diag::SeqOnlyEmpty, syntax.sourceRange());
+        if (seqNondegenSt.has(NondegeneracyStatus::AcceptsOnlyEmpty)) {
+            if (seqNondegen.hasFalsePart)
+                addFalseWarning();
+            else
+                context.addDiag(diag::SeqOnlyEmpty, syntax.sourceRange());
+        }
     }
     else if (nondegRequirement != NR::NonOverlapOp && nondegRequirement != NR::CoverSequence) {
-        if (seqNondegenSt.has(NondegeneracyStatus::AdmitsEmpty))
-            context.addDiag(diag::SeqEmptyMatch, syntax.sourceRange());
+        if (seqNondegenSt.has(NondegeneracyStatus::AdmitsEmpty)) {
+            if (seqNondegen.needsFalsePart)
+                addFalseWarning();
+            else
+                context.addDiag(diag::SeqEmptyMatch, syntax.sourceRange());
+        }
     }
 }
 
@@ -740,11 +757,23 @@ AssertionExpr::NondegeneracyCheckResult SimpleAssertionExpr::checkNondegeneracyI
     // If simple sequence expression can be evaluated to false
     // then it admits no possible match, unless it is repeated b[=0:n]:
     // that also matches where b is false (F.3.4.2.3; SVMake K-208).
+    // Repeated b[*0:n] or b[->0:n] it has the empty match and no other (16.9.2; SVMake K-5100).
     NondegeneracyCheckResult result;
-    const bool matchesWhereFalse = repetition &&
-                                   repetition->kind == SequenceRepetition::Nonconsecutive &&
-                                   repetition->range.min == 0;
+    const bool isZeroTimes = repetition && repetition->range.min == 0;
+    const bool matchesWhereFalse = isZeroTimes &&
+                                   repetition->kind == SequenceRepetition::Nonconsecutive;
     if (isNullExpr && !matchesWhereFalse) {
+        result.hasFalsePart = result.needsFalsePart = true;
+        if (syntax)
+            result.falseRange = syntax->sourceRange();
+
+        if (isZeroTimes) {
+            result.status = NondegeneracyStatus::AdmitsEmpty |
+                            NondegeneracyStatus::AcceptsOnlyEmpty;
+            result.length = SequenceRange{0, 0};
+            return result;
+        }
+
         result.status |= NondegeneracyStatus::AdmitsNoMatch;
         if (syntax) {
             result.noMatchRange = syntax->sourceRange();
@@ -763,6 +792,15 @@ AssertionExpr::NondegeneracyCheckResult SimpleAssertionExpr::checkNondegeneracyI
         auto& aie = expr.as<AssertionInstanceExpression>();
         if (aie.type->isSequenceType()) {
             const auto body = aie.body.checkNondegeneracy();
+            if (isZeroTimes && body.status.has(NondegeneracyStatus::AdmitsNoMatch)) {
+                // As above; whatever the reason is, it is only a warning here.
+                result.hasFalsePart = result.needsFalsePart = true;
+                result.falseRange = body.hasFalsePart ? body.falseRange : body.noMatchRange;
+                result.status |= NondegeneracyStatus::AcceptsOnlyEmpty;
+                result.length = SequenceRange{0, 0};
+                return result;
+            }
+
             result |= body;
             if (body.length)
                 length = *body.length;
@@ -777,6 +815,10 @@ AssertionExpr::NondegeneracyCheckResult SimpleAssertionExpr::checkNondegeneracyI
             repetition->range.max == 0u) {
             length.max = 0;
         }
+
+        // See SequenceWithMatchExpr.
+        if (repetition->range.max == 0u)
+            result.hasFalsePart = result.needsFalsePart;
     }
 
     result.length = length;
@@ -919,8 +961,8 @@ AssertionExpr::NondegeneracyCheckResult SequenceConcatExpr::checkNondegeneracyIm
     auto left = elements.begin();
     SLANG_ASSERT(left != elements.end());
 
-    auto leftNondegen = left->sequence->checkNondegeneracy();
-    auto leftNondegenSt = leftNondegen.status;
+    const auto leftNondegen = left->sequence->checkNondegeneracy();
+    const auto leftNondegenSt = leftNondegen.status;
 
     ConcatLength length;
     length.add(left->delay, leftNondegen.length);
@@ -928,6 +970,7 @@ AssertionExpr::NondegeneracyCheckResult SequenceConcatExpr::checkNondegeneracyIm
     if (left->delay.min != 0 || !leftNondegenSt.has(NondegeneracyStatus::AdmitsEmpty))
         admitsEmpty = false;
 
+    result.addFalsePart(leftNondegen);
     if (leftNondegenSt.has(NondegeneracyStatus::AdmitsNoMatch)) {
         admitsNoMatch = true;
         result.noMatchRange = leftNondegen.noMatchRange;
@@ -937,7 +980,9 @@ AssertionExpr::NondegeneracyCheckResult SequenceConcatExpr::checkNondegeneracyIm
     // See SystemVerilog LRM sections 16.9.2.1 and F.3.4.2.2 for details
     for (auto right = left + 1; right != elements.end(); ++right) {
         const auto rightNondegen = right->sequence->checkNondegeneracy();
+        const auto leftLength = length.get();
         length.add(right->delay, rightNondegen.length);
+        result.addFalsePart(rightNondegen);
 
         // Nothing but the length can change anymore.
         if (!admitsEmpty && admitsNoMatch)
@@ -967,11 +1012,10 @@ AssertionExpr::NondegeneracyCheckResult SequenceConcatExpr::checkNondegeneracyIm
             };
 
             // (empty ##0 seq) does not result in a match
-            // We need to check that case if and only if we are at the start of concat sequence
+            // We need to check that case if and only if all of the concat sequence so far is empty
             // because empty parts in the middle of concat sequence are processed by the next `if`.
             // A leading delay (##1 empty) has clock ticks of its own (SVMake K-208).
-            if (left == elements.begin() && left->delay.max == 0u && !admitsNoMatch &&
-                leftNondegenSt.has(NondegeneracyStatus::AcceptsOnlyEmpty)) {
+            if (!admitsNoMatch && leftLength && leftLength->max == 0u) {
                 admitsNoMatch = true;
                 setNoMatchRange();
             }
@@ -987,7 +1031,6 @@ AssertionExpr::NondegeneracyCheckResult SequenceConcatExpr::checkNondegeneracyIm
             admitsEmpty = false;
 
         left = right;
-        leftNondegenSt = rightNondegenSt;
     }
 
     if (admitsEmpty)
@@ -1149,11 +1192,10 @@ AssertionExpr& SequenceWithMatchExpr::fromSyntax(const ParenthesizedSequenceExpr
 }
 
 // A sequence that has no match, repeated from zero times, still has the empty match and only that
-// one (SVMake K-208). An always false one does not count here: it keeps its "no match", since that
-// is hardly ever meant, and since a part of it like 1'b0[*0:1] may have the empty match.
+// one (SVMake K-208, K-5100).
 static bool matchesOnlyZeroTimes(const AssertionExpr::NondegeneracyCheckResult& operand,
                                  const std::optional<SequenceRepetition>& repetition) {
-    return repetition && repetition->range.min == 0 && !operand.isAlwaysFalse &&
+    return repetition && repetition->range.min == 0 &&
            operand.status.has(NondegeneracyStatus::AdmitsNoMatch);
 }
 
@@ -1166,13 +1208,19 @@ AssertionExpr::NondegeneracyCheckResult SequenceWithMatchExpr::checkNondegenerac
     if (matchesOnlyZeroTimes(operand, repetition)) {
         result.status |= NondegeneracyStatus::AcceptsOnlyEmpty;
         result.length = SequenceRange{0, 0};
-        return result;
+        result.addFalsePart(operand);
+    }
+    else {
+        result |= operand;
+        result.length = operand.length;
+        if (result.length && repetition)
+            result.length = repetition->applyTo(*result.length);
     }
 
-    result |= operand;
-    result.length = operand.length;
-    if (result.length && repetition)
-        result.length = repetition->applyTo(*result.length);
+    // With [*0] the whole is empty whatever the operand is, so a constant false part
+    // that the operand can do without is no reason for it.
+    if (repetition && repetition->range.max == 0u)
+        result.hasFalsePart = result.needsFalsePart;
     return result;
 }
 
@@ -1464,6 +1512,8 @@ AssertionExpr::NondegeneracyCheckResult BinaryAssertionExpr::checkNondegeneracyI
 
     NondegeneracyCheckResult res;
     res.length = combineLengths(op, leftLen, rightLen);
+    res.addFalsePart(leftNondegen);
+    res.addFalsePart(rightNondegen);
 
     auto joinNoMatchReasons = [&] {
         if (leftAdmitsNoMatch) {
@@ -1486,13 +1536,19 @@ AssertionExpr::NondegeneracyCheckResult BinaryAssertionExpr::checkNondegeneracyI
             if (leftAdmitsEmpty || rightAdmitsEmpty)
                 res.status |= NondegeneracyStatus::AdmitsEmpty;
 
+            res.needsFalsePart = leftNondegen.needsFalsePart && rightNondegen.needsFalsePart;
+
             // In case of `or` full sequence is no match if and only if both parts are no match.
-            // A constant false part may still have the empty match (1'b0[*0:1] has the warning
-            // all the same), so together with another reason it is not certain (SVMake K-208).
-            if (leftAdmitsNoMatch && rightAdmitsNoMatch &&
-                leftNondegen.isAlwaysFalse == rightNondegen.isAlwaysFalse) {
+            // A constant false part that is one adds no length either.
+            if (leftAdmitsNoMatch && rightAdmitsNoMatch) {
                 res.status |= NondegeneracyStatus::AdmitsNoMatch;
                 joinNoMatchReasons();
+            }
+            else if (leftAdmitsNoMatch && leftNondegen.hasFalsePart) {
+                res.length = rightLen;
+            }
+            else if (rightAdmitsNoMatch && rightNondegen.hasFalsePart) {
+                res.length = leftLen;
             }
             break;
         }
