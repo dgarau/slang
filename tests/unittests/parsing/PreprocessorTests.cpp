@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Test.h"
+#include <fstream>
 
 #include "slang/diagnostics/PreprocessorDiags.h"
 #include "slang/driver/Driver.h"
@@ -55,6 +56,95 @@ TEST_CASE("Include File") {
     CHECK(token.kind == TokenKind::StringLiteral);
     CHECK(token.valueText() == "test string");
     CHECK_DIAGNOSTICS_EMPTY;
+}
+
+TEST_CASE("Fallback header is read only when no directory has the file") {
+    static const auto stand_in = fs::path(findTestDir()) / "local.svh";
+    SourceManager::setFallbackHeader([](std::string_view path) {
+        return path == "include_once.svh" || path == "only_fallback.svh" ? stand_in : fs::path();
+    });
+
+    auto read = [](std::string_view text, bool incDirFirst) {
+        diagnostics.clear();
+        SourceManager sm;
+        CHECK(!sm.addUserDirectories(findTestDir()));
+        sm.setIncDirFirst(incDirFirst);
+        Preprocessor preprocessor(sm, alloc, diagnostics);
+        preprocessor.pushSource(sm.assignText(text));
+        while (preprocessor.next().kind != TokenKind::EndOfFile) {
+        }
+        auto ids = sm.getAllBuffers();
+        return ids.size() > 1 ? sm.getFullPath(ids[1]).filename().string() : std::string();   // [0] is the text
+    };
+
+    // include_once.svh is in the include directory: the fallback does not hide it.
+    for (bool incDirFirst : {false, true}) {
+        CHECK(read("`include \"include_once.svh\"\n", incDirFirst) == "include_once.svh");
+        CHECK(diagnostics.empty());
+        CHECK(read("`include \"only_fallback.svh\"\n", incDirFirst) == "local.svh");
+        CHECK(diagnostics.empty());
+        read("`include \"neither.svh\"\n", incDirFirst);
+        REQUIRE(!diagnostics.empty());
+        CHECK(diagnostics[0].code == diag::CouldNotOpenIncludeFile);
+    }
+
+    // A system include does not ask it.
+    read("`include <only_fallback.svh>\n", false);
+    REQUIRE(!diagnostics.empty());
+    CHECK(diagnostics[0].code == diag::CouldNotOpenIncludeFile);
+
+    SourceManager::setFallbackHeader(nullptr);
+    read("`include \"only_fallback.svh\"\n", false);
+    REQUIRE(!diagnostics.empty());
+    CHECK(diagnostics[0].code == diag::CouldNotOpenIncludeFile);
+}
+
+TEST_CASE("Fallback header is not read when the user has an entry of that name") {
+    static const auto stand_in = fs::path(findTestDir()) / "local.svh";
+    SourceManager::setFallbackHeader([](std::string_view) { return stand_in; });
+
+    const auto root = fs::temp_directory_path() / "slang_fallback_entry";
+    for (auto kind : {"unreadable", "dangling", "directory"}) {
+        for (bool beside : {false, true}) {
+            for (bool incDirFirst : {false, true}) {
+                fs::remove_all(root);
+                fs::create_directories(root / "src");
+                fs::create_directories(root / "inc");
+                const auto entry = root / (beside ? "src" : "inc") / "theirs.svh";
+                std::error_code ec;
+                if (kind == std::string_view("unreadable")) {
+                    std::ofstream(entry) << "int a;\n";
+                    fs::permissions(entry, fs::perms::none);
+                    if (std::ifstream(entry).good())
+                        continue; // permissions do not bind this user
+                }
+                else if (kind == std::string_view("dangling")) {
+                    fs::create_symlink(root / "nowhere", entry, ec);
+                    if (ec)
+                        continue; // no symbolic links here
+                }
+                else {
+                    fs::create_directory(entry);
+                }
+
+                INFO(kind << " beside=" << beside << " incDirFirst=" << incDirFirst);
+                diagnostics.clear();
+                SourceManager sm;
+                CHECK(!sm.addUserDirectories((root / "inc").string()));
+                sm.setIncDirFirst(incDirFirst);
+                Preprocessor preprocessor(sm, alloc, diagnostics);
+                preprocessor.pushSource(sm.assignText((root / "src" / "t.sv").string(),
+                                                      "`include \"theirs.svh\"\n"));
+                while (preprocessor.next().kind != TokenKind::EndOfFile) {
+                }
+                REQUIRE(!diagnostics.empty());
+                CHECK(diagnostics[0].code == diag::CouldNotOpenIncludeFile);
+                CHECK(sm.getAllBuffers().size() == 1);
+            }
+        }
+    }
+    fs::remove_all(root);
+    SourceManager::setFallbackHeader(nullptr);
 }
 
 TEST_CASE("System include file") {
