@@ -2764,8 +2764,8 @@ endmodule
     CHECK(paramValue(root, "top.c.D") == 5);
     CHECK(!isShared(root, "top.b"));
 
-    // Equal values written differently still share.
-    CHECK(isShared(root, "top.c"));
+    // Two declarations are two types, however alike (K-4396).
+    CHECK(!isShared(root, "top.c"));
 
     // An absent default against a present one does not share, even when both read 0.
     CHECK(paramValue(root, "top.d.D") == 0);
