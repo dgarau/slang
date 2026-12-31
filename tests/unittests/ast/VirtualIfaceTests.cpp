@@ -695,3 +695,74 @@ TEST_CASE("A type outside of the design is the interface that arrives, from any 
     CHECK(run("instance t.c liblist lb;", g, "virtual hi v; initial v = c;", "t.v") ==
           "la BadAssignment");
 }
+
+// The codes of the diagnostics for the given source, in the order of the source.
+static std::string codesOf(std::string_view text) {
+    auto tree = SyntaxTree::fromText(text);
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    std::string result;
+    for (auto& diag : compilation.getAllDiagnostics()) {
+        if (!result.empty())
+            result += ' ';
+        result += toString(diag.code);
+    }
+    return result;
+}
+
+TEST_CASE("SVMake K-6080: a virtual interface as a type default in a definition nobody uses") {
+    const std::string i = "interface I #(int W = 1); logic x; endinterface\n";
+    const std::string t = "\nmodule t; endmodule";
+    auto run = [&](std::string_view text) { return codesOf(i + std::string(text) + t); };
+
+    CHECK(run("interface K #(parameter type V = virtual I); endinterface") == "");
+    CHECK(run("module K #(parameter int N, parameter type V = virtual I); V v; endmodule") == "");
+    CHECK(run("module K #(int N, type A = virtual I #(2), type B = A); B b; endmodule") == "");
+    CHECK(run("class C #(type X = int); X x; endclass\n"
+              "module K #(int N, type V = C#(virtual I)); V v; endmodule") == "");
+    CHECK(run("module K #(int N); module L #(int M, type V = virtual I); endmodule endmodule") ==
+          "");
+
+    // The default is still checked.
+    CHECK(run("interface K #(type V = virtual I.nomp); endinterface") == "NotAModport");
+    CHECK(run("interface K #(type V = virtual I #(.Q(1))); endinterface") ==
+          "ParameterDoesNotExist");
+
+    // A type that contains itself has no end.
+    CHECK(codesOf("interface I #(type V = virtual I); endinterface\nmodule t; endmodule") != "");
+}
+
+TEST_CASE("SVMake K-6088: interfaces that name themselves twice in their type defaults") {
+    for (std::string params :
+         {"type V = virtual I, type W = virtual I",
+          "int N = 0, type V = virtual I #(N + 1), type W = virtual I #(N + 2)"}) {
+        const std::string i = "interface I #(" + params + "); endinterface\n";
+        for (auto use : {"module t; endmodule", "module t; virtual I v; endmodule",
+                         "module t; I v(); endmodule"}) {
+            CHECK(codesOf(i + use).starts_with("RecursiveVirtualInterface"));
+        }
+    }
+}
+
+TEST_CASE("SVMake K-6087: a wrong name in a type default in a definition nobody uses") {
+    for (std::string head : {"module K #(int N, parameter type V = ",
+                             "interface K #(parameter type V = "}) {
+        const std::string tail = head[0] == 'm' ? "); V v; endmodule" : "); V v; endinterface";
+        auto run = [&](std::string_view type) {
+            return codesOf("interface I #(int W = 1); endinterface\n"
+                           "class C #(int W = 1); endclass\n" +
+                           head + std::string(type) + tail + "\nmodule t; endmodule");
+        };
+        CHECK(run("logic [undeclared:0]") == "UndeclaredIdentifier");
+        CHECK(run("undeclared") == "UndeclaredIdentifier");
+        CHECK(run("logic [a.b.c:0]") == ""); // no upward name is known here
+        CHECK(run("C#(undeclared)") == "UndeclaredIdentifier");
+        CHECK(run("virtual I #(undeclared)") == "UndeclaredIdentifier");
+        CHECK(run("struct packed { logic [undeclared:0] m; }") == "UndeclaredIdentifier");
+        CHECK(run("logic [3:0]") == "");
+    }
+
+    CHECK(codesOf("module K #(int N, type struct V = int); endmodule\nmodule t; endmodule") ==
+          "WrongLanguageVersion TypeRestrictionMismatch");
+}

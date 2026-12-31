@@ -135,6 +135,7 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
             return;
 
         symbol.checkTypeRestriction();
+        symbol.checkUnusedDefault();
         if (symbol.isOverridden())
             symbol.checkDefaultExpression();
     }

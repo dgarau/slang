@@ -129,6 +129,10 @@ public:
     DeclaredType targetType;
     ForwardTypeRestriction typeRestriction;
 
+    /// Set on a parameter of an instance that only stands for a definition nothing instantiates:
+    /// its type is invalid, and its default is still to be checked by checkUnusedDefault.
+    bool isDefaultUnchecked = false;
+
     TypeParameterSymbol(const Scope& scope, std::string_view name, SourceLocation loc, bool isLocal,
                         bool isPort, ForwardTypeRestriction typeRestriction);
 
@@ -142,6 +146,11 @@ public:
     void setTypeSyntax(const syntax::SyntaxNode& syntax);
     bool isOverridden() const;
     void checkTypeRestriction() const;
+    void checkTypeRestriction(const Type& type, const syntax::SyntaxNode& typeSyntax) const;
+
+    /// Resolves the default type of a parameter that has isDefaultUnchecked set, only to report
+    /// what is wrong with it. The instance around the parameter must have its parent by then.
+    void checkUnusedDefault() const;
 
     void serializeTo(ASTSerializer& serializer) const;
 
