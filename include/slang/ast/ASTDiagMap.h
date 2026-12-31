@@ -23,6 +23,25 @@ public:
     /// Adds a diagnostic to the map, deduplicating if needed.
     Diagnostic& add(Diagnostic diag, bool& isNew);
 
+    /// Removes the diagnostics that the given function returns true for. Returns the number of
+    /// errors that nothing is left of.
+    template<typename F>
+    size_t removeIf(F&& func) {
+        size_t errors = 0;
+        for (auto it = map.begin(); it != map.end();) {
+            const bool isError = it->second.front().isError();
+            std::erase_if(it->second, func);
+            if (it->second.empty()) {
+                errors += isError;
+                it = map.erase(it);
+            }
+            else {
+                ++it;
+            }
+        }
+        return errors;
+    }
+
     /// Coalesces all issued diagnostics into a set that is ready for presenting.
     /// If the @a sourceManager is provided it will be used to sort the diagnostics.
     Diagnostics coalesce(const SourceManager* sourceManager);

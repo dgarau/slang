@@ -402,7 +402,10 @@ ModportPortSymbol& ModportPortSymbol::fromSyntax(const ASTContext& parentContext
     result->connExpr = &expr;
     result->setType(*expr.type);
 
-    if (expr.bad()) {
+    // Every block of an interface that nobody uses is uninstantiated, which says nothing about the
+    // modport (SVMake K-6089).
+    auto body = context.scope->getContainingInstance();
+    if (expr.bad() && !(body && body->flags.has(InstanceFlags::Uninstantiated))) {
         SourceRange range;
         if (auto block = findUninstantiatedBlockName(*syntax.expr, context, range)) {
             auto& diag = context.addDiag(diag::ModportUninstantiatedBlock, range);

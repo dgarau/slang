@@ -767,6 +767,70 @@ TEST_CASE("SVMake K-6087: a wrong name in a type default in a definition nobody 
           "WrongLanguageVersion TypeRestrictionMismatch");
 }
 
+TEST_CASE("SVMake K-5906: a virtual interface type that only untaken generate blocks name") {
+    auto run = [](std::string_view members) {
+        return codesOf("interface mi #(parameter int W = 8); if (W > 4) begin : g logic x; end "
+                       "modport mp(input .x(g.x)); endinterface\n" +
+                       std::string(members));
+    };
+    const std::string bad = run("module t; virtual mi #(4) v; endmodule");
+    CHECK(bad != "");
+
+    // The block can be there to keep the parameter values out.
+    CHECK(run("module t; if (0) begin : l virtual mi #(4) v; end endmodule") == "");
+    CHECK(run("module t; if (1) begin : m end else begin : l virtual mi #(4) v; end "
+              "endmodule") == "");
+    CHECK(run("module t; for (genvar k = 0; k < 0; k++) begin : l virtual mi #(4) v; end "
+              "endmodule") == "");
+    CHECK(run("module t; if (0) begin : l class C; virtual mi #(4) v; endclass C c; end "
+              "endmodule") == "");
+
+    CHECK(run("module t; if (0) begin : l virtual mi #(4) v; end "
+              "if (0) begin : k virtual mi #(4) w; end endmodule") == "");
+
+    // Anything else that names it counts, in either order.
+    CHECK(run("module t; if (0) begin : l virtual mi #(4) v; end virtual mi #(4) w; endmodule") ==
+          bad);
+    CHECK(run("module t; virtual mi #(4) w; if (0) begin : l virtual mi #(4) v; end endmodule") ==
+          bad);
+    CHECK(run("module t; if (1) begin : l virtual mi #(4) v; end endmodule") == bad);
+    CHECK(run("module t; if (0) begin : l virtual mi #(4) v; end endmodule\n"
+              "module un #(int N); virtual mi #(4) v; endmodule") == bad);
+    CHECK(run("module un #(int N); virtual mi #(4) v; endmodule\nmodule t; endmodule") == bad);
+    CHECK(run("module un #(int N); if (0) begin : l virtual mi #(4) v; end endmodule\n"
+              "module t; endmodule") == bad);
+
+    // That goes for what only a visit of the body finds as well.
+    const std::string mv = "interface mv #(parameter int W = 8); if (W <= 4) begin : g "
+                           "initial begin int i; i.f = 1; end end endinterface\n";
+    const std::string badVisit = codesOf(mv + "module t; virtual mv #(4) v; endmodule");
+    CHECK(badVisit != "");
+    CHECK(codesOf(mv + "module t; if (0) begin : l virtual mv #(4) v; end endmodule") == "");
+    CHECK(codesOf(mv + "module t; if (0) begin : l virtual mv #(4) v; end virtual mv #(4) w; "
+                       "endmodule") == badVisit);
+
+    // An interface that nothing else uses is checked as if nobody named it.
+    CHECK(codesOf("interface mj; logic [nosuchw:0] z; endinterface\n"
+                  "module t; if (0) begin : l virtual mj v; end endmodule") ==
+          "UndeclaredIdentifier");
+    CHECK(codesOf("interface mk; logic [nosuchw:0] z; endinterface\n"
+                  "interface mj; class C; virtual mk k; endclass endinterface\n"
+                  "module t; if (0) begin : l virtual mj v; end endmodule") ==
+          "UndeclaredIdentifier VirtualIfaceHierRef");
+    CHECK(codesOf("interface mk; logic [nosuchw:0] z; endinterface\n"
+                  "interface mj; mk k[2](); endinterface\n"
+                  "module t; if (0) begin : l virtual mj v; end endmodule") ==
+          "UndeclaredIdentifier");
+    CHECK(codesOf("interface mk; logic [nosuchw:0] z; endinterface\n"
+                  "interface mj; mk k[2](); endinterface\nmodule t; endmodule") == "");
+    CHECK(codesOf("interface mk; logic [nosuchw:0] z; endinterface\n"
+                  "interface mj; if (0) begin : g mk k(); end endinterface\n"
+                  "module t; if (0) begin : l virtual mj v; end endmodule") == "");
+
+    // K-6089: no block of an interface that nobody uses is instantiated.
+    CHECK(run("module t; endmodule") == "");
+}
+
 TEST_CASE("SVMake K-5104: a bad assignment between arrays of interfaces tells the sizes") {
     auto run = [](std::string_view type, std::string_view value) {
         auto tree = SyntaxTree::fromText(fmt::format(R"(
