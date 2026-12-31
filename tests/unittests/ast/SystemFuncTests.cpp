@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Test.h"
+#include <catch2/catch_approx.hpp>
 
 #include "slang/ast/ASTVisitor.h"
 #include "slang/ast/Expression.h"
@@ -14,6 +15,8 @@
 #include "slang/ast/symbols/SubroutineSymbols.h"
 #include "slang/ast/types/Type.h"
 #include "slang/syntax/AllSyntax.h"
+
+using Catch::Approx;
 
 TEST_CASE("I/O system tasks") {
     auto tree = SyntaxTree::fromText(R"(
@@ -4141,4 +4144,63 @@ TEST_CASE("SVMake K-4508: $timeunit in a sequence or property is that of its dec
     CHECK(run("sequence s(int a); ##(id(a) + 10) 1; endsequence", "s($timeunit)") == 4);
     CHECK(run("let d(a, b = a) = b; sequence s(int a); ##(d(a) + 10) 1; endsequence",
               "s($timeunit)") == 4);
+}
+
+TEST_CASE("SVMake K-6174: a time literal in a let has the time unit of the scope of the use") {
+    auto run = [&](const std::string& lets, const std::string& expr,
+                   const std::string& scale = "1us / 1ps") {
+        auto tree = SyntaxTree::fromText("`timescale 1ns / 1ps\npackage q; let id(x) = x;"
+                                         " let body() = 5ns; let dflt(x = 5ns) = x; " +
+                                         lets + " endpackage\n`timescale " + scale +
+                                         "\nmodule t; import q::*; localparam realtime p = " +
+                                         expr + "; endmodule\n");
+        INFO(lets + " " + expr);
+        Compilation compilation(optionsFor(LanguageVersion::v1800_2023));
+        compilation.addSyntaxTree(tree);
+        NO_COMPILATION_ERRORS;
+        return double(compilation.getRoot().lookupName<ParameterSymbol>("t.p").getValue().real());
+    };
+
+    // The body, at three scales.
+    CHECK(run("", "body()") == Approx(0.005));
+    CHECK(run("", "body()", "1ns / 1ps") == Approx(5));
+    CHECK(run("", "body()", "1ps / 1ps") == Approx(5000));
+    CHECK(run("let two() = body() + 5ns;", "two()") == Approx(0.01));
+
+    // An actual argument, written in a let body or at the use, and a default.
+    CHECK(run("let o() = id(5ns);", "o()") == Approx(0.005));
+    CHECK(run("let a(x) = id(x + 5ns); let b(x) = a(x + 5ns);", "b(5ns)") == Approx(0.015));
+    CHECK(run("", "id(5ns)") == Approx(0.005));
+    CHECK(run("", "dflt()") == Approx(0.005));
+    CHECK(run("let o() = dflt();", "o()") == Approx(0.005));
+    CHECK(run("", "dflt(7ns)") == Approx(0.007));
+
+    // What a let names, and a use in the package, have the scale of the package.
+    CHECK(run("localparam realtime K = 5ns; let o() = K;", "o()") == Approx(5));
+    CHECK(run("function automatic realtime f(); return 5ns; endfunction let o() = f();", "o()") ==
+          Approx(5));
+    CHECK(run("function automatic realtime f(); return body(); endfunction", "f()") == Approx(5));
+}
+
+TEST_CASE("SVMake K-6174: a time literal in a sequence has the time unit of its declaration") {
+    auto run = [&](const std::string& decl, const std::string& use) {
+        auto tree = SyntaxTree::fromText("`timescale 1ns / 1ps\npackage q; let body() = 5ns; " +
+                                         decl + " endpackage\n`timescale 1us / 1ps\n"
+                                                "module t; import q::*; bit c;"
+                                                " cover property (@(posedge c) " +
+                                         use + "); endmodule\n");
+        INFO(decl + " " + use);
+        Compilation compilation(optionsFor(LanguageVersion::v1800_2023));
+        compilation.addSyntaxTree(tree);
+        NO_COMPILATION_ERRORS;
+
+        std::vector<double> values;
+        compilation.getRoot().visit(makeVisitor(
+            [&](auto&, const TimeLiteral& expr) { values.push_back(expr.getValue()); }));
+        REQUIRE(!values.empty());
+        return values.back();
+    };
+    CHECK(run("sequence s; (5ns > 1.0); endsequence", "s") == Approx(5));
+    CHECK(run("sequence s; (body() > 1.0); endsequence", "s") == Approx(5));
+    CHECK(run("sequence s(x); (x > 0.001); endsequence", "s(5ns)") == Approx(0.005));
 }

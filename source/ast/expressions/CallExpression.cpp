@@ -607,28 +607,11 @@ Expression& CallExpression::createSystemCall(
     const ArrayOrRandomizeMethodExpressionSyntax* withClause, SourceRange range,
     const ASTContext& context, const Scope* randomizeScope) {
 
-    // A let body is expanded where the let is used [11.12], so $timeunit and $timeprecision
-    // there give the time scale of the scope of the use, not of the let's declaration [20.4.1].
-    // The same goes for all other text that is written in a let: the defaults of its formals and
-    // the actual arguments of the lets that it uses (SVMake EXT-D93). An actual argument that is
-    // written elsewhere is bound in an instance without a symbol, whose argDetails lead to the
-    // place where it was written.
+    // $timeunit and $timeprecision in a let give the time scale of the scope of the use.
     const Scope* callScope = context.scope;
     if (subroutine.knownNameId == parsing::KnownSystemName::TimeUnit ||
         subroutine.knownNameId == parsing::KnownSystemName::TimePrecision) {
-        auto inst = context.assertionInstance;
-        while (inst) {
-            if (!inst->symbol) {
-                inst = inst->argDetails;
-                continue;
-            }
-
-            if (inst->symbol->kind != SymbolKind::LetDecl || !inst->prevContext)
-                break;
-
-            callScope = inst->prevContext->scope;
-            inst = inst->prevContext->assertionInstance;
-        }
+        callScope = &context.getTimeScaleScope();
     }
 
     SystemCallInfo callInfo{&subroutine, callScope, {}};

@@ -127,6 +127,28 @@ const Symbol* ASTContext::tryFillAssertionDetails() {
     return nullptr;
 }
 
+const Scope& ASTContext::getTimeScaleScope() const {
+    // The same goes for all text that is written in a let: its body, the defaults of its formals
+    // and the actual arguments of the lets that it uses. An actual argument that is written
+    // elsewhere is bound in an instance without a symbol, whose argDetails lead to the place
+    // where it was written.
+    const Scope* result = scope;
+    auto inst = assertionInstance;
+    while (inst) {
+        if (!inst->symbol) {
+            inst = inst->argDetails;
+            continue;
+        }
+
+        if (inst->symbol->kind != SymbolKind::LetDecl || !inst->prevContext)
+            break;
+
+        result = inst->prevContext->scope;
+        inst = inst->prevContext->assertionInstance;
+    }
+    return *result;
+}
+
 void ASTContext::setAttributes(const Statement& stmt,
                                std::span<const AttributeInstanceSyntax* const> syntax) const {
     if (syntax.empty())
