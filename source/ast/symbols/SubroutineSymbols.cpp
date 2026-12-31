@@ -631,7 +631,12 @@ void SubroutineSymbol::checkVirtualMethodMatch(const Scope& scope,
         // Names must be identical.
         const FormalArgumentSymbol* da = *di;
         const FormalArgumentSymbol* pa = *pi;
-        if (da->name != pa->name && !da->name.empty() && !pa->name.empty()) {
+
+        // An argument without a name is an error already, and what is known of it is only a guess.
+        if (da->name.empty() || pa->name.empty())
+            continue;
+
+        if (da->name != pa->name) {
             auto& diag = scope.addDiag(diag::VirtualArgNameMismatch, da->location);
             diag << da->name << pa->name;
             diag.addNote(diag::NoteDeclarationHere, pa->location);

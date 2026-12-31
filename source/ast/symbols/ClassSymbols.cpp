@@ -930,7 +930,9 @@ void ClassType::handleImplements(const ImplementsClauseSyntax& implementsClause,
     else {
         for (auto nameSyntax : implementsClause.interfaces) {
             const auto iface = Lookup::findClass(*nameSyntax, context, diag::ImplementNonIface);
-            if (!iface)
+
+            // A class without a name is an error already, and the messages below name it.
+            if (!iface || name.empty())
                 continue;
 
             for (auto& member : iface->members()) {

@@ -492,7 +492,9 @@ bool lookupDownward(std::span<const NamePlusLoc> nameParts, NameComponents name,
             if (includeName)
                 diag << name.text;
 
-            diag.addNote(diag::NoteDeclarationHere, symbol->location);
+            // What the language itself declares, such as a method of a class, has no location.
+            if (symbol->location.valid())
+                diag.addNote(diag::NoteDeclarationHere, symbol->location);
             return true;
         }
 
@@ -2108,7 +2110,8 @@ bool Lookup::withinClassRandomize(const ASTContext& context, const NameSyntax& s
             // may expect 'y' to refer to a local variable, but inside a randomize 'with'
             // block it resolves to the class member instead. Arguments of the
             // randomize call can only name class members so there's no ambiguity.
-            if (details.inConstraintBlock && result.found && result.found->isValue()) {
+            if (details.inConstraintBlock && result.found && result.found->isValue() &&
+                !classScope.asSymbol().name.empty()) {
                 // Only look: the design doesn't refer to that name, so it must not import it.
                 auto localSym = Lookup::unqualified(*context.scope, name.text, LookupFlags::Peek);
                 if (localSym && localSym->isValue() &&
@@ -2137,8 +2140,14 @@ bool Lookup::withinClassRandomize(const ASTContext& context, const NameSyntax& s
             if (nameParts.back().kind != SyntaxKind::SuperHandle) {
                 auto& part = nameParts.back();
                 name = part.name;
+                if (name.text.empty())
+                    return false;
+
                 result.found = classScope.find(name.text);
                 if (!result.found) {
+                    if (classScope.asSymbol().name.empty())
+                        return false;
+
                     auto& diag = result.addDiag(*context.scope, diag::UnknownClassMember,
                                                 part.dotLocation);
                     diag << name.text << name.range << classScope.asSymbol().name;
