@@ -5063,3 +5063,89 @@ module t; hi c[49:0](); endmodule
     REQUIRE(def);
     CHECK(def->as<DefinitionSymbol>().bindDirectives.size() == 2);
 }
+
+// The codes of the diagnostics for the given source, in the order of the source.
+static std::string codesOf(std::string_view text) {
+    auto tree = SyntaxTree::fromText(text);
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+
+    std::string result;
+    for (auto& diag : compilation.getAllDiagnostics()) {
+        if (!result.empty())
+            result += ' ';
+        result += toString(diag.code);
+    }
+    return result;
+}
+
+TEST_CASE("SVMake K-6081: instances whose interface arrays differ in any element are not shared") {
+    auto run = [](std::string_view dims, std::string_view elem, std::string_view defparam,
+                  bool swap) {
+        const std::string d(dims), e(elem);
+        const std::string insts = swap ? "r y(b); r x(a);" : "r x(a); r y(b);";
+        return codesOf("interface I #(parameter int W = 0); endinterface\nmodule r(I p" + d +
+                       "); if (p" + e + ".W == 5) begin : g nosuch u(); end endmodule\nmodule top; " +
+                       "I a" + d + "(), b" + d + "(); defparam b" + std::string(defparam) +
+                       ".W = 5; " + insts + " endmodule");
+    };
+    for (bool swap : {false, true}) {
+        CHECK(run("[2]", "[0]", "[0]", swap) == "UnknownModule");
+        CHECK(run("[2]", "[1]", "[1]", swap) == "UnknownModule");
+        CHECK(run("[2]", "[0]", "[1]", swap) == "");
+        CHECK(run("[2][2]", "[0][1]", "[0][1]", swap) == "UnknownModule");
+        CHECK(run("[2][2]", "[1][0]", "[1][0]", swap) == "UnknownModule");
+        CHECK(run("[2][2]", "[1][1]", "[1][1]", swap) == "UnknownModule");
+    }
+
+    // The difference can be further down, where no parameter of the element shows it.
+    CHECK(codesOf(R"(
+interface N #(parameter int W = 0); endinterface
+interface I; N n(); endinterface
+module r(I p[2]); if (p[1].n.W == 5) begin : g nosuch u(); end endmodule
+module top; I a[2](), b[2](); defparam b[1].n.W = 5; r x(a); r y(b); endmodule
+)") == "UnknownModule");
+}
+
+TEST_CASE("SVMake K-4395: a recursion that ends at another element of an interface array") {
+    CHECK(codesOf(R"(
+interface I #(parameter int W = 0); endinterface
+module r(I p[2]);
+    if (p[1].W == 5) begin : g
+        I loc[2]();
+        r u(loc);
+    end
+endmodule
+module top; I a[2](); defparam a[1].W = 5; r t(a); endmodule
+)") == "");
+
+    CHECK(codesOf(R"(
+interface I; endinterface
+module r(I p[2]); I loc[2](); r u(loc); endmodule
+module top; I a[2](); r t(a); endmodule
+)") != "");
+}
+
+TEST_CASE("SVMake K-4396, K-6082: instances whose types only look the same are not shared") {
+    const std::string p = "package pk; typedef struct packed { logic [3:0] a; } s_t; "
+                          "typedef struct packed { logic [3:0] a; } u_t; typedef s_t al_t; "
+                          "endpackage\n";
+    CHECK(codesOf(p + R"(
+module r #(type T = pk::s_t)();
+    typedef struct packed { logic [3:0] a; } loc_t;
+    if (type(T) == type(pk::s_t)) begin : g r #(loc_t) u(); end
+endmodule
+module top; r t(); endmodule
+)") == "");
+
+    const std::string r = p + "module r #(type T = pk::s_t)(); if (type(T) == type(pk::u_t)) begin "
+                              ": g nosuch u(); end endmodule\n";
+    CHECK(codesOf(r + "module top; r a(); r #(pk::u_t) b(); endmodule") == "UnknownModule");
+    CHECK(codesOf(r + "module top; r #(pk::u_t) b(); r a(); endmodule") == "UnknownModule");
+    CHECK(codesOf(r + "module top; r a(); r #(pk::al_t) b(); endmodule") == "");
+
+    // Copies of one declaration are the same, so this has no end.
+    CHECK(codesOf("module r #(type T = int)(); typedef struct packed { logic [3:0] a; } l_t; "
+                  "r #(l_t) u(); endmodule\nmodule top; r t(); endmodule") ==
+          "InfinitelyRecursiveHierarchy");
+}

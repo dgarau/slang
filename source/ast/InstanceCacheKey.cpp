@@ -20,6 +20,18 @@ bool InstanceCacheKey::isEligibleForCaching(const InstanceSymbol& symbol) {
            !symbol.body.flags.has(InstanceFlags::PreventsCaching);
 }
 
+// Each element of an interface array counts: a defparam can reach a single one of them, and the
+// body can look at any (23.10.1, SVMake K-4395, K-6081).
+static void addElements(const Symbol& iface, SmallVectorBase<const InstanceSymbol*>& results) {
+    if (iface.kind == SymbolKind::InstanceArray) {
+        for (auto element : iface.as<InstanceArraySymbol>().elements)
+            addElements(*element, results);
+    }
+    else {
+        results.push_back(&iface.as<InstanceSymbol>());
+    }
+}
+
 InstanceCacheKey::InstanceCacheKey(const InstanceSymbol& symbol, bool& valid,
                                    SmallSet<const InstanceSymbol*, 2>& visitedInstances,
                                    bool strict) :
@@ -51,34 +63,30 @@ InstanceCacheKey::InstanceCacheKey(const InstanceSymbol& symbol, bool& valid,
         }
     }
 
-    // Two types the comparison below accepts as interchangeable (copies of one declaration,
-    // or identical structs) can still differ in their default member values (7.2.2), which
+    // Two types the comparison below accepts as interchangeable (copies of one declaration)
+    // can still differ in their default member values (7.2.2), which
     // the body can read at elaboration (13.4.3): those bodies must not be shared (6.22,
     // 23.10). The defaults are evaluated here rather than in operator==, which runs inside
     // the cache's insert, where binding an initializer could re-enter it (SVMake K-2445).
     for (auto& entry : memberDefaults)
         hash_combine(h, entry.value ? entry.value->hash() : 0);
 
+    SmallVector<const InstanceSymbol*> ifaces;
     for (auto conn : symbol.getPortConnections()) {
         if (conn->port.kind == SymbolKind::InterfacePort) {
             auto [iface, modport] = conn->getIfaceConn();
-            while (iface && iface->kind == SymbolKind::InstanceArray) {
-                auto& arr = iface->as<InstanceArraySymbol>();
-                if (arr.elements.empty())
-                    iface = nullptr;
-                else
-                    iface = arr.elements[0];
-            }
+            ifaces.clear();
+            if (iface)
+                addElements(*iface, ifaces);
 
-            if (iface) {
-                auto& ifaceInst = iface->as<InstanceSymbol>();
-                if (!isEligibleForCaching(ifaceInst) ||
-                    !visitedInstances.insert(&ifaceInst).second) {
+            for (auto ifaceInst : ifaces) {
+                if (!isEligibleForCaching(*ifaceInst) ||
+                    !visitedInstances.insert(ifaceInst).second) {
                     valid = false;
                     return;
                 }
 
-                InstanceCacheKey ifaceKey(ifaceInst, valid, visitedInstances, strict);
+                InstanceCacheKey ifaceKey(*ifaceInst, valid, visitedInstances, strict);
                 if (!valid)
                     return;
 
@@ -103,7 +111,9 @@ bool InstanceCacheKey::operator==(const InstanceCacheKey& other) const {
     auto typesMatch = [&](const Type& l, const Type& r) {
         if (strict || other.strict)
             return l.isMatchingAcrossElaborations(r, ownRoots);
-        return l.isMatchingAcrossElaborations(r) || l.isIdenticalStructUnion(r);
+        // Identical structs from two declarations are two types, and type() in the body can tell
+        // them apart (6.22.1, SVMake K-4396, K-6082).
+        return l.isMatchingAcrossElaborations(r);
     };
 
     if (savedHash != other.savedHash ||
