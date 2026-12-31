@@ -648,10 +648,15 @@ void Compilation::applyOverrides(const OverrideState& state, Compilation& c, boo
         }
     }
 
-    // Different disciplines for one net are reported when the design has been elaborated.
-    for (auto& entry : state.disciplines) {
-        getNodeFor(entry.path, c)->disciplines.emplace(entry.net, entry.value);
-        c.anyDisciplineOverrides = true;
+    // Different disciplines for one net are reported when the design has been elaborated. A
+    // declaration in another module comes before one in the net's own module (VAMS-2023 3.10).
+    for (bool isLocal : {false, true}) {
+        for (auto& entry : state.disciplines) {
+            if (entry.value.isLocal == isLocal) {
+                getNodeFor(entry.path, c)->disciplines.emplace(entry.net, entry.value);
+                c.anyDisciplineOverrides = true;
+            }
+        }
     }
 }
 
@@ -720,7 +725,7 @@ void Compilation::resolveHierarchicalDisciplines(OverrideState& state) const {
                 state.disciplines.push_back(
                     {OpaqueInstancePath::toScope(target->getParentScope()->asSymbol()),
                      std::string(target->name),
-                     {syntax, name}});
+                     {syntax, name, isInSameInstance(*target, *scope)}});
             }
         }
     }

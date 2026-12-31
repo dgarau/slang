@@ -400,9 +400,13 @@ struct SLANG_EXPORT HierarchyOverrideNode {
 
         /// The hierarchical name in it.
         const syntax::SyntaxNode* name = nullptr;
+
+        /// Whether the net belongs to the instance that has the declaration. That is a local
+        /// declaration then, which one from another module overrides.
+        bool isLocal = false;
     };
 
-    /// The disciplines declared from other modules for nets and regs of the scope
+    /// The disciplines declared by hierarchical names for nets and regs of the scope
     /// represented by this node (VAMS-2023 3.10), by the name of the net.
     std::map<std::string, DisciplineOverride, std::less<>> disciplines;
 
@@ -1380,6 +1384,7 @@ private:
     void resolveHierarchicalDisciplines(OverrideState& state) const;
     static const ValueSymbol* findDisciplineTarget(const syntax::NameSyntax& name,
                                                    const Scope& scope);
+    static bool isInSameInstance(const ValueSymbol& target, const Scope& scope);
     void checkHierarchicalDisciplines();
     void cloneInto(Compilation& c, const OverrideState* overrides) const;
 
@@ -1795,6 +1800,9 @@ private:
         std::pair<const syntax::HierarchicalDisciplineDeclarationSyntax*, const Scope*>>
         hierarchicalDisciplines;
     bool anyDisciplineOverrides = false;
+
+    // The discipline that a net with such a declaration has from its own scope, or null.
+    flat_hash_map<const ValueSymbol*, const DisciplineSymbol*> plainDisciplines;
 
     // A list of extern interface method implementations for later elaboration.
     std::vector<const SubroutineSymbol*> externInterfaceMethods;

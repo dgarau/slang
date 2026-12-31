@@ -3882,13 +3882,13 @@ module u1; leaf l(n); electrical m; reg q; real r; endmodule
     // Generate blocks, in the name and around the declaration.
     check("module top; genvar i;\n"
           "for (i = 0; i < 2; i = i + 1) begin : g wire w; u1 u(); end\n"
-          "if (1) begin : h wire w; electrical w2; highvolt g[1].w, h.w2, h.w; end\n"
+          "if (1) begin : h wire w; electrical w2; highvolt g[1].w, h.w; end\n"
           "if (0) begin : k highvolt g[0].w; end\n"
           "endmodule\n",
           {{"top.g[0].w", "-"},
            {"top.g[1].w", "highvolt"},
            {"top.h.w", "highvolt"},
-           {"top.h.w2", "highvolt"}});
+           {"top.h.w2", "electrical"}});
 
     // Local and hierarchical names in one list, a port among them.
     check("module top(p); inout p; u1 u(), v(); electrical p, u.n, w, v.n, z; endmodule\n",
@@ -3930,6 +3930,58 @@ module u1; leaf l(n); electrical m; reg q; real r; endmodule
     check("module p1; electrical top.u.n; endmodule\nmodule p2; highvolt top.u.n; endmodule\n"
           "module top; u1 u(); p1 a(); p2 b(); endmodule\n",
           {}, {diag::DisciplineConflict});
+
+    // A hierarchical name for a net of the declaring instance is a local declaration (3.10): two
+    // different ones conflict, and one from another module goes before it.
+    const Codes conflict{diag::DisciplineConflict};
+    check("module top; electrical w; highvolt top.w; endmodule\n", {{"top.w", "electrical"}},
+          conflict);
+    check("module top; highvolt top.w; electrical w; endmodule\n", {{"top.w", "electrical"}},
+          conflict);
+    check("module top; if (1) begin : h electrical w; highvolt h.w; end endmodule\n",
+          {{"top.h.w", "electrical"}}, conflict);
+    check("module top; wire w; if (1) begin : h electrical top.w; end highvolt top.w; endmodule\n",
+          {}, conflict);
+    check("module top; electrical w; electrical top.w; endmodule\n", {{"top.w", "electrical"}});
+    check("module o; highvolt top.w; endmodule\n"
+          "module top; wire w; electrical top.w; o x(); endmodule\n",
+          {{"top.w", "highvolt"}});
+    check("module top; electrical w; electrical top.w; o x(); endmodule\n"
+          "module o; highvolt top.w; endmodule\n",
+          {{"top.w", "highvolt"}});
+    check("module o; electrical top.w; endmodule\n"
+          "module top; electrical w; highvolt top.w; o x(); endmodule\n",
+          {{"top.w", "electrical"}}, conflict);
+    // Another instance of the same module is not the one that has the net.
+    check("module c; parameter p = 0; electrical w; if (p) begin : g highvolt top.a.w; end\n"
+          "endmodule\nmodule top; c a(); c #(1) b(); endmodule\n",
+          {{"top.a.w", "highvolt"}, {"top.b.w", "electrical"}});
+
+    // One node cannot stand for an array or a structure.
+    const Codes unsupported{diag::VamsNotSupported};
+    check("module c; wire n[1:0]; endmodule\nmodule top; c u(); electrical u.n; endmodule\n", {},
+          unsupported);
+    check("module top; c u(); electrical u.n; endmodule\n", {}, unsupported,
+          "module c; wire logic n[1:0]; endmodule\n");
+    check("module top; c u(); electrical u.n; endmodule\n", {}, unsupported,
+          "module c; typedef struct { logic a, b; } st; wire st n; endmodule\n");
+    check("module c; wire [1:0] n; endmodule\nmodule top; c u(); electrical u.n; endmodule\n",
+          {{"top.u.n", "electrical"}});
+
+    // A discipline is no obstacle to a virtual interface, a defparam or a bind is.
+    const std::string vif = "interface jj; parameter q = 0; endinterface\n"
+                            "interface ii; parameter p = 0; wire w; if (1) begin : g wire x; end\n"
+                            "jj j();\n"
+                            "endinterface\n"
+                            "module t; ii i(); virtual ii v; initial v = i; endmodule\n";
+    check("module top; t t1(); ddiscrete t1.i.w, t1.i.g.x; endmodule\n",
+          {{"top.t1.i.w", "ddiscrete"}, {"top.t1.i.g.x", "ddiscrete"}}, {}, vif);
+    check("module top; t t1(); ddiscrete t1.i.w; defparam t1.i.p = 0; endmodule\n", {},
+          {diag::VirtualIfaceDefparam}, vif);
+    check("module top; t t1(); ddiscrete t1.i.w; defparam t1.i.j.q = 0; endmodule\n", {},
+          {diag::VirtualIfaceDefparam}, vif);
+    check("module top; t t1(); ddiscrete t1.i.w; endmodule\n", {}, {diag::VirtualIfaceDefparam},
+          vif + "interface b; endinterface\nbind top.t1.i b x();\n");
 
     check("module top; u1 u(); electrical u.nosuch; endmodule\n", {},
           {diag::CouldNotResolveHierarchicalPath});

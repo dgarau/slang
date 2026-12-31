@@ -1708,6 +1708,14 @@ static const SyntaxNode* findOverrideNodeSource(const HierarchyOverrideNode& nod
     return nullptr;
 }
 
+// SVMake VAMS CONN-1: a discipline for a net changes neither parameters nor members, so a node
+// with nothing else is no reason to refuse a virtual interface.
+static bool hasDefParamOrBind(const HierarchyOverrideNode& node) {
+    return !node.paramOverrides.empty() || !node.binds.empty() ||
+           std::ranges::any_of(node.childNodes,
+                               [](auto& child) { return hasDefParamOrBind(child.second); });
+}
+
 Expression* Expression::tryBindInterfaceRef(const ASTContext& context,
                                             const ExpressionSyntax& syntax, bool isInterfacePort,
                                             const Type* targetType) {
@@ -1851,7 +1859,7 @@ Expression* Expression::tryBindInterfaceRef(const ASTContext& context,
     }
 
     if (!isInterfacePort && !comp.hasFlag(CompilationFlags::AllowVirtualIfaceWithOverride)) {
-        if (iface->hierarchyOverrideNode) {
+        if (iface->hierarchyOverrideNode && hasDefParamOrBind(*iface->hierarchyOverrideNode)) {
             auto& diag = context.addDiag(diag::VirtualIfaceDefparam, sourceRange);
             if (auto source = findOverrideNodeSource(*iface->hierarchyOverrideNode))
                 diag.addNote(diag::NoteDeclarationHere, source->sourceRange());

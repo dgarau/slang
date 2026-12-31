@@ -1755,8 +1755,15 @@ void Scope::applyDisciplineOverrides() const {
         if (!symbol || (symbol->kind != SymbolKind::Net && symbol->kind != SymbolKind::Variable))
             continue;
 
-        // It takes precedence over a declaration in this scope (VAMS-2023 3.10).
+        // One from another module takes precedence over a declaration in this scope (VAMS-2023
+        // 3.10). One from this module has the same level: two different ones are an error.
         auto& value = symbol->as<ValueSymbol>();
+        auto plain = compilation.plainDisciplines
+                         .try_emplace(&value, compilation.getDisciplineOf(value))
+                         .first->second;
+        if (item.isLocal && plain)
+            continue;
+
         auto discipline = compilation.getDiscipline(item.syntax->discipline.valueText());
         if (discipline && compilation.getDisciplineOf(value) != discipline) {
             compilation.setDiscipline(

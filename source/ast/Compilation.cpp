@@ -2331,13 +2331,19 @@ const ValueSymbol* Compilation::findDisciplineTarget(const NameSyntax& name, con
     return &symbol->as<ValueSymbol>();
 }
 
+bool Compilation::isInSameInstance(const ValueSymbol& target, const Scope& scope) {
+    auto targetScope = target.getParentScope();
+    return targetScope && targetScope->getContainingInstance() == scope.getContainingInstance();
+}
+
 void Compilation::checkHierarchicalDisciplines() {
     // The names were resolved before full elaboration, without any diagnostics.
     struct Declared {
         const DisciplineSymbol* discipline;
         SourceRange range;
     };
-    flat_hash_map<const ValueSymbol*, Declared> seen;
+    // By level of precedence: from another module, and from the net's own.
+    flat_hash_map<const ValueSymbol*, Declared> seen[2];
 
     // A lookup can elaborate more scopes, so don't hold on to an iterator.
     for (size_t i = 0; i < hierarchicalDisciplines.size(); i++) {
@@ -2357,7 +2363,9 @@ void Compilation::checkHierarchicalDisciplines() {
 
             // 3.10: two different disciplines at the same level of precedence are not legal,
             // even compatible ones.
-            auto [it, inserted] = seen.emplace(target, Declared{discipline, name->sourceRange()});
+            const bool isLocal = isInSameInstance(*target, *scope);
+            auto [it, inserted] = seen[isLocal].emplace(
+                target, Declared{discipline, name->sourceRange()});
             if (!inserted) {
                 if (it->second.discipline != discipline) {
                     auto& diag = scope->addDiag(diag::DisciplineConflict, name->sourceRange());
@@ -2367,14 +2375,43 @@ void Compilation::checkHierarchicalDisciplines() {
                 continue;
             }
 
-            if (getDisciplineOf(*target) != discipline) {
+            if (isLocal) {
+                auto plain = plainDisciplines.find(target);
+                if (plain != plainDisciplines.end() && plain->second &&
+                    plain->second != discipline) {
+                    auto& diag = scope->addDiag(diag::DisciplineConflict, name->sourceRange());
+                    diag << target->name << plain->second->name << discipline->name;
+                    diag.addNote(diag::NoteDeclarationHere, target->location);
+                    continue;
+                }
+            }
+
+            // The check of a variable's type is the one for every discipline. A net with a
+            // discipline is one node, or one for each bit.
+            if (target->kind == SymbolKind::Net) {
+                auto& type = target->getType();
+                if (type.isUnpackedArray() || type.isUnpackedStruct() || type.isUnpackedUnion()) {
+                    scope->addDiag(diag::VamsNotSupported, name->sourceRange())
+                        << (type.isUnpackedArray() ? "discipline of an array"sv
+                                                   : "discipline of an unpacked structure"sv);
+                    continue;
+                }
+            }
+
+            const bool isApplied = getDisciplineOf(*target) == discipline;
+            if (!isApplied) {
                 // The other declaration of a conflict can be the one that was applied; both are
-                // seen here then. Anything else would be lost without a word.
+                // seen here then. One from another module goes before a local one. Anything else
+                // would be lost without a word.
                 bool isOther = false;
                 if (auto node = target->getParentScope()->getDisciplineOverrides()) {
                     auto other = node->disciplines.find(target->name);
-                    isOther = other != node->disciplines.end() &&
-                              other->second.syntax->discipline.valueText() != discipline->name;
+                    if (other != node->disciplines.end()) {
+                        isOther = other->second.isLocal == isLocal
+                                      ? other->second.syntax->discipline.valueText() !=
+                                            discipline->name
+                                      : isLocal;
+                    }
                 }
                 if (!isOther) {
                     scope->addDiag(diag::VamsNotSupported, name->sourceRange())
@@ -2383,8 +2420,8 @@ void Compilation::checkHierarchicalDisciplines() {
                 }
             }
 
-            if (target->kind == SymbolKind::Net && target->as<NetSymbol>().isGround &&
-                !discipline->isContinuous()) {
+            if (isApplied && target->kind == SymbolKind::Net &&
+                target->as<NetSymbol>().isGround && !discipline->isContinuous()) {
                 scope->addDiag(diag::GroundNotContinuous, name->sourceRange()) << target->name;
             }
         }
