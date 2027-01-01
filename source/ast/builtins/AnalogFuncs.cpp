@@ -20,6 +20,7 @@
 #include "slang/ast/symbols/VariableSymbols.h"
 #include "slang/ast/types/AllTypes.h"
 #include "slang/ast/types/Type.h"
+#include "slang/diagnostics/ExpressionsDiags.h"
 #include "slang/diagnostics/VamsDiags.h"
 #include "slang/syntax/AllSyntax.h"
 
@@ -89,6 +90,33 @@ protected:
 
     static bool isString(const Expression& arg) {
         return arg.kind == ExpressionKind::StringLiteral || arg.type->isString();
+    }
+
+    // An assignment pattern of numbers, '{...}, as an array of reals: the number of values gives it
+    // its type. Null if the syntax is no such pattern.
+    static const Expression* bindRealPattern(const ASTContext& context,
+                                             const ExpressionSyntax& syntax) {
+        if (syntax.kind != SyntaxKind::AssignmentPatternExpression)
+            return nullptr;
+
+        constexpr size_t MaxVector = 1 << 20;
+        auto& ape = syntax.as<AssignmentPatternExpressionSyntax>();
+        size_t count = 0;
+        if (ape.pattern->kind == SyntaxKind::SimpleAssignmentPattern) {
+            count = ape.pattern->as<SimpleAssignmentPatternSyntax>().items.size();
+        }
+        else if (ape.pattern->kind == SyntaxKind::ReplicatedAssignmentPattern) {
+            auto& rep = ape.pattern->as<ReplicatedAssignmentPatternSyntax>();
+            if (auto times = context.evalInteger(*rep.countExpr); times && *times > 0)
+                count = size_t(*times) * rep.items.size();
+        }
+        if (ape.type || count == 0 || count > MaxVector)
+            return nullptr;
+
+        auto& comp = context.getCompilation();
+        auto& type = FixedSizeUnpackedArrayType::fromDim(
+            comp, context, comp.getRealType(), ConstantRange(0, int32_t(count) - 1), syntax);
+        return &Expression::bindArgument(type, ArgumentDirection::In, {}, syntax, context);
     }
 };
 
@@ -373,26 +401,9 @@ public:
             }
         }
 
-        // The number of values gives the pattern its type.
-        if (argIndex < shape.size() && (isVector(shape[argIndex]) || shape[argIndex] == 'f') &&
-            syntax.kind == SyntaxKind::AssignmentPatternExpression) {
-            auto& ape = syntax.as<AssignmentPatternExpressionSyntax>();
-            size_t count = 0;
-            if (ape.pattern->kind == SyntaxKind::SimpleAssignmentPattern) {
-                count = ape.pattern->as<SimpleAssignmentPatternSyntax>().items.size();
-            }
-            else if (ape.pattern->kind == SyntaxKind::ReplicatedAssignmentPattern) {
-                auto& rep = ape.pattern->as<ReplicatedAssignmentPatternSyntax>();
-                if (auto times = context.evalInteger(*rep.countExpr); times && *times > 0)
-                    count = size_t(*times) * rep.items.size();
-            }
-            if (!ape.type && count > 0 && count <= MaxVector) {
-                auto& comp = context.getCompilation();
-                auto& type = FixedSizeUnpackedArrayType::fromDim(
-                    comp, context, comp.getRealType(), ConstantRange(0, int32_t(count) - 1),
-                    syntax);
-                return Expression::bindArgument(type, ArgumentDirection::In, {}, syntax, context);
-            }
+        if (argIndex < shape.size() && (isVector(shape[argIndex]) || shape[argIndex] == 'f')) {
+            if (auto pattern = bindRealPattern(context, syntax))
+                return *pattern;
         }
         return AnalogRuntimeBuiltin::bindArgument(argIndex, context, syntax, previousArgs);
     }
@@ -416,8 +427,6 @@ public:
     }
 
 private:
-    static constexpr size_t MaxVector = 1 << 20;
-
     static bool isVector(char what) { return what == 'v' || what == 'e'; }
 
     // A pattern, or a variable array or a part of one: the simulator looks for the values. What is
@@ -517,6 +526,104 @@ public:
 private:
     size_t minArgs;
     size_t maxArgs;
+};
+
+// $table_model(input {, input}, source [, control]) (VAMS-2023 9.21): interpolation in a table of
+// samples. The source is the name of a file, or arrays: one per independent variable, then the
+// values (or one array of two dimensions). Legal in analog and in digital code (Table 9-18).
+class TableModelFunction : public AnalogRuntimeBuiltin {
+public:
+    TableModelFunction() : AnalogRuntimeBuiltin("$table_model", AnalogBuiltinKind::TableModel) {}
+
+    const Expression& bindArgument(size_t argIndex, const ASTContext& context,
+                                   const ExpressionSyntax& syntax,
+                                   const Args& previousArgs) const final {
+        if (auto pattern = bindRealPattern(context, syntax))
+            return *pattern;
+        return AnalogRuntimeBuiltin::bindArgument(argIndex, context, syntax, previousArgs);
+    }
+
+    const Type& checkArguments(const ASTContext& context, const Args& args, SourceRange range,
+                               const Expression*) const final {
+        auto& comp = context.getCompilation();
+        if (!checkArgCount(context, false, args, range, 2, INT32_MAX))
+            return comp.getErrorType();
+
+        // The inputs are the numbers before the first string or array.
+        size_t inputs = 0;
+        while (inputs < args.size() && !isText(*args[inputs]) &&
+               !args[inputs]->type->isUnpackedArray()) {
+            if (!args[inputs]->type->isNumeric())
+                return badArg(context, *args[inputs]);
+            inputs++;
+        }
+        if (inputs == 0) {
+            context.addDiag(diag::TableModelNoInput, args[0]->sourceRange);
+            return comp.getErrorType();
+        }
+        if (inputs == args.size()) {
+            context.addDiag(diag::TableModelNoSource, range);
+            return comp.getErrorType();
+        }
+
+        size_t next = inputs;
+        if (isText(*args[next])) {
+            if (!context.eval(*args[next]))
+                return comp.getErrorType();
+            next++;
+        }
+        else {
+            while (next < args.size() && args[next]->type->isUnpackedArray())
+                next++;
+            if (!checkArrays(context, args.subspan(inputs, next - inputs), inputs))
+                return comp.getErrorType();
+        }
+
+        if (next < args.size()) {
+            if (!isText(*args[next])) {
+                context.addDiag(diag::AnalogArgNotString, args[next]->sourceRange)
+                    << next + 1 << name;
+                return comp.getErrorType();
+            }
+            if (!context.eval(*args[next]))
+                return comp.getErrorType();
+            next++;
+        }
+        if (next < args.size()) {
+            context.addDiag(diag::TooManyArguments, args[next]->sourceRange)
+                << name << next << args.size();
+            return comp.getErrorType();
+        }
+        return comp.getRealType();
+    }
+
+private:
+    // A string, or a parameter without a type whose value is a string literal.
+    static bool isText(const Expression& arg) { return isString(arg) || arg.isImplicitString(); }
+
+    bool checkArrays(const ASTContext& context, const Args& arrays, size_t inputs) const {
+        for (size_t i = 0; i < arrays.size(); i++) {
+            auto type = arrays[i]->type.get();
+            bool valid = type->hasFixedRange();
+            type = type->getArrayElementType();
+            if (arrays.size() == 1) {
+                valid &= type->isUnpackedArray() && type->hasFixedRange();
+                if (valid)
+                    type = type->getArrayElementType();
+            }
+            if (!valid || !type->isNumeric()) {
+                context.addDiag(diag::TableModelArray, arrays[i]->sourceRange)
+                    << inputs + i + 1;
+                return false;
+            }
+        }
+        if (arrays.size() > 1 && arrays.size() <= inputs) {
+            context.addDiag(diag::TableModelArrayCount, arrays[0]->sourceRange)
+                << inputs << arrays.size();
+            return false;
+        }
+        return true;
+    }
 };
 
 // $limit(access [, string or analog function [, arguments]]) (VAMS-2023 9.17.3).
@@ -725,6 +832,7 @@ void Builtins::registerAnalogFuncs() {
     environment("$vt", AK::ThermalVoltage, 0, 1);
     environment("$simparam", AK::SimParam, 1, 2);
     environment("$simparam$str", AK::SimParamStr, 1, 1);
+    vamsSystemFunctions.emplace("$table_model", std::make_shared<TableModelFunction>());
 }
 
 } // namespace slang::ast::builtins

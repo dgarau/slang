@@ -257,7 +257,8 @@ enum class SLANG_EXPORT AnalogBuiltinKind : uint8_t {
     SimParam,
     SimParamStr,
     Limit,
-    Discontinuity
+    Discontinuity,
+    TableModel
 };
 
 } // namespace slang::ast

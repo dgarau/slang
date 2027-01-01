@@ -4184,3 +4184,107 @@ endmodule
     }
     CHECK(loops == std::vector<std::vector<int32_t>>{{1, 3, 5}, {}});
 }
+
+TEST_CASE("VAMS TABLE: $table_model (9.21)") {
+    // The three calls of 9.21.5, then every other form of the source and the control string.
+    auto tree = vamsTree(R"(
+`include "disciplines.vams"
+module example_tb(a, b);
+    electrical a, b;
+    inout a, b;
+    parameter string fn = "sample.dat";
+    parameter string ctl = "1L,1E;1";
+    parameter untyped = "other.dat";
+    parameter real px[0:2] = '{0.0, 1.0, 2.0};
+    localparam integer pf[0:2] = '{0, 1, 4};
+    real x[0:11], y[0:11], f_xy[0:11], two[0:2][0:11];
+    integer k;
+    real r, d;
+    analog function real f;
+        input v;
+        real v;
+        f = $table_model(v, "sample.dat");
+    endfunction
+    analog begin
+        I(a, b) <+ $table_model(0.0, V(a, b), "sample.dat");
+        I(a, b) <+ $table_model(0.0, V(a, b), y, x, f_xy);
+        I(a, b) <+ $table_model(0, V(a, b), '{0.0, 0.0, 0.5, 0.5}, '{1.0, 2.0, 1.0, 2.0},
+                                '{0.5, 1.0, 1.0, 1.5}, "1L,1L");
+        r = $table_model(V(a), fn, ctl) + $table_model(k, untyped, "3CL") + f(V(a));
+        r = $table_model(V(a), V(b), r, $abstime, {"dir/", fn}, "");
+        r = $table_model(V(a), px, pf) + $table_model(V(a), px, pf, "D");
+        r = $table_model(V(a), '{3{1.0}}, '{0.0, r, V(b)}, ctl) + $table_model(V(a), two, "1");
+        r = $table_model(V(a), '{0, 1}, '{5, 6}, '{7.5, 8}, "I,1");
+        if (k > 1) r = $table_model(V(a), "late.dat");
+        @(cross(V(a))) r = $table_model(V(a), "late.dat");
+    end
+    initial d = $table_model(0.5, d, "sample.dat", "1,1");
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    size_t calls = 0;
+    compilation.getRoot().visit(makeVisitor([&](auto& v, const CallExpression& call) {
+        if (call.isSystemCall() && call.getSubroutineName() == "$table_model") {
+            calls++;
+            CHECK(call.type->isFloating());
+            auto& info = std::get<CallExpression::SystemCallInfo>(call.subroutine);
+            CHECK(info.subroutine->analogKind == AnalogBuiltinKind::TableModel);
+        }
+        v.visitDefault(call);
+    }));
+    CHECK(calls >= 15);
+}
+
+TEST_CASE("VAMS TABLE: $table_model argument errors") {
+    auto check = [](std::string_view expr, DiagCode code) {
+        auto tree = vamsTree(std::string("`include \"disciplines.vams\"\nmodule m;\n"
+                                         "electrical a; real x; string s; real v[0:1];\n"
+                                         "string names[0:1]; real q[$];\n"
+                                         "analog x = ") +
+                             std::string(expr) + ";\nendmodule\n");
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+        INFO(expr);
+        CHECK(codes(compilation) == std::vector<DiagCode>{code});
+    };
+    check("$table_model()", diag::TooFewArguments);
+    check("$table_model(x)", diag::TooFewArguments);
+    check("$table_model(\"d\", \"1\")", diag::TableModelNoInput);
+    check("$table_model(v, v)", diag::TableModelNoInput);
+    check("$table_model(x, x)", diag::TableModelNoSource);
+    check("$table_model(x, \"d\", 1)", diag::AnalogArgNotString);
+    check("$table_model(x, \"d\", v)", diag::AnalogArgNotString);
+    check("$table_model(x, v, v, x)", diag::AnalogArgNotString);
+    check("$table_model(x, \"d\", \"1\", \"1\")", diag::TooManyArguments);
+    check("$table_model(x, v, v, \"1\", v)", diag::TooManyArguments);
+    check("$table_model(x, s)", diag::ConstEvalNonConstVariable);
+    check("$table_model(x, \"d\", s)", diag::ConstEvalNonConstVariable);
+    check("$table_model(x, v)", diag::TableModelArray);
+    check("$table_model(x, v, names)", diag::TableModelArray);
+    check("$table_model(x, q, v)", diag::TableModelArray);
+    check("$table_model(x, x, v, v)", diag::TableModelArrayCount);
+    check("$table_model(x, , \"d\")", diag::EmptyArgNotAllowed);
+
+    // Never a constant; and no name of SystemVerilog.
+    auto bad = vamsTree(R"(
+module n;
+    parameter real t = $table_model(0.5, "d");
+endmodule
+)");
+    Compilation c2;
+    c2.addSyntaxTree(bad);
+    CHECK(codes(c2) == std::vector<DiagCode>{diag::SysFuncNotConst});
+
+    auto sv = SyntaxTree::fromText(R"(
+module n;
+    real x;
+    initial x = $table_model(0.5, "d");
+endmodule
+)");
+    Compilation c3;
+    c3.addSyntaxTree(sv);
+    CHECK(codes(c3) == std::vector<DiagCode>{diag::UnknownSystemName});
+}
