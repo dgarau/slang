@@ -37,6 +37,16 @@ ConstantValue evalLogicalOp(BinaryOperator op, const TL& l, const TR& r) {
     }
 }
 
+// The modulus operator on reals (VAMS-2023 4.2.4). It is the formula of the clause and not fmod():
+// 1.0 % 0.1 is 0, since 1.0 / 0.1 is 10. One operation a statement, so that none are contracted.
+template<typename TFloat>
+TFloat realModulo(TFloat l, TFloat r) {
+    const TFloat quotient = l / r;
+    const TFloat whole = quotient < 0 ? std::ceil(quotient) : std::floor(quotient);
+    const TFloat product = whole * r;
+    return l - product;
+}
+
 template<typename TRes, typename TFloat>
 ConstantValue evalFloatOp(BinaryOperator op, TFloat l, TFloat r) {
     bool bl = (bool)l;
@@ -48,6 +58,7 @@ ConstantValue evalFloatOp(BinaryOperator op, TFloat l, TFloat r) {
         OP(Multiply, TRes(l * r));
         OP(Divide, TRes(l / r));
         OP(Power, TRes(std::pow(l, r)));
+        OP(Mod, TRes(realModulo(l, r)));
         OP(GreaterThanEqual, SVInt(l >= r));
         OP(GreaterThan, SVInt(l > r));
         OP(LessThanEqual, SVInt(l <= r));

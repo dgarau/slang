@@ -255,6 +255,12 @@ struct SLANG_EXPORT AnalogTerminal {
                                const InstanceSymbol& instance, const HierarchicalReference& path,
                                const ASTContext& context);
 
+    /// Binds a terminal of a branch declaration, which can be a vector net or a part of one
+    /// (VAMS-2023 3.12). Gives one terminal per scalar net, from the left end, and nothing after a
+    /// diagnostic. @a isVector is set unless the terminal is a single scalar net.
+    static void bindAll(const syntax::ExpressionSyntax& syntax, const ASTContext& context,
+                        SmallVectorBase<AnalogTerminal>& results, bool& isVector);
+
 private:
     void check(const NetSymbol& candidate, std::optional<int32_t> bit, const ASTContext& context);
 };
@@ -291,10 +297,23 @@ public:
     /// The branch discipline (from its terminals), or null on error.
     const DisciplineSymbol* getDiscipline() const;
 
+    /// The range of the indices of a vector branch: the declared one, or [0:n-1] (VAMS-2023 3.12).
+    /// Nothing for a scalar branch. The getters of the terminals give those of the leftmost
+    /// element of a vector branch.
+    std::optional<ConstantRange> getRange() const;
+
+    /// The scalar branch with the declared @a index, or null if there is none. It is named
+    /// `br[index]` and its parent scope is the one of this branch, whose members don't include it.
+    /// For a single element without a declared range it is this branch itself.
+    const BranchSymbol* getElement(int32_t index) const;
+
     void serializeTo(ASTSerializer& serializer) const;
 
     static void fromSyntax(const Scope& scope, const syntax::BranchDeclarationSyntax& syntax,
                            SmallVectorBase<const BranchSymbol*>& results);
+
+    /// The most scalar branches that one declaration makes.
+    static constexpr size_t MaxElements = 4096;
 
     static bool isKind(SymbolKind kind) { return kind == SymbolKind::Branch; }
 
@@ -302,6 +321,8 @@ private:
     void resolve() const;
 
     mutable bool resolved = false;
+    mutable std::optional<ConstantRange> range;
+    mutable std::span<const BranchSymbol* const> elements;
     mutable AnalogTerminal positive;
     mutable std::optional<AnalogTerminal> negative;
     mutable const PortSymbol* port = nullptr;

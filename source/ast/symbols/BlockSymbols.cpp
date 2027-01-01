@@ -1409,6 +1409,13 @@ Statement* StatementBlockSymbol::tryUnrollGenvarLoop(const ForLoopStatementSynta
     }
 
     auto result = comp.emplace<StatementList>(iterations.copy(comp), syntax.sourceRange());
+    auto header = comp.emplace<StatementList::GenvarLoopHeader>();
+    header->variable = loop.variable;
+    header->initial = loop.initial;
+    header->stop = loop.stop;
+    header->iter = loop.iter;
+    header->indices = loop.indices.copy(comp);
+    result->genvarLoop = header;
     if (anyBad)
         return comp.emplace<InvalidStatement>(result);
     return result;

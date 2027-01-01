@@ -282,6 +282,17 @@ public:
     /// The list of child statements.
     std::span<const Statement* const> list;
 
+    /// SVMake VAMS LANG-2: for the list that an analog loop over a genvar was unrolled to, the
+    /// loop's header; else null. It is kept since a loop without a pass leaves nothing else.
+    struct GenvarLoopHeader {
+        const ValueSymbol* variable;
+        const Expression* initial;
+        const Expression* stop;
+        const Expression* iter;
+        std::span<const SVInt> indices;
+    };
+    const GenvarLoopHeader* genvarLoop = nullptr;
+
     StatementList(std::span<const Statement* const> list, SourceRange sourceRange) :
         Statement(StatementKind::List, sourceRange), list(list) {}
 

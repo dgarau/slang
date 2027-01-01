@@ -29,6 +29,7 @@
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxFacts.h"
 #include "slang/syntax/SyntaxVisitor.h"
+#include "slang/util/String.h"
 
 namespace slang::ast {
 
@@ -915,12 +916,75 @@ void AnalogTerminal::check(const NetSymbol& candidate, std::optional<int32_t> bi
     }
 
     if (!bit && candidate.getType().getBitWidth() > 1) {
-        context.addDiag(diag::VamsNotSupported, expr->sourceRange) << "vector branches"sv;
+        context.addDiag(diag::BranchVectorAccess, expr->sourceRange) << candidate.name;
         return;
     }
 
     net = &candidate;
     index = bit;
+}
+
+void AnalogTerminal::bindAll(const ExpressionSyntax& syntax, const ASTContext& context,
+                             SmallVectorBase<AnalogTerminal>& results, bool& isVector) {
+    auto& expr = Expression::bind(syntax, context);
+    if (expr.bad())
+        return;
+
+    const Expression* base = &expr;
+    if (expr.kind == ExpressionKind::RangeSelect)
+        base = &expr.as<RangeSelectExpression>().value();
+    if (!ValueExpressionBase::isKind(base->kind) ||
+        base->as<ValueExpressionBase>().symbol.kind != SymbolKind::Net) {
+        results.push_back(bind(syntax, context)); // an element, or an error
+        return;
+    }
+
+    auto& candidate = base->as<ValueExpressionBase>().symbol.as<NetSymbol>();
+    auto& type = candidate.getType();
+    if (!candidate.discipline || !candidate.discipline->isContinuous() || type.isScalar() ||
+        !type.isIntegral() || !type.hasFixedRange()) {
+        results.push_back(bind(syntax, context));
+        return;
+    }
+
+    auto part = type.getFixedRange();
+    if (type.getBitWidth() != part.fullWidth()) {
+        context.addDiag(diag::VamsNotSupported, expr.sourceRange)
+            << "branch terminals of several dimensions"sv;
+        return;
+    }
+    if (base != &expr) {
+        auto& select = expr.as<RangeSelectExpression>();
+        auto left = context.evalInteger(select.left());
+        auto right = context.evalInteger(select.right());
+        if (!left || !right)
+            return;
+
+        std::optional<ConstantRange> selected = ConstantRange{*left, *right};
+        if (select.getSelectionKind() != RangeSelectionKind::Simple) {
+            selected = ConstantRange::getIndexedRange(
+                *left, *right, part.isDescending(),
+                select.getSelectionKind() == RangeSelectionKind::IndexedUp);
+        }
+        // Binding has reported a part outside of the range, unless that was turned off.
+        if (!selected || !part.containsPoint(selected->left) ||
+            !part.containsPoint(selected->right)) {
+            context.addDiag(diag::BranchTerminalNotNet, expr.sourceRange);
+            return;
+        }
+        part = *selected;
+    }
+
+    isVector = true;
+    const uint64_t count = part.fullWidth();
+    for (uint64_t i = 0; i < count && i <= BranchSymbol::MaxElements; i++) {
+        AnalogTerminal terminal;
+        terminal.expr = &expr;
+        terminal.net = &candidate;
+        terminal.index = part.isDescending() ? int32_t(part.left - int64_t(i))
+                                             : int32_t(part.left + int64_t(i));
+        results.push_back(terminal);
+    }
 }
 
 AnalogTerminal AnalogTerminal::bind(const ExpressionSyntax& syntax, const InstanceSymbol& instance,
@@ -1078,10 +1142,6 @@ void BranchSymbol::fromSyntax(const Scope& scope, const BranchDeclarationSyntax&
                               SmallVectorBase<const BranchSymbol*>& results) {
     auto& comp = scope.getCompilation();
     for (auto decl : syntax.declarators) {
-        if (!decl->dimensions.empty()) {
-            scope.addDiag(diag::VamsNotSupported, decl->dimensions.sourceRange())
-                << "vector branches"sv;
-        }
         auto branch = comp.emplace<BranchSymbol>(decl->name.valueText(), decl->name.location());
         branch->setSyntax(syntax);
         branch->setAttributes(scope, syntax.attributes);
@@ -1121,23 +1181,67 @@ void BranchSymbol::resolve() const {
         return;
     }
 
-    positive = AnalogTerminal::bind(*decl.terminals[0], context);
+    SmallVector<AnalogTerminal> pos, neg;
+    bool posVector = false, negVector = false;
+    AnalogTerminal::bindAll(*decl.terminals[0], context, pos, posVector);
     if (decl.terminals.size() > 1)
-        negative = AnalogTerminal::bind(*decl.terminals[1], context);
+        AnalogTerminal::bindAll(*decl.terminals[1], context, neg, negVector);
     if (decl.terminals.size() > 2) {
         if (first)
             context.addDiag(diag::BranchTooManyTerminals, decl.terminals[2]->sourceRange());
         return;
     }
 
-    if (!positive.net || (negative && !negative->net))
+    if (pos.empty() || !pos[0].net || (decl.terminals.size() > 1 && (neg.empty() || !neg[0].net)))
         return;
 
-    if (negative && positive.sameAs(*negative)) {
-        if (first)
-            scope->addDiag(diag::BranchSameTerminal, decl.terminals[1]->sourceRange());
+    // 3.12: a terminal that is a scalar net is shared by all elements; two vectors have one size.
+    const size_t size = posVector ? pos.size() : negVector ? neg.size() : 1;
+    if (size > MaxElements) {
+        context.addDiag(diag::BranchTooLarge, location) << name << MaxElements;
         return;
     }
+    if (posVector && negVector && pos.size() != neg.size()) {
+        context.addDiag(diag::BranchTerminalSizes, location) << name << pos.size() << neg.size();
+        return;
+    }
+
+    std::optional<ConstantRange> declared;
+    for (auto declarator : decl.declarators) {
+        if (declarator->name.location() != location || declarator->dimensions.empty())
+            continue;
+        if (declarator->dimensions.size() > 1) {
+            context.addDiag(diag::BranchDimensions, declarator->dimensions[1]->sourceRange());
+            return;
+        }
+        auto dim = context.evalDimension(*declarator->dimensions[0], /* requireRange */ true,
+                                         /* isPacked */ true);
+        if (!dim.isRange())
+            return;
+        auto dimRange = declarator->dimensions[0]->sourceRange();
+        if (!posVector && !negVector) {
+            context.addDiag(diag::BranchRangeScalar, dimRange) << name;
+            return;
+        }
+        if (dim.range.fullWidth() != size) {
+            context.addDiag(diag::BranchRangeSize, dimRange)
+                << dim.range.left << dim.range.right << name << size;
+            return;
+        }
+        declared = dim.range;
+    }
+
+    for (size_t i = 0; i < size && !neg.empty(); i++) {
+        if (pos[posVector ? i : 0].sameAs(neg[negVector ? i : 0])) {
+            if (first)
+                scope->addDiag(diag::BranchSameTerminal, decl.terminals[1]->sourceRange());
+            return;
+        }
+    }
+
+    positive = pos[0];
+    if (!neg.empty())
+        negative = neg[0];
 
     auto pd = positive.net->discipline;
     if (negative) {
@@ -1154,6 +1258,46 @@ void BranchSymbol::resolve() const {
             pd = nd;
     }
     discipline = pd;
+
+    if (!posVector && !negVector)
+        return;
+    range = declared ? *declared : ConstantRange{0, int32_t(size) - 1};
+    if (size == 1 && !declared)
+        return; // a net [0:0] makes a scalar branch too, and one branch has two names
+
+    auto& comp = scope->getCompilation();
+    SmallVector<const BranchSymbol*> made;
+    for (size_t i = 0; i < size; i++) {
+        const int32_t at = range->isDescending() ? range->left - int32_t(i)
+                                                 : range->left + int32_t(i);
+        const std::string text = fmt::format("{}[{}]", name, at);
+        auto element = comp.emplace<BranchSymbol>(
+            toStringView(comp.copyFrom(std::span<const char>(text.data(), text.size()))), location);
+        element->setSyntax(*syntax);
+        element->setParent(*scope, getIndex());
+        element->resolved = true;
+        element->positive = pos[posVector ? i : 0];
+        if (!neg.empty())
+            element->negative = neg[negVector ? i : 0];
+        element->discipline = pd;
+        made.push_back(element);
+    }
+    elements = made.copy(comp);
+}
+
+std::optional<ConstantRange> BranchSymbol::getRange() const {
+    resolve();
+    return range;
+}
+
+const BranchSymbol* BranchSymbol::getElement(int32_t index) const {
+    resolve();
+    if (!range || !range->containsPoint(index))
+        return nullptr;
+    if (elements.empty())
+        return this;
+    return elements[size_t(range->isDescending() ? int64_t(range->left) - index
+                                                 : int64_t(index) - range->left)];
 }
 
 const AnalogTerminal& BranchSymbol::getPositive() const {
@@ -1183,6 +1327,8 @@ void BranchSymbol::serializeTo(ASTSerializer& serializer) const {
         serializer.write("negative", *n->expr);
     if (auto p = getPort())
         serializer.writeLink("port", *p);
+    if (auto r = getRange())
+        serializer.write("range", r->toString());
     if (auto d = getDiscipline())
         serializer.writeLink("discipline", *d);
 }
@@ -1438,12 +1584,67 @@ Expression& BranchAccessExpression::fromSyntax(Compilation& comp, std::string_vi
     }
 
     const BranchSymbol* branch = nullptr;
+    const Expression* branchIndex = nullptr;
+
+    // 5.5.2: the access is to one element of a vector branch. Returns false after an error.
+    auto selectElement = [&](std::span<const ElementSelectSyntax* const> selectors,
+                             SourceRange where) {
+        if (!branch->getDiscipline())
+            return true; // reported where the branch is declared
+        auto indices = branch->getRange();
+        if (selectors.empty()) {
+            if (!indices || branch->getElement(indices->left) == branch)
+                return true;
+            context.addDiag(diag::BranchVectorAccess, where) << branch->name;
+            return false;
+        }
+        if (!indices) {
+            context.addDiag(diag::BranchNotVector, where) << branch->name;
+            return false;
+        }
+        if (selectors.size() != 1 || !selectors[0]->selector ||
+            selectors[0]->selector->kind != SyntaxKind::BitSelect) {
+            context.addDiag(diag::BranchElementSelect, where);
+            return false;
+        }
+
+        branchIndex = &Expression::bind(*selectors[0]->selector->as<BitSelectSyntax>().expr,
+                                        context);
+        auto index = context.evalInteger(*branchIndex);
+        if (!index)
+            return false;
+        auto element = branch->getElement(*index);
+        if (!element) {
+            context.addDiag(diag::BranchIndexRange, where)
+                << *index << branch->name << indices->left << indices->right;
+            return false;
+        }
+        branch = element;
+        return true;
+    };
+
     if (args.size() == 1 && args[0]->kind == SyntaxKind::IdentifierName) {
         auto argName = args[0]->as<IdentifierNameSyntax>().identifier.valueText();
         auto sym = Lookup::unqualifiedAt(*context.scope, argName, context.getLocation(),
                                          args[0]->sourceRange());
-        if (sym && sym->kind == SymbolKind::Branch)
+        if (sym && sym->kind == SymbolKind::Branch) {
             branch = &sym->as<BranchSymbol>();
+            if (!selectElement({}, args[0]->sourceRange()))
+                return bad();
+        }
+    }
+    else if (args.size() == 1 && args[0]->kind == SyntaxKind::IdentifierSelectName) {
+        auto& select = args[0]->as<IdentifierSelectNameSyntax>();
+        auto sym = Lookup::unqualifiedAt(*context.scope, select.identifier.valueText(),
+                                         context.getLocation(), args[0]->sourceRange());
+        if (sym && sym->kind == SymbolKind::Branch) {
+            branch = &sym->as<BranchSymbol>();
+            SmallVector<const ElementSelectSyntax*> selectors;
+            for (auto selector : select.selectors)
+                selectors.push_back(selector);
+            if (!selectElement(selectors, args[0]->sourceRange()))
+                return bad();
+        }
     }
     else if (args.size() == 1 && args[0]->kind == SyntaxKind::ScopedName) {
         // 5.5.5: `V(u.br)`, a named branch of another instance. Anything else is a net, and is
@@ -1453,13 +1654,20 @@ Expression& BranchAccessExpression::fromSyntax(Compilation& comp, std::string_vi
                      LookupFlags::ForceHierarchical | LookupFlags::NoUndeclaredError, result);
         if (result.found && result.found->kind == SymbolKind::Branch) {
             result.reportDiags(context);
-            if (!result.selectors.empty()) {
-                context.addDiag(diag::VamsNotSupported, args[0]->sourceRange())
-                    << "vector branches"sv;
-                return bad();
-            }
             branch = &result.found->as<BranchSymbol>();
             noteUpward(result, nullptr, context);
+
+            SmallVector<const ElementSelectSyntax*> selectors;
+            for (auto& selector : result.selectors) {
+                auto element = std::get_if<const ElementSelectSyntax*>(&selector);
+                if (!element) {
+                    context.addDiag(diag::BranchElementSelect, args[0]->sourceRange());
+                    return bad();
+                }
+                selectors.push_back(*element);
+            }
+            if (!selectElement(selectors, args[0]->sourceRange()))
+                return bad();
         }
     }
 
@@ -1578,6 +1786,7 @@ Expression& BranchAccessExpression::fromSyntax(Compilation& comp, std::string_vi
                                                        *discipline, branch, positive, negative,
                                                        name, range);
     result->port = port;
+    result->branchIndex = branchIndex;
     result->owner = instance ? &instance->body : nullptr;
     if (!context.flags.has(ASTFlags::AnalogBlock)) { // SVMake VAMS SYNC-2
         result->digitalValue = comp.findVamsHiddenVariable(

@@ -18,6 +18,7 @@
 #include "slang/ast/statements/ConditionalStatements.h"
 #include "slang/ast/symbols/ParameterSymbols.h"
 #include "slang/ast/symbols/VariableSymbols.h"
+#include "slang/ast/symbols/AnalogSymbols.h"
 #include "slang/ast/types/AllTypes.h"
 #include "slang/diagnostics/ConstEvalDiags.h"
 #include "slang/diagnostics/ExpressionsDiags.h"
@@ -878,8 +879,9 @@ Expression& BinaryExpression::fromComponents(Expression& lhs, Expression& rhs, B
             break;
         case BinaryOperator::Mod:
             // Result is forced to 4-state because result can be X.
-            // Different from divide because only integers are allowed.
-            good = bothIntegral;
+            // Different from divide because only integers are allowed, except in Verilog-AMS
+            // source (VAMS-2023 4.2.1, Table 4-2).
+            good = bothIntegral || (bothNumeric && isVamsScope(*context.scope));
             result->type = binaryTypeOfEnumBase(compilation, lt, rt, true);
             break;
         case BinaryOperator::BinaryAnd:
@@ -1511,6 +1513,13 @@ ConstantValue BinaryExpression::evalImpl(EvalContext& context) const {
     ConstantValue cvr = right().eval(context);
     if (!cvr)
         return nullptr;
+
+    // VAMS-2023 4.2.4: zero as the second operand of % is an error.
+    if (op == BinaryOperator::Mod && ((cvr.isReal() && cvr.real() == 0.0) ||
+                                      (cvr.isShortReal() && cvr.shortReal() == 0.0f))) {
+        context.addDiag(diag::ConstEvalRealModuloByZero, right().sourceRange);
+        return nullptr;
+    }
 
     return OpInfo::eval(op, cvl, cvr);
 }

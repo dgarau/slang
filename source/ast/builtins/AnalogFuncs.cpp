@@ -702,6 +702,16 @@ void Builtins::registerAnalogFuncs() {
     shaped(TokenKind::NoiseTableKeyword, "noise_table", AK::NoiseTable, "fs", 1);
     shaped(TokenKind::NoiseTableLogKeyword, "noise_table_log", AK::NoiseTableLog, "fs", 1);
 
+    // The system function spellings of Table 4-14 that SystemVerilog doesn't have.
+    auto spelled = [&](std::string_view name, auto... args) {
+        vamsSystemFunctions.emplace(name, std::make_shared<AnalogMathFunction>(name, args...));
+    };
+    spelled("$ln1p", ln1p1);
+    spelled("$expm1", expm1_1);
+    spelled("$abs", fabs1, IF::Abs);
+    spelled("$min", fmin2, IF::Min);
+    spelled("$max", fmax2, IF::Max);
+
     vamsSystemFunctions.emplace("$abstime", std::make_shared<AbstimeFunction>());
     vamsSystemFunctions.emplace("$bound_step", std::make_shared<BoundStepTask>());
     vamsSystemFunctions.emplace("$limit", std::make_shared<LimitFunction>());

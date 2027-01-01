@@ -163,6 +163,9 @@ public:
     /// The named branch, or null for an unnamed branch.
     const BranchSymbol* branch;
 
+    /// The index in `V(br[k])`, where @a branch is an element of a vector branch, else null.
+    const Expression* branchIndex = nullptr;
+
     /// The terminals (for a named branch, copies of the branch's terminals).
     AnalogTerminal positive;
     std::optional<AnalogTerminal> negative;

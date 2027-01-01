@@ -363,9 +363,10 @@ endmodule
     compilation.addSyntaxTree(tree);
     auto c = codes(compilation);
     std::ranges::sort(c, [](DiagCode x, DiagCode y) { return x.getCode() < y.getCode(); });
-    // `branch (<a>) portb;` names a net that is no port, and `branch (m.a) hier;` is legal.
-    std::vector<DiagCode> expected{diag::VamsNotSupported,          diag::PortBranchNotPort,
-                                   diag::BranchTerminalNotNet,      diag::BranchTerminalNoDiscipline,
+    // `branch (<a>) portb;` names a net that is no port, `branch (m.a) hier;` is legal, and
+    // `branch (v) vec;` is a vector branch (LANG-2 E).
+    std::vector<DiagCode> expected{diag::PortBranchNotPort,
+                                   diag::BranchTerminalNotNet, diag::BranchTerminalNoDiscipline,
                                    diag::BranchDisciplineMismatch, diag::BranchSameTerminal};
     std::ranges::sort(expected, [](DiagCode x, DiagCode y) { return x.getCode() < y.getCode(); });
     CHECK(c == expected);
@@ -4011,4 +4012,175 @@ module u1; leaf l(n); electrical m; reg q; real r; endmodule
     CHECK(front2("module a; wire n; analog I(n) <+ V(n); endmodule\n"
                  "module top; a x(); electrical x.n, y; endmodule\n")
               .empty());
+}
+
+TEST_CASE("VAMS LANG-2 E: % of real numbers (4.2.4)") {
+    auto value = [](const std::string& init) {
+        auto tree = vamsTree("module m; localparam real p = " + init + "; endmodule\n");
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+        CHECK(codes(compilation).empty());
+        return double(
+            compilation.getRoot().lookupName<ParameterSymbol>("m.p").getValue().real());
+    };
+    CHECK(value("5.5 % 2.0") == 1.5);
+    CHECK(value("-5.5 % 2") == -1.5);
+    CHECK(value("5.5 % -2.0") == 1.5);
+    CHECK(value("7 % 2.5") == 2.0);
+    // a - floor(a/b)*b, which is not fmod()
+    CHECK(value("1.0 % 0.1") == 0.0);
+
+    auto one = [](const std::string& text, bool vams = true) {
+        auto tree = vams ? vamsTree(text) : SyntaxTree::fromText(text, std::string_view("source"));
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+        return codes(compilation);
+    };
+    CHECK(one("module m; localparam real p = 5.5 % 0.0; endmodule\n") ==
+          std::vector<DiagCode>{diag::DivisionByZero, diag::ConstEvalRealModuloByZero});
+    CHECK(one("module m; localparam real z = 0; localparam real p = z != 0 ? 5.5 % z : 7; "
+              "endmodule\n") == NoDiags);
+    CHECK(one("module m; real r, s; initial r = s % 2.0; endmodule\n") == NoDiags);
+    CHECK(one("module m; real r, s; initial r = s % 2.0; endmodule\n", false) ==
+          std::vector<DiagCode>{diag::BadBinaryExpression});
+    CHECK(one("module m; real r = $ln1p(1.0) + $expm1(1.0) + $abs(-1.0) + $min(1, 2) + "
+              "$max(1, 2); endmodule\n") == NoDiags);
+    CHECK(one("module m; real r = $ln1p(1.0); endmodule\n", false) ==
+          std::vector<DiagCode>{diag::UnknownSystemName});
+}
+
+TEST_CASE("VAMS LANG-2 E: vector branches (3.12)") {
+    auto tree = vamsTree(R"(
+`include "disciplines.vams"
+module w(q);
+    inout [1:3] q;
+    electrical [1:3] q;
+    electrical [5:3] p;
+    electrical [0:0] n;
+    electrical g;
+    branch (p, q) br, up[5:7], down[2:0];
+    branch (p, g) shared;
+    branch (q[1:2], p[3+:2]) part;
+    branch (n, g) one;
+    branch (p[4], q[2]) scalar;
+    genvar i;
+    analog begin
+        for (i = 0; i < 3; i = i + 1) V(br[i]) <+ i;
+        V(one) <+ 1;
+        V(one[0]) <+ 1;
+    end
+endmodule
+module m;
+    electrical [1:3] q;
+    w u(q);
+    analog I(q[1]) <+ V(u.up[6]) + V(u.br[2]);
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto get = [&](std::string_view name) -> const BranchSymbol& {
+        return compilation.getRoot().lookupName<BranchSymbol>("m.u." + std::string(name));
+    };
+    // The nets of an element, by the numbers in their declarations; 9: the scalar net g.
+    auto ends = [&](const BranchSymbol& b) {
+        REQUIRE(b.getPositive().net);
+        REQUIRE(b.getNegative());
+        return std::pair(b.getPositive().index.value_or(9), b.getNegative()->index.value_or(9));
+    };
+    auto element = [&](std::string_view name, int32_t i) {
+        auto e = get(name).getElement(i);
+        REQUIRE(e);
+        return ends(*e);
+    };
+    using Ends = std::pair<int32_t, int32_t>;
+
+    CHECK(get("br").getRange() == ConstantRange{0, 2});
+    CHECK(element("br", 0) == Ends{5, 1});
+    CHECK(element("br", 1) == Ends{4, 2});
+    CHECK(element("br", 2) == Ends{3, 3});
+    CHECK(!get("br").getElement(3));
+    CHECK(!get("br").getElement(-1));
+    CHECK(get("br").getElement(1) == get("br").getElement(1));
+    CHECK(get("br").getElement(1)->name == "br[1]");
+    CHECK(get("br").getElement(1)->getDiscipline() == get("br").getDiscipline());
+    CHECK(get("br").getElement(0) != get("up").getElement(5));
+    CHECK(element("up", 5) == Ends{5, 1});
+    CHECK(element("up", 7) == Ends{3, 3});
+    CHECK(!get("up").getElement(0));
+    CHECK(element("down", 2) == Ends{5, 1});
+    CHECK(element("down", 0) == Ends{3, 3});
+    CHECK(element("shared", 0) == Ends{5, 9});
+    CHECK(element("shared", 2) == Ends{3, 9});
+    CHECK(get("part").getRange() == ConstantRange{0, 1});
+    CHECK(element("part", 0) == Ends{1, 4});
+    CHECK(element("part", 1) == Ends{2, 3});
+    CHECK(get("one").getElement(0) == &get("one"));
+    CHECK(!get("scalar").getRange());
+    CHECK(!get("scalar").getElement(0));
+}
+
+TEST_CASE("VAMS LANG-2 E: errors in vector branches") {
+    auto check = [](const std::string& decl, const std::string& statement = "") {
+        auto tree = vamsTree("`include \"disciplines.vams\"\nmodule m; electrical [3:5] p; "
+                             "electrical [1:3] q; electrical a, b; integer k; " +
+                             decl + " analog begin I(a) <+ 0; " + statement +
+                             " end endmodule\n");
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+        return codes(compilation);
+    };
+    using Codes = std::vector<DiagCode>;
+    const std::string br = "branch (p, q) br; branch (a, b) s;";
+    CHECK(check(br, "V(br[2]) <+ 1;") == Codes{});
+    CHECK(check(br, "V(br) <+ 1;") == Codes{diag::BranchVectorAccess});
+    CHECK(check(br, "V(p) <+ 1;") == Codes{diag::BranchVectorAccess});
+    CHECK(check(br, "V(br[3]) <+ 1;") == Codes{diag::BranchIndexRange});
+    CHECK(check(br, "V(br[-1]) <+ 1;") == Codes{diag::BranchIndexRange});
+    CHECK(check(br, "V(br[0:1]) <+ 1;") == Codes{diag::BranchElementSelect});
+    CHECK(check(br, "V(br[0][0]) <+ 1;") == Codes{diag::BranchElementSelect});
+    CHECK(check(br, "V(s[0]) <+ 1;") == Codes{diag::BranchNotVector});
+    CHECK(check(br, "V(br[k]) <+ 1;") == Codes{diag::ConstEvalNonConstVariable});
+    CHECK(check("branch (p, q[1:2]) b1;") == Codes{diag::BranchTerminalSizes});
+    CHECK(check("branch (p, q) b1[0:3];") == Codes{diag::BranchRangeSize});
+    CHECK(check("branch (a, b) b1[0:1];") == Codes{diag::BranchRangeScalar});
+    CHECK(check("branch (p, q) b1[0:2][0:1];") == Codes{diag::BranchDimensions});
+    CHECK(check("branch (p, p) b1;") == Codes{diag::BranchSameTerminal});
+    CHECK(check("branch (p, p[4]) b1;") == Codes{diag::BranchSameTerminal});
+    CHECK(check("electrical [0:4999] n; branch (n) b1;") == Codes{diag::BranchTooLarge});
+}
+
+TEST_CASE("VAMS LANG-2 E: an unrolled analog loop keeps its header") {
+    auto tree = vamsTree(R"(
+`include "disciplines.vams"
+module m;
+    electrical a;
+    genvar i;
+    real s;
+    analog begin
+        for (i = 1; i < 6; i = i + 2) s = i;
+        for (i = 0; i < 0; i = i + 1) s = i;
+    end
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+    std::vector<std::vector<int32_t>> loops;
+    auto& body = compilation.getRoot().lookupName<InstanceSymbol>("m").body;
+    for (auto& member : body.membersOfType<AnalogBlockSymbol>()) {
+        member.getBody().visit(makeVisitor([&](auto& visitor, const StatementList& list) {
+            if (list.genvarLoop) {
+                auto& loop = *list.genvarLoop;
+                CHECK(loop.variable->name == "i");
+                CHECK(loop.stop->kind == ExpressionKind::BinaryOp);
+                loops.emplace_back();
+                for (auto& index : loop.indices)
+                    loops.back().push_back(index.as<int32_t>().value());
+            }
+            visitor.visitDefault(list);
+        }));
+    }
+    CHECK(loops == std::vector<std::vector<int32_t>>{{1, 3, 5}, {}});
 }
