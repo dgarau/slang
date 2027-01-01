@@ -13,6 +13,7 @@
 #include "slang/ast/Compilation.h"
 #include "slang/ast/EvalContext.h"
 #include "slang/ast/SystemSubroutine.h"
+#include "slang/ast/expressions/AssignmentExpressions.h"
 #include "slang/ast/expressions/LiteralExpressions.h"
 #include "slang/ast/expressions/MiscExpressions.h"
 #include "slang/ast/symbols/SubroutineSymbols.h"
@@ -340,6 +341,9 @@ private:
 //   n  an expression
 //   c  a constant expression
 //   v  a constant vector: an array parameter or an assignment pattern; can be left empty
+//   e  as v, but a variable array or a pattern with elements that are not constant will do: 4.5.14
+//      makes the value at the start of the analysis the constant value, and the simulator has that
+//   t  a tolerance: an expression (4.5.14 again) or the name of a nature (4.5.11)
 //   f  a constant vector or the name of a file
 //   s  a string
 // The arguments from the first optional one on can be left empty.
@@ -350,14 +354,27 @@ public:
         AnalogRuntimeBuiltin(name, kind), shape(shape), minArgs(minArgs) {}
 
     bool allowEmptyArgument(size_t index) const final {
-        return index < shape.size() && (index >= minArgs || shape[index] == 'v');
+        return index < shape.size() && (index >= minArgs || isVector(shape[index]));
     }
 
     const Expression& bindArgument(size_t argIndex, const ASTContext& context,
                                    const ExpressionSyntax& syntax,
                                    const Args& previousArgs) const final {
+        // A nature is in no scope; whatever a scope has under that name comes first.
+        if (argIndex < shape.size() && shape[argIndex] == 't' &&
+            syntax.kind == SyntaxKind::IdentifierName) {
+            LookupResult result;
+            Lookup::name(syntax.as<NameSyntax>(), context, LookupFlags::AllowDeclaredAfter, result);
+            auto& comp = context.getCompilation();
+            auto name = syntax.as<IdentifierNameSyntax>().identifier.valueText();
+            if (auto nature = result.found ? nullptr : comp.getNature(name)) {
+                return *comp.emplace<ArbitrarySymbolExpression>(
+                    *context.scope, *nature, comp.getVoidType(), nullptr, syntax.sourceRange());
+            }
+        }
+
         // The number of values gives the pattern its type.
-        if (argIndex < shape.size() && (shape[argIndex] == 'v' || shape[argIndex] == 'f') &&
+        if (argIndex < shape.size() && (isVector(shape[argIndex]) || shape[argIndex] == 'f') &&
             syntax.kind == SyntaxKind::AssignmentPatternExpression) {
             auto& ape = syntax.as<AssignmentPatternExpressionSyntax>();
             size_t count = 0;
@@ -401,6 +418,25 @@ public:
 private:
     static constexpr size_t MaxVector = 1 << 20;
 
+    static bool isVector(char what) { return what == 'v' || what == 'e'; }
+
+    // A pattern, or a variable array or a part of one: the simulator looks for the values. What is
+    // constant is still evaluated here, each element by itself, so that the expressions keep it.
+    static bool valuesAtStart(const ASTContext& context, const Expression& arg) {
+        std::span<const Expression* const> elements;
+        if (auto simple = arg.as_if<SimpleAssignmentPatternExpression>())
+            elements = simple->elements();
+        else if (auto replicated = arg.as_if<ReplicatedAssignmentPatternExpression>())
+            elements = replicated->elements();
+        for (auto element : elements)
+            context.tryEval(*element);
+        if (!elements.empty())
+            return true;
+
+        auto symbol = arg.getSymbolReference();
+        return symbol && VariableSymbol::isKind(symbol->kind);
+    }
+
     bool checkArg(const ASTContext& context, const Expression& arg, size_t index,
                   char what) const {
         if (what == 's' || (what == 'f' && isString(arg))) {
@@ -410,15 +446,18 @@ private:
             return false;
         }
 
-        if (what == 'v' || what == 'f') {
+        if (isVector(what) || what == 'f') {
             auto& type = *arg.type;
             if (!type.isUnpackedArray() || !type.hasFixedRange() ||
                 !type.getArrayElementType()->isNumeric()) {
                 context.addDiag(diag::AnalogArgNotVector, arg.sourceRange) << index + 1 << name;
                 return false;
             }
-            return bool(context.eval(arg));
+            return (what == 'e' && valuesAtStart(context, arg)) || bool(context.eval(arg));
         }
+
+        if (what == 't' && arg.kind == ExpressionKind::ArbitrarySymbol)
+            return true;
 
         if (!arg.type->isNumeric()) {
             badArg(context, arg);
@@ -435,6 +474,8 @@ private:
                 return false;
             }
         }
+        if (what == 't')
+            context.tryEval(arg);
         return what != 'c' || bool(context.eval(arg));
     }
 
@@ -647,10 +688,10 @@ void Builtins::registerAnalogFuncs() {
     shaped(TokenKind::AbsDelayKeyword, "absdelay", AK::AbsDelay, "nnc", 2);
     shaped(TokenKind::SlewKeyword, "slew", AK::Slew, "nnn", 1);
     shaped(TokenKind::LastCrossingKeyword, "last_crossing", AK::LastCrossing, "nn", 1);
-    shaped(TokenKind::LaplaceNdKeyword, "laplace_nd", AK::LaplaceNd, "nvvc", 3);
-    shaped(TokenKind::LaplaceNpKeyword, "laplace_np", AK::LaplaceNp, "nvvc", 3);
-    shaped(TokenKind::LaplaceZdKeyword, "laplace_zd", AK::LaplaceZd, "nvvc", 3);
-    shaped(TokenKind::LaplaceZpKeyword, "laplace_zp", AK::LaplaceZp, "nvvc", 3);
+    shaped(TokenKind::LaplaceNdKeyword, "laplace_nd", AK::LaplaceNd, "neet", 3);
+    shaped(TokenKind::LaplaceNpKeyword, "laplace_np", AK::LaplaceNp, "neet", 3);
+    shaped(TokenKind::LaplaceZdKeyword, "laplace_zd", AK::LaplaceZd, "neet", 3);
+    shaped(TokenKind::LaplaceZpKeyword, "laplace_zp", AK::LaplaceZp, "neet", 3);
     shaped(TokenKind::ZiNdKeyword, "zi_nd", AK::ZiNd, "nvvcnc", 4);
     shaped(TokenKind::ZiNpKeyword, "zi_np", AK::ZiNp, "nvvcnc", 4);
     shaped(TokenKind::ZiZdKeyword, "zi_zd", AK::ZiZd, "nvvcnc", 4);

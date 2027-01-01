@@ -2409,6 +2409,72 @@ endmodule
     NO_COMPILATION_ERRORS;
 }
 
+TEST_CASE("VAMS OPER-2: Laplace coefficients that are not constant, a nature as tolerance") {
+    auto tree = vamsTree(R"(
+`include "disciplines.vams"
+module m;
+    electrical a;
+    parameter real num[0:1] = '{1.0, 2.0};
+    real x, tau;
+    real v[0:3];
+    analog begin
+        x = laplace_nd(V(a), '{1.0, tau}, '{1, tau, 2*tau + 1n});
+        x = laplace_nd(V(a), v, v[0:1]) + laplace_nd(V(a), num, '{2{tau}});
+        x = laplace_zp(V(a), '{-tau, 0}, '{-1/tau, 0.0}, tau);
+        x = laplace_zd(V(a), , '{1, tau}, Voltage) + laplace_np(V(a), '{1}, v, Current);
+    end
+endmodule
+
+// A name of the scope comes before a nature.
+module n;
+    electrical a;
+    parameter real Voltage = 1n;
+    real x;
+    analog x = laplace_nd(V(a), '{1}, '{1, 1n}, Voltage);
+endmodule
+
+module k;
+    electrical a;
+    parameter real num[0:1] = '{1.0, 2.0};
+    real x, tau;
+    analog x = laplace_nd(V(a), '{1}, '{tau, num[1]});
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    NO_COMPILATION_ERRORS;
+
+    auto tolerance = [&](std::string_view instance) {
+        const Expression* found = nullptr;
+        compilation.getRoot().lookupName<InstanceSymbol>(instance).visit(makeVisitor(
+            [&](auto& visitor, const CallExpression& call) {
+                if (call.arguments().size() == 4)
+                    found = call.arguments()[3];
+                visitor.visitDefault(call);
+            }));
+        return found;
+    };
+    auto nature = tolerance("m");
+    REQUIRE(nature);
+    REQUIRE(nature->kind == ExpressionKind::ArbitrarySymbol);
+    CHECK(nature->as<ArbitrarySymbolExpression>().symbol == compilation.getNature("Current"));
+    auto parameter = tolerance("n");
+    REQUIRE(parameter);
+    CHECK(parameter->getConstant());
+
+    // An element that is constant keeps its value beside one that is not.
+    const Expression* pattern = nullptr;
+    compilation.getRoot().lookupName<InstanceSymbol>("k").visit(
+        makeVisitor([&](auto&, const CallExpression& call) { pattern = call.arguments()[2]; }));
+    REQUIRE(pattern);
+    auto elements = pattern->as<SimpleAssignmentPatternExpression>().elements();
+    REQUIRE(elements.size() == 2);
+    CHECK(!elements[0]->getConstant());
+    REQUIRE(elements[1]->getConstant());
+    CHECK(elements[1]->getConstant()->real() == 2.0);
+    CHECK(parameter->kind == ExpressionKind::NamedValue);
+}
+
 TEST_CASE("VAMS FRONT-1: analog operator argument errors") {
     auto check = [](std::string_view expr, DiagCode code, const char* prefix = "x = ") {
         auto tree = vamsTree(std::string("`include \"disciplines.vams\"\nmodule m;\n"
@@ -2436,8 +2502,13 @@ endmodule
     check("laplace_nd(x, {1'b1, 1'b0}, '{1})", diag::AnalogArgNotVector);
     check("laplace_nd(x, '{1}, 1)", diag::AnalogArgNotVector);
     check("laplace_nd(x, '{1})", diag::TooFewArguments);
-    check("laplace_nd(x, v, '{1})", diag::ConstEvalNonConstVariable);
-    check("laplace_nd(x, '{1}, '{x})", diag::ConstEvalNonConstVariable);
+    check("laplace_nd(x, '{1}, x)", diag::AnalogArgNotVector);
+    check("laplace_nd(x, '{1}, '{1}, Nothing)", diag::UndeclaredIdentifier);
+    check("laplace_nd(x, '{1}, '{1}, br)", diag::NotAValue);
+    check("zi_nd(x, v, '{1}, 1n)", diag::ConstEvalNonConstVariable);
+    check("zi_nd(x, '{1}, '{x}, 1n)", diag::ConstEvalNonConstVariable);
+    check("zi_zp(x, , '{x, 0}, 1n)", diag::ConstEvalNonConstVariable);
+    check("noise_table('{1, x})", diag::ConstEvalNonConstVariable, "I(a) <+ ");
     check("zi_nd(x, '{1}, '{1})", diag::TooFewArguments);
     check("zi_nd(x, '{1}, '{1}, x)", diag::ConstEvalNonConstVariable);
     check("white_noise(x, 1)", diag::AnalogArgNotString);
