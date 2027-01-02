@@ -50,6 +50,10 @@ public:
     /// expressions their width, also by the name of a parameter. Returns nullptr if there is none.
     static const IntegerLiteral* findVamsWide(std::span<const Expression* const> exprs);
 
+    /// SVMake VAMS WIDE-2: warns where such a number, which keeps a result from wrapping at
+    /// 32 bits, can change whether the expression is zero.
+    static void checkVamsWideTruth(const ASTContext& context, const Expression& expr);
+
     static bool isKind(ExpressionKind kind) { return kind == ExpressionKind::IntegerLiteral; }
 
 private:

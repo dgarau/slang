@@ -690,10 +690,22 @@ int i = 2147483648;
 -Wvams-wide-compare
 Issued in Verilog-AMS source, where a decimal number above 2147483647 has 64 bits. It makes the whole
 comparison 64 bits wide, so arithmetic in it doesn't wrap at 32 bits. Give the number a size to compare 32 bits.
+Also issued for a condition, which is a comparison with zero.
 ```
 module m;
     reg [31:0] r;
     initial if (~r == 4294967295) $display("r is zero"); // never; 32'hFFFFFFFF compares 32 bits
+endmodule
+```
+
+-Wvams-wide-concat
+Issued in Verilog-AMS source, where a decimal number above 2147483647 has 64 bits, and so has an
+unsized parameter with such a value. Each bit counts in a concatenation.
+```
+module m;
+    parameter P = 3000000000;
+    reg [63:0] q;
+    initial q = {32'd1, P}; // 32'd0 above P; declare P as [31:0]
 endmodule
 ```
 

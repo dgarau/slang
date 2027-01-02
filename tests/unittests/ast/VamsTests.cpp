@@ -4418,7 +4418,7 @@ TEST_CASE("VAMS WIDE-2: comparisons that a wide number changes") {
     auto check = [](std::string_view statement, std::vector<DiagCode> expected) {
         auto tree = vamsTree("`define ALL(x) ((x) == 4294967295)\n`define IS(x, op, y) ((x) op (y))\n"
                              "module m; integer i, k; reg [31:0] r; reg [63:0] w; reg b;\n"
-                             "parameter integer N = -1; parameter F = 4294967295;\n"
+                             "parameter integer N = -1; parameter [31:0] U1 = 1; parameter F = 4294967295;\n"
                              "parameter [63:0] Z = 64'd4294967295;\n"
                              "initial " +
                              std::string(statement) + "\nendmodule\n");
@@ -4453,6 +4453,53 @@ TEST_CASE("VAMS WIDE-2: comparisons that a wide number changes") {
     check("b = F + 1 != i;", range);
     check("b = `ALL(i);", range);
     check("b = `IS(i, ==, 4294967295);", none);
+
+    // casez and casex compare as case does.
+    check("casez (i) 4294967295: k = 1; default: k = 2; endcase", range);
+    check("casex (i) 4294967295: k = 1; default: k = 2; endcase", range);
+    check("casez (r - 1) 4294967295: k = 1; default: k = 2; endcase", wide);
+    check("casex (r - 1) 4294967295: k = 1; default: k = 2; endcase", wide);
+
+    // A condition is a comparison with zero.
+    const std::vector<DiagCode> truth{diag::VamsWideTruth},
+        both{diag::IntBoolConv, diag::VamsWideTruth};
+    check("while (r + 4294967295) r = r + 4294967295;", both);
+    check("for (r = 5; r + F; r = r - 1) k = 1;",
+          {diag::IntBoolConv, diag::VamsWideTruth, diag::ArithOpMismatch});
+    check("if (r + 4294967295) k = 1;", both);
+    check("if (~r ^ 4294967295) k = 1;", truth);
+    check("b = !(r + 4294967295);", truth);
+    check("b = (r + 4294967295) && b;", both);
+    check("k = (r + 4294967295) ? 1 : 2;", both);
+    check("if ((r + 1) >> (F - F)) k = 1;", none);
+    check("if (((r + 1) & F) >> 1) k = 1;", {diag::BitwiseOpMismatch});
+    check("if (((r + 1) | 4294967296) >> 1) k = 1;",
+          {diag::VamsWideTruth, diag::BitwiseOpMismatch});
+    check("if (i ^ 4294967295) k = 1;", truth);
+    check("if (i & 4294967295) k = 1;", none);
+    check("if (r ^ 4294967295) k = 1;", none);
+    check("if (i | 4294967295) k = 1;", {diag::IntBoolConv});
+    check("if (b ? r : 4294967295) k = 1;", {diag::IntBoolConv});
+    check("if (r - 32'd4294967295) k = 1;", {diag::IntBoolConv});
+    check("if (w + 4294967295) k = 1;", {diag::IntBoolConv});
+
+    // A parameter has no size to see in a concatenation.
+    check("w = {r, F};", {diag::WidthTruncate, diag::VamsWideConcat});
+    check("w = {2{F}};", {diag::ConstantConversion, diag::VamsWideConcat});
+    check("w = {r, r & F};",
+          {diag::WidthTruncate, diag::VamsWideConcat, diag::BitwiseOpMismatch});
+    check("w = {r, 32'd3000000000};", none);
+    check("w = {Z};", none);
+
+    // Equal in 64 bits if, and only if, equal in 32.
+    check("b = (i & 2147483648) != 0;", none);
+    check("case (i & 4294967295) 5: k = 1; default: k = 2; endcase", none);
+    check("b = (i & 2147483648) == ~r;",
+          {diag::SignConversion, diag::SignCompare, diag::VamsWideCompare});
+    check("b = (32'hFFFFFFFF + U1) == (r & 4294967295);", wide);
+    check("if (U1 + 32'hFFFFFFFF + 4294967296) k = 1;", both);
+    check("b = (i & 4294967295) < 5;", wide);
+    check("b = (((r + 4294967295) >> 1) & 4294967295) == 5;", wide); // another low half
 
     // Right as they are, or told by the analysis of tautological comparisons.
     check("b = r == 4294967295;", none);

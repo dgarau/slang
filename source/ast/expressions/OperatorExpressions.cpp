@@ -240,11 +240,120 @@ const IntegerLiteral* IntegerLiteral::findVamsWide(std::span<const Expression* c
     return operands.literal;
 }
 
+namespace {
+
+// What such a number changes in the value of an operand, compared with a computation in 32 bits.
+struct VamsWideValue {
+    bool sameLow;  // the low 32 bits are those of a computation in 32 bits
+    bool highZero; // the bits above them are zero
+    bool sameZero; // it is zero if, and only if, a computation in 32 bits gives zero
+
+    static VamsWideValue of(const ASTContext& context, const Expression& expr) {
+        const VamsWideValue changed{false, false, false}, same{true, true, true};
+        // Not for an operator: its constant value here can be one that is cut to 32 bits.
+        if (expr.kind == ExpressionKind::IntegerLiteral || ValueExpressionBase::isKind(expr.kind)) {
+            if (auto cv = context.tryEval(expr); cv.isInteger()) {
+                auto& value = cv.integer();
+                if (!value.hasUnknown() && !(value.isSigned() && value.isNegative())) {
+                    const bool high = value.getActiveBits() <= 32;
+                    return {true, high, high || uint32_t(value.getRawPtr()[0]) != 0};
+                }
+            }
+        }
+
+        switch (expr.kind) {
+            case ExpressionKind::Conversion: {
+                auto& conv = expr.as<ConversionExpression>();
+                if (conv.isImplicit() && conv.operand().type->isIntegral())
+                    return of(context, conv.operand());
+                break;
+            }
+            case ExpressionKind::MinTypMax:
+                return of(context, expr.as<MinTypMaxExpression>().selected());
+            case ExpressionKind::UnaryOp: {
+                auto& unary = expr.as<UnaryExpression>();
+                if (unary.op == UnaryOperator::Plus)
+                    return of(context, unary.operand());
+                if (unary.op == UnaryOperator::Minus || unary.op == UnaryOperator::BitwiseNot)
+                    return {of(context, unary.operand()).sameLow, false, false};
+                break;
+            }
+            case ExpressionKind::ConditionalOp: {
+                auto& cond = expr.as<ConditionalExpression>();
+                auto l = of(context, cond.left()), r = of(context, cond.right());
+                return {l.sameLow && r.sameLow, l.highZero && r.highZero, l.sameZero && r.sameZero};
+            }
+            case ExpressionKind::BinaryOp: {
+                auto& bin = expr.as<BinaryExpression>();
+                auto lhs = [&] { return of(context, bin.left()); };
+                auto rhs = [&] { return of(context, bin.right()); };
+                switch (bin.op) {
+                    case BinaryOperator::Add:
+                    case BinaryOperator::Subtract:
+                    case BinaryOperator::Multiply:
+                        return {lhs().sameLow && rhs().sameLow, false, false};
+                    case BinaryOperator::BinaryAnd:
+                    case BinaryOperator::BinaryOr:
+                    case BinaryOperator::BinaryXor: {
+                        auto l = lhs(), r = rhs();
+                        const bool low = l.sameLow && r.sameLow;
+                        const bool high = bin.op == BinaryOperator::BinaryAnd
+                                              ? l.highZero || r.highZero
+                                              : l.highZero && r.highZero;
+                        const bool either = bin.op == BinaryOperator::BinaryOr && l.sameZero &&
+                                            r.sameZero;
+                        return {low, high, (low && high) || either};
+                    }
+                    case BinaryOperator::LogicalShiftRight: {
+                        auto l = lhs();
+                        return l.sameLow && l.highZero ? same : changed;
+                    }
+                    case BinaryOperator::LogicalShiftLeft:
+                    case BinaryOperator::ArithmeticShiftLeft:
+                        return {lhs().sameLow, false, false};
+                    case BinaryOperator::ArithmeticShiftRight:
+                    case BinaryOperator::BinaryXnor:
+                    case BinaryOperator::Divide:
+                    case BinaryOperator::Mod:
+                    case BinaryOperator::Power:
+                        return changed;
+                    default:
+                        break;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+
+        // A value of its own, extended with its sign or with zeros.
+        if (expr.type->getBitWidth() > 32)
+            return changed;
+        return {true, !expr.type->isSigned(), true};
+    }
+};
+
+} // namespace
+
+void IntegerLiteral::checkVamsWideTruth(const ASTContext& context, const Expression& expr) {
+    if (!expr.type->isIntegral() || expr.type->getBitWidth() <= 32 || !isVamsScope(*context.scope))
+        return;
+
+    VamsWideOperands all;
+    all.visit(expr);
+    if (!all.literal || all.isWide || !all.wraps || VamsWideValue::of(context, expr).sameZero)
+        return;
+
+    context.addDiag(diag::VamsWideTruth, expr.sourceRange)
+        << all.literal->getValue().toString(LiteralBase::Decimal, false)
+        << expr.type->getBitWidth() << all.literal->sourceRange;
+}
+
 // Warns where a comparison of values of 32 bits or fewer has another result because a number above
 // 2^31-1 in Verilog-AMS source isn't cut to 32 bits.
 static void checkVamsWideComparison(const ASTContext& context,
                                     std::span<const Expression* const> operands, bool isCase,
-                                    SourceRange range) {
+                                    bool isEquality, SourceRange range) {
     auto isWide = [](const Expression* expr) {
         return expr->type->isIntegral() && expr->type->getBitWidth() > 32;
     };
@@ -259,6 +368,14 @@ static void checkVamsWideComparison(const ASTContext& context,
     }
     if (!all.literal || all.isWide)
         return;
+
+    // Equal in 64 bits if, and only if, equal in 32: nothing to say.
+    if (isEquality && all.wraps && std::ranges::all_of(operands, [&](auto expr) {
+            auto value = VamsWideValue::of(context, *expr);
+            return value.sameLow && value.highZero;
+        })) {
+        return;
+    }
 
     if (all.wraps) {
         bitwidth_t width = 0;
@@ -458,8 +575,11 @@ bool Expression::bindMembershipExpressions(const ASTContext& context, TokenKind 
     if (bad)
         return false;
 
-    if (keyword == TokenKind::CaseKeyword)
-        checkVamsWideComparison(context, results, /* isCase */ true, valueRes.sourceRange);
+    if (keyword == TokenKind::CaseKeyword || keyword == TokenKind::CaseZKeyword ||
+        keyword == TokenKind::CaseXKeyword) {
+        checkVamsWideComparison(context, results, /* isCase */ true, /* isEquality */ true,
+                                valueRes.sourceRange);
+    }
 
     size_t index = 0;
     for (auto result : results) {
@@ -536,6 +656,8 @@ Expression& UnaryExpression::fromSyntax(Compilation& compilation,
             result->type = type->isFourState() ? &compilation.getLogicType()
                                                : &compilation.getBitType();
             selfDetermined(context, result->operand_);
+            if (good)
+                IntegerLiteral::checkVamsWideTruth(context, *result->operand_);
             break;
         case SyntaxKind::UnaryBitwiseNotExpression:
             // Supported for integral only. Result is same as input type.
@@ -1078,7 +1200,10 @@ Expression& BinaryExpression::fromComponents(Expression& lhs, Expression& rhs, B
     // Before the operands take the type of the comparison.
     if (OpInfo::isComparison(op) && bothIntegral) {
         const Expression* operands[] = {&lhs, &rhs};
-        checkVamsWideComparison(context, operands, /* isCase */ false, opRange);
+        const bool isEquality = op == BinaryOperator::Equality || op == BinaryOperator::Inequality ||
+                                op == BinaryOperator::CaseEquality ||
+                                op == BinaryOperator::CaseInequality;
+        checkVamsWideComparison(context, operands, /* isCase */ false, isEquality, opRange);
     }
 
     auto forceFourState = [](Compilation& compilation, const Type* forceType) {
@@ -2457,6 +2582,16 @@ Expression& ConcatenationExpression::fromSyntax(Compilation& comp,
         if (arg->isUnsizedInteger() && !unsizedWarned && !isReplicationCount(syntax)) {
             context.addDiag(diag::UnsizedInConcat, arg->sourceRange) << type.getBitWidth();
             unsizedWarned = true;
+        }
+        else if (type.getBitWidth() > 32 && !isReplicationCount(syntax) &&
+                 isVamsScope(*context.scope)) {
+            // SVMake VAMS WIDE-2: also by the name of a parameter, which has no size to see.
+            const Expression* operands[] = {arg};
+            if (auto literal = IntegerLiteral::findVamsWide(operands)) {
+                context.addDiag(diag::VamsWideConcat, arg->sourceRange)
+                    << literal->getValue().toString(LiteralBase::Decimal, false)
+                    << type.getBitWidth() << literal->sourceRange;
+            }
         }
 
         // Can't overflow because 2*maxWidth is still less than 2^32-1.

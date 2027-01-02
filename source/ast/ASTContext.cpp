@@ -10,6 +10,7 @@
 #include "slang/ast/Compilation.h"
 #include "slang/ast/EvalContext.h"
 #include "slang/ast/expressions/ConversionExpression.h"
+#include "slang/ast/expressions/LiteralExpressions.h"
 #include "slang/ast/expressions/MiscExpressions.h"
 #include "slang/ast/expressions/OperatorExpressions.h"
 #include "slang/ast/symbols/AttributeSymbol.h"
@@ -332,6 +333,8 @@ bool ASTContext::requireBooleanConvertible(const Expression& expr) const {
         if (!isMaskOrRShift())
             addDiag(diag::IntBoolConv, expr.sourceRange) << *expr.type;
     }
+
+    IntegerLiteral::checkVamsWideTruth(*this, expr);
 
     return true;
 }
