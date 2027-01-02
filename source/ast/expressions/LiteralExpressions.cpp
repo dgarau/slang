@@ -43,7 +43,14 @@ Expression& IntegerLiteral::fromSyntax(Compilation& comp, const LiteralExpressio
 
     const Type* type;
     SVInt val = syntax.literal.intValue();
-    if (val.getBitWidth() < 32 || comp.languageVersion() < LanguageVersion::v1800_2023) {
+
+    // SVMake VAMS WIDE-2: the lexer makes unsigned tokens only. The parser gives a signed one of
+    // its final width to a number above 2^31-1 in Verilog-AMS source.
+    const bool isVamsWide = val.isSigned() && val.getBitWidth() >= 64;
+    if (isVamsWide) {
+        type = &comp.getType(val.getBitWidth(), IntegralFlags::Signed);
+    }
+    else if (val.getBitWidth() < 32 || comp.languageVersion() < LanguageVersion::v1800_2023) {
         // In v2023 the rule changed to not truncate unsized literals.
         // Literals smaller than 32 bits are always sized up to 32.
         val = val.resize(32);
@@ -59,7 +66,10 @@ Expression& IntegerLiteral::fromSyntax(Compilation& comp, const LiteralExpressio
         type = &comp.getType(val.getBitWidth(), IntegralFlags::Signed);
     }
 
-    return *comp.emplace<IntegerLiteral>(comp, *type, std::move(val), true, syntax.sourceRange());
+    auto result = comp.emplace<IntegerLiteral>(comp, *type, std::move(val), true,
+                                               syntax.sourceRange());
+    result->isVamsWide = isVamsWide;
+    return *result;
 }
 
 Expression& IntegerLiteral::fromSyntax(Compilation& compilation,

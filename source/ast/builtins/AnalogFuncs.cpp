@@ -147,6 +147,8 @@ public:
         // abs, min, max of integer arguments are integer (4.3.1).
         if (intForm != IntForm::None &&
             std::ranges::all_of(args, [](auto arg) { return arg->type->isIntegral(); })) {
+            if (auto width = resultWidth(args); width > 32)
+                return comp.getType(width, IntegralFlags::Signed);
             return comp.getIntegerType();
         }
         return comp.getRealType();
@@ -185,7 +187,7 @@ public:
                 case IntForm::None:
                     break;
             }
-            return SVInt(32, uint64_t(r), true);
+            return SVInt(resultWidth(args), uint64_t(r), true);
         }
 
         double a = values[0].convertToReal().real();
@@ -196,6 +198,17 @@ public:
     }
 
 private:
+    // WIDE-2: an integer has at least 32 bits (VAMS-2023 2.6.1), and as many as a decimal number
+    // above 2^31-1 among the arguments needs.
+    static bitwidth_t resultWidth(const Args& args) {
+        bitwidth_t width = 32;
+        if (IntegerLiteral::findVamsWide(args)) {
+            for (auto arg : args)
+                width = std::max(width, arg->type->getBitWidth());
+        }
+        return width;
+    }
+
     F1 f1 = nullptr;
     F2 f2 = nullptr;
     size_t arity;

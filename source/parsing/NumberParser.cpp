@@ -331,4 +331,15 @@ void NumberParser::reportIntOverflow(Token token) {
     addDiag(diag::SignedIntegerOverflow, token.location()) << val;
 }
 
+Token NumberParser::widenVamsInteger(Token token) {
+    SVInt value = token.intValue();
+    value = value.resize(std::max<bitwidth_t>(64, value.getActiveBits() + 1));
+    value.setSigned(true);
+
+    Token result(alloc, TokenKind::IntegerLiteral, token.trivia(), token.rawText(),
+                 token.location(), value);
+    result.setVamsInteger();
+    return result;
+}
+
 } // namespace slang::parsing

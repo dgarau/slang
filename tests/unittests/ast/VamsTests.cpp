@@ -15,6 +15,7 @@
 #include "slang/ast/SystemSubroutine.h"
 #include "slang/ast/symbols/AnalogSymbols.h"
 #include "slang/diagnostics/VamsDiags.h"
+#include "slang/parsing/Parser.h"
 #include "slang/parsing/Preprocessor.h"
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxPrinter.h"
@@ -4287,4 +4288,182 @@ endmodule
     Compilation c3;
     c3.addSyntaxTree(sv);
     CHECK(codes(c3) == std::vector<DiagCode>{diag::UnknownSystemName});
+}
+
+TEST_CASE("VAMS WIDE-2: a decimal number above 2^31-1 has 64 bits (2.6.1)") {
+    // The parameters before the module are in the compilation unit, which is no VAMS scope.
+    auto tree = vamsTree(R"(
+localparam U = 2400000000;
+module m;
+    localparam F = 2400000000;
+    localparam real R = 2400000000, P = 2*F, S = 3000000000 + 3000000000, M = -3000000000,
+                    Q = 1.0/4000000000, X = max(F, 1), Y = abs(-3000000000), Z = min(5000000000, 2*F);
+    localparam A = 2147483647, B = 2147483648, C = -2147483648;
+    localparam D = 9223372036854775807, E = 9223372036854775808, G = 18446744073709551616;
+    localparam integer K = 4294967295;
+    localparam V = max(64'd5000000000, 1), W = abs(-3);
+    localparam H = 'd4294967295, J = 64'd5000000000, L = 'sd4294967295;
+endmodule
+)");
+    Compilation compilation;
+    compilation.addSyntaxTree(tree);
+    CHECK(codes(compilation) == std::vector<DiagCode>{diag::ConstantConversion}); // K
+
+    auto& body = compilation.getRoot().lookupName<InstanceSymbol>("m").body;
+    auto value = [&](std::string_view name) {
+        return body.find<ParameterSymbol>(name).getValue();
+    };
+    auto real = [&](std::string_view name) { return double(value(name).real()); };
+    auto type = [&](std::string_view name) {
+        return body.find<ParameterSymbol>(name).getType().toString();
+    };
+    CHECK(real("R") == 2.4e9);
+    CHECK(real("P") == 4.8e9);
+    CHECK(real("S") == 6e9);
+    CHECK(real("M") == -3e9);
+    CHECK(real("Q") == 2.5e-10);
+    CHECK(real("X") == 2.4e9);
+    CHECK(real("Y") == 3e9);
+    CHECK(real("Z") == 4.8e9);
+
+    // At least 32 bits is what the standard asks for; 1800-2023 would take 33 here, where twice
+    // the number wraps.
+    CHECK(value("F").integer().getBitWidth() == 64);
+    CHECK(value("F").integer().isSigned());
+    CHECK(value("A").integer().getBitWidth() == 32);
+    CHECK(value("B").integer() == 2147483648ll);
+    CHECK(value("C").integer() == -2147483648ll);
+    CHECK(value("D").integer().getBitWidth() == 64);
+    CHECK(value("D").integer() == INT64_MAX);
+    CHECK(value("E").integer().getBitWidth() == 65);
+    CHECK(value("E").toString() == "65'sd9223372036854775808");
+    CHECK(value("G").integer().getBitWidth() == 66);
+    CHECK(value("K").integer() == -1);
+
+    // Numbers with a base are as they were.
+    CHECK(value("V").integer().getBitWidth() == 32);
+    CHECK(value("W").integer().getBitWidth() == 32);
+    CHECK(value("H").integer().getBitWidth() == 32);
+    CHECK(value("H").integer() == 4294967295ll);
+    CHECK(value("J").integer().getBitWidth() == 64);
+    CHECK(!value("J").integer().isSigned());
+    CHECK(value("L").integer().getBitWidth() == 33);
+    CHECK(compilation.getRoot().compilationUnits[0]->find<ParameterSymbol>("U").getValue()
+              .integer() == 2400000000ll);
+
+    // The literal says what it is, also with 1800-2023, and no other one does.
+    auto options = vamsOptions();
+    ParserOptions parserOptions;
+    parserOptions.languageVersion = LanguageVersion::v1800_2023;
+    options.set(parserOptions);
+    CompilationOptions compOptions;
+    compOptions.languageVersion = LanguageVersion::v1800_2023;
+    options.set(compOptions);
+    auto newer = vamsTree(
+        "module m; integer i; initial i = 2147483648 + 2147483647 + 64'd5000000000; endmodule",
+        options);
+    Compilation c2(options);
+    c2.addSyntaxTree(newer);
+    CHECK(codes(c2) == std::vector<DiagCode>{diag::ConstantConversion});
+    std::vector<bool> wide;
+    c2.getRoot().visit(makeVisitor([&](auto&, const IntegerLiteral& lit) {
+        wide.push_back(lit.isVamsWide);
+        if (lit.isVamsWide)
+            CHECK(lit.getValue().getBitWidth() == 64);
+    }));
+    CHECK(wide == std::vector<bool>{true, false, false});
+}
+
+TEST_CASE("VAMS WIDE-2: the number follows the text it is used in") {
+    // `next` is what leaves Verilog-AMS text right after the number; each number that is cut warns.
+    auto check = [](const std::string& text, std::vector<int64_t> values, size_t warnings) {
+        auto tree = SyntaxTree::fromText(closed(text), vamsOptions());
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+        INFO(text);
+        size_t count = 0;
+        for (auto code : codes(compilation)) {
+            CHECK(code == diag::SignedIntegerOverflow);
+            count++;
+        }
+        CHECK(count == warnings);
+        std::vector<int64_t> found;
+        for (auto& param : compilation.getRoot()
+                               .compilationUnits[0]
+                               ->membersOfType<ParameterSymbol>())
+            found.push_back(*param.getValue().integer().as<int64_t>());
+        CHECK(found == values);
+    };
+    const std::string vams = "`begin_keywords \"VAMS-2023\"\n", end = "`end_keywords\n";
+    check("localparam A = 3000000000;\n" + vams + "localparam B = 3000000000;\n" + end +
+              "localparam C = 3000000000;\n",
+          {-1294967296, 3000000000, -1294967296}, 2);
+
+    // A macro's text is read where it is defined, and belongs to the text that uses it.
+    check("`define N 3000000000\n" + vams + "localparam B = `N;\n" + end + "localparam C = `N;\n",
+          {3000000000, -1294967296}, 1);
+    check(vams + "`define N 3000000000\nlocalparam B = `N;\n" + end + "localparam C = `N;\n",
+          {3000000000, -1294967296}, 1);
+
+    // The parser looks at the token after the number before it takes the number's value.
+    check(vams + "localparam B = 3000000000\n" + end + "; localparam C =\n" + vams +
+              "3000000000\n" + end + ";\n",
+          {3000000000, 3000000000}, 0);
+    check("localparam B = 3000000000\n" + vams + "; localparam C =\n" + end + "3000000000\n" + vams +
+              ";\n",
+          {-1294967296, -1294967296}, 2);
+}
+
+TEST_CASE("VAMS WIDE-2: comparisons that a wide number changes") {
+    auto check = [](std::string_view statement, std::vector<DiagCode> expected) {
+        auto tree = vamsTree("`define ALL(x) ((x) == 4294967295)\n`define IS(x, op, y) ((x) op (y))\n"
+                             "module m; integer i, k; reg [31:0] r; reg [63:0] w; reg b;\n"
+                             "parameter integer N = -1; parameter F = 4294967295;\n"
+                             "parameter [63:0] Z = 64'd4294967295;\n"
+                             "initial " +
+                             std::string(statement) + "\nendmodule\n");
+        Compilation compilation;
+        compilation.addSyntaxTree(tree);
+        INFO(statement);
+        CHECK(codes(compilation) == expected);
+    };
+    const std::vector<DiagCode> wide{diag::VamsWideCompare}, range{diag::VamsWideRange}, none;
+
+    check("b = ~r == 4294967295;", wide);
+    check("b = (r - 1) == 4294967295;", wide);
+    check("b = -r == 4294967295;", wide);
+    check("b = (r << 1) == 4294967294;", wide);
+    check("b = (r + 1) < 4294967295;", wide);
+    check("b = ~r !== F;", {diag::SignCompare, diag::VamsWideCompare});
+    check("b = (r + 4294967295) == 5;", wide);
+    check("b = (i | 4294967295) == -1;", wide);
+    check("b = (i >> 4) == 4294967295;", {diag::SignedLogicalShift, diag::VamsWideCompare});
+    check("b = (i > 0 ? i : 4294967295) == -1;", wide);
+    check("b = (N + 1) == 4294967295;", wide);
+    check("b = (N + 1) == (1 ? F : F);", wide);
+    check("case (~r) 32'hFFFFFFFF: k = 1; 3000000000: k = 2; default: k = 3; endcase", wide);
+
+    check("case (i) 4294967295: k = 1; default: k = 2; endcase", range);
+    check("case (4294967295) i: k = 1; default: k = 2; endcase", range);
+    check("case (r) 5000000000: k = 1; 4294967295: k = 2; default: k = 3; endcase",
+          {diag::CaseOutsideRange, diag::CaseTypeMismatch, diag::VamsWideRange});
+    check("b = N == 4294967295;", range);
+    check("b = -1 == 4294967295;", range);
+    check("b = i == F;", range);
+    check("b = F + 1 != i;", range);
+    check("b = `ALL(i);", range);
+    check("b = `IS(i, ==, 4294967295);", none);
+
+    // Right as they are, or told by the analysis of tautological comparisons.
+    check("b = r == 4294967295;", none);
+    check("b = i == 4294967295;", none);
+    check("b = i == -2147483648;", none);
+    check("b = (r & 15) == 4294967295;", none);
+    check("b = (r >> 4) < 4294967295;", none);
+    check("b = ~r == 32'hFFFFFFFF;", none);
+    check("b = ~w == 4294967295;", none);
+    check("b = (Z - 1) == 4294967295;", none);
+    check("b = (r + 1) == 64'd4294967295;", none);
+    check("b = ~b == (r == 4294967295);", none);
+    check("k = i * 3000000000;", none);
 }

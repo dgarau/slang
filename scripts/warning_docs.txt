@@ -687,6 +687,28 @@ Issued for integer literals that overflow a 32-bit integer (31-bits plus sign).
 int i = 2147483648;
 ```
 
+-Wvams-wide-compare
+Issued in Verilog-AMS source, where a decimal number above 2147483647 has 64 bits. It makes the whole
+comparison 64 bits wide, so arithmetic in it doesn't wrap at 32 bits. Give the number a size to compare 32 bits.
+```
+module m;
+    reg [31:0] r;
+    initial if (~r == 4294967295) $display("r is zero"); // never; 32'hFFFFFFFF compares 32 bits
+endmodule
+```
+
+-Wvams-wide-range
+Issued in Verilog-AMS source, where a decimal number above 2147483647 has 64 bits, for a comparison
+with a value of 32 bits or fewer that can never be that number.
+```
+module m;
+    integer i;
+    initial case (i)
+        4294967295: $display("never"); // write -1
+    endcase
+endmodule
+```
+
 -Welem-not-found
 A constant function tried to access a nonexistent element of an associative array.
 ```

@@ -41,8 +41,7 @@ public:
     template<typename TStream>
     IntResult parseSimpleInt(TStream& stream) {
         auto token = stream.expect(TokenKind::IntegerLiteral);
-        checkIntOverflow(token);
-        return IntResult::simple(token);
+        return IntResult::simple(finishSimple(token));
     }
 
     template<typename TStream, bool RequireSameLine = false>
@@ -58,10 +57,7 @@ public:
             startVector(baseToken, Token());
         }
         else {
-            auto createSimple = [&] {
-                checkIntOverflow(token);
-                return IntResult::simple(token);
-            };
+            auto createSimple = [&] { return IntResult::simple(finishSimple(token)); };
 
             if constexpr (RequireSameLine) {
                 if (!stream.peekSameLine())
@@ -167,9 +163,18 @@ public:
     }
 
 private:
-    void checkIntOverflow(Token token) {
-        if (languageVersion < LanguageVersion::v1800_2023 && token.intValue() > INT32_MAX)
-            reportIntOverflow(token);
+    // An unsized decimal number above 2^31-1 is cut to 32 bits before v2023, with a warning.
+    // SVMake VAMS WIDE-2: not in Verilog-AMS source, where it has "at least 32" bits
+    // (VAMS-2023 2.6.1). There it is a signed number of 64 bits, or of as many as it needs, so
+    // that arithmetic with it doesn't wrap at 32 bits. The token's value says so for the AST.
+    Token finishSimple(Token token) {
+        if (token.intValue() > INT32_MAX) {
+            if (token.isVamsInteger())
+                return widenVamsInteger(token);
+            if (languageVersion < LanguageVersion::v1800_2023)
+                reportIntOverflow(token);
+        }
+        return token;
     }
 
     void startVector(Token baseToken, Token sizeToken);
@@ -179,6 +184,7 @@ private:
     Diagnostic& addDiag(DiagCode code, SourceLocation location);
     IntResult reportMissingDigits(Token sizeToken, Token baseToken, Token first);
     void reportIntOverflow(Token token);
+    Token widenVamsInteger(Token token);
 
     bitwidth_t sizeBits = 0;
     LiteralBase literalBase = LiteralBase::Binary;

@@ -1559,6 +1559,8 @@ error GenvarLoopEndless "the loop over genvar '{}' does not end: its value {} re
 error GenvarLoopUnknownCondition "the condition of the loop over genvar '{}' has an unknown value"
 error GenvarLoopJump "'{}' is not allowed in a genvar loop"
 note NoteBodiesDifferInMacro "the bodies differ in the expansion of macro '{}'"
+warning vams-wide-compare VamsWideCompare "the number {} makes this a comparison of {} bits, in which a result that leaves the range of 32 bits does not wrap"
+warning vams-wide-range VamsWideRange "the number {} is outside the range of the {}-bit value that it is compared with"
 warning vams-name-conflict VamsNameConflict "{} '{}' has the same name as a {}; natures, disciplines and modules share the module-level scope (VAMS-2023 3.13.1)"
 
 // Following are groups of diagnostics, to make it easy to control them from the command line.
@@ -1605,7 +1607,8 @@ group default = { union-struct-member-default deferred-event-call invalid-clocki
                   nonstandard-null-edge nonstandard-stream-size-cast plusargs-format virtual-iface-hier-ref
                   virtual-iface-undecided
                   iface-method-default-not-const nonstandard-empty-assoc-pattern wait-func-arg wait-virtual-call
-                  assertion-clocking-skew ambiguous-package later-class-member }
+                  assertion-clocking-skew ambiguous-package later-class-member
+                  vams-wide-compare vams-wide-range }
 
 group extra = { empty-member empty-stmt dup-import pointless-void-cast case-gen-none case-gen-dup
                 unused-result format-real ignored-slice task-ignored width-trunc dup-attr event-const

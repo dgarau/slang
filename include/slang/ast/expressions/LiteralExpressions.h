@@ -21,6 +21,10 @@ public:
     /// unsized; if false, an explicit size was given.
     bool isDeclaredUnsized;
 
+    /// SVMake VAMS WIDE-2: an unsized decimal number above 2^31-1 in Verilog-AMS source
+    /// (VAMS-2023 2.6.1). It has 64 bits or more and is signed.
+    bool isVamsWide = false;
+
     IntegerLiteral(BumpAllocator& alloc, const Type& type, const SVInt& value,
                    bool isDeclaredUnsized, SourceRange sourceRange);
 
@@ -41,6 +45,10 @@ public:
     static Expression& fromSyntax(Compilation& compilation,
                                   const syntax::IntegerVectorExpressionSyntax& syntax);
     static Expression& fromConstant(const TypeProvider& typeProvider, const SVInt& value);
+
+    /// SVMake VAMS WIDE-2: finds a number of isVamsWide among the operands that give the
+    /// expressions their width, also by the name of a parameter. Returns nullptr if there is none.
+    static const IntegerLiteral* findVamsWide(std::span<const Expression* const> exprs);
 
     static bool isKind(ExpressionKind kind) { return kind == ExpressionKind::IntegerLiteral; }
 

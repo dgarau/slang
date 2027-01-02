@@ -396,7 +396,12 @@ PreprocessorMetadata&& Preprocessor::getMetadata() {
 }
 
 Token Preprocessor::next() {
-    return consume();
+    auto token = consume();
+
+    // SVMake VAMS WIDE-2: the parser can be some tokens behind, so the token carries it.
+    if (currentVamsSource && token.kind == TokenKind::IntegerLiteral)
+        token.setVamsInteger();
+    return token;
 }
 
 Token Preprocessor::nextProcessed() {

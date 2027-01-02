@@ -44,9 +44,14 @@ struct SLANG_EXPORT NumericTokenFlags {
     TimeUnit unit() const { return TimeUnit((raw & 0b111000) >> 3); }
     bool outOfRange() const { return (raw & 0b1000000) != 0; }
 
+    /// SVMake VAMS WIDE-2: an integer token that the preprocessor returned from Verilog-AMS
+    /// source, where a literal above 2^31-1 is not cut to 32 bits (VAMS-2023 2.6.1).
+    bool isVams() const { return (raw & 0b10000000) != 0; }
+
     void set(LiteralBase base, bool isSigned);
     void set(TimeUnit unit);
     void setOutOfRange(bool value);
+    void setVams() { raw |= 0b10000000; }
 };
 
 /// The Trivia class holds on to a piece of source text that should otherwise
@@ -294,6 +299,13 @@ public:
     double realValue() const;
     logic_t bitValue() const;
     NumericTokenFlags numericFlags() const;
+
+    /// SVMake VAMS WIDE-2: see NumericTokenFlags::isVams.
+    bool isVamsInteger() const { return kind == TokenKind::IntegerLiteral && numFlags.isVams(); }
+    void setVamsInteger() {
+        SLANG_ASSERT(kind == TokenKind::IntegerLiteral);
+        numFlags.setVams();
+    }
     syntax::SyntaxKind directiveKind() const;
     KnownSystemName systemName() const;
 
